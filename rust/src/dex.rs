@@ -212,6 +212,10 @@ pub struct MoveData {
     pub punching: bool,
     pub biting: bool,
     pub bullet: bool,
+    pub gravity_blocked: bool,
+    pub bypass_sub: bool,
+    pub fail_encore: bool,
+    pub multi_accuracy: bool,
     pub ignore_immunity_false: bool,
     pub ignore_defensive: bool,
     pub override_defensive_stat: Option<u8>,
@@ -397,6 +401,116 @@ pub fn is_implemented_move(id: &str) -> bool {
             | "grassknot"
             | "saltcure"
             | "freezedry"
+            // M2.4: Weather / Terrain / Stat / Conditional Variable-BP Moves
+            | "blizzard"
+            | "thunder"
+            | "hurricane"
+            | "weatherball"
+            | "terrainpulse"
+            | "expandingforce"
+            | "risingvoltage"
+            | "eruption"
+            | "waterspout"
+            | "dragonenergy"
+            | "flail"
+            | "reversal"
+            | "heavyslam"
+            | "heatcrash"
+            | "gyroball"
+            | "electroball"
+            | "storedpower"
+            | "powertrip"
+            | "barbbarrage"
+            | "infernalparade"
+            | "crushgrip"
+            | "hardpress"
+            | "lastrespects"
+            | "ragefist"
+            | "avalanche"
+            | "payback"
+            | "assurance"
+            | "lashout"
+            | "stompingtantrum"
+            | "temperflare"
+            | "gravapple"
+            | "ficklebeam"
+            | "watershuriken"
+            // M2.4: Priority / Crash / Selfdestruct / Fixed-Damage / Multi-Acc / Special Secondary Moves
+            | "suckerpunch"
+            | "firstimpression"
+            | "upperhand"
+            | "feint"
+            | "highjumpkick"
+            | "axekick"
+            | "supercellslam"
+            | "steelbeam"
+            | "explosion"
+            | "selfdestruct"
+            | "mistyexplosion"
+            | "finalgambit"
+            | "superfang"
+            | "endeavor"
+            | "tripleaxel"
+            | "flyingpress"
+            | "poltergeist"
+            | "fellstinger"
+            | "triattack"
+            | "direclaw"
+            | "alluringvoice"
+            | "burningjealousy"
+            | "eeriespell"
+            | "glaiverush"
+            // M2.4: Screen / Terrain / Hazard / Stat-Reset / Item-Steal Damaging Moves
+            | "brickbreak"
+            | "psychicfangs"
+            | "ragingbull"
+            | "icespinner"
+            | "steelroller"
+            | "mortalspin"
+            | "ceaselessedge"
+            | "stoneaxe"
+            | "clearsmog"
+            | "thief"
+            | "covet"
+            | "sparklingaria"
+            // M2.4: High-Impact Competitive Status Moves & Volatiles
+            | "haze"
+            | "tidyup"
+            | "growth"
+            | "bellydrum"
+            | "clangoroussoul"
+            | "curse"
+            | "focusenergy"
+            | "endure"
+            | "spikyshield"
+            | "kingsshield"
+            | "banefulbunker"
+            | "painsplit"
+            | "strengthsap"
+            | "healbell"
+            | "yawn"
+            | "safeguard"
+            | "gravity"
+            | "chillyreception"
+            | "shedtail"
+            | "psychup"
+            | "topsyturvy"
+            | "trick"
+            | "switcheroo"
+            | "soak"
+            | "magicpowder"
+            | "meanlook"
+            | "block"
+            | "spiritshackle"
+            | "jawlock"
+            | "charge"
+            | "throatchop"
+            | "encore"
+            | "disable"
+            | "wish"
+            | "healingwish"
+            | "destinybond"
+            | "perishsong"
     )
 }
 
@@ -989,6 +1103,10 @@ impl Dex {
                     punching: flag("punch"),
                     biting: flag("bite"),
                     bullet: flag("bullet"),
+                    gravity_blocked: flag("gravity"),
+                    bypass_sub: flag("bypasssub"),
+                    fail_encore: flag("failencore"),
+                    multi_accuracy: mv.get("multiaccuracy").and_then(|v| v.as_bool()).unwrap_or(false),
                     ignore_immunity_false,
                     ignore_defensive,
                     override_defensive_stat,
@@ -1042,6 +1160,10 @@ impl Dex {
                 punching: false,
                 biting: false,
                 bullet: false,
+                gravity_blocked: false,
+                bypass_sub: false,
+                fail_encore: false,
+                multi_accuracy: false,
                 ignore_immunity_false: false,
                 ignore_defensive: false,
                 override_defensive_stat: None,

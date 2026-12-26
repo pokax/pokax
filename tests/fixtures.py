@@ -875,5 +875,254 @@ Timid Nature
 - Dark Pulse
 """
 
+TEAM_MOVES_1 = """\
+Kingambit @ Black Glasses
+Ability: Supreme Overlord
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Sucker Punch
+- Kowtow Cleave
+- Iron Head
+- Brick Break
+
+Annihilape @ Sitrus Berry
+Ability: Defiant
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Spe
+Adamant Nature
+- Rage Fist
+- Drain Punch
+- Bulk Up
+- Assurance
+
+Baxcalibur @ Life Orb
+Ability: Thermal Exchange
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Glaive Rush
+- Icicle Crash
+- Ice Shard
+- Earthquake
+
+Sneasler @ Focus Sash
+Ability: Poison Touch
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Dire Claw
+- Close Combat
+- Throat Chop
+- Swords Dance
+
+Houndstone @ Leftovers
+Ability: Fluffy
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Last Respects
+- Body Press
+- Pain Split
+- Yawn
+
+Medicham @ Choice Scarf
+Ability: Pure Power
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- High Jump Kick
+- Zen Headbutt
+- Trick
+- Axe Kick
+"""
+
+TEAM_MOVES_2 = """\
+Torkoal @ Heat Rock
+Ability: Drought
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Eruption
+- Weather Ball
+- Clear Smog
+- Yawn
+
+Chesnaught @ Rocky Helmet
+Ability: Bulletproof
+Level: 50
+EVs: 32 HP / 32 Def / 2 Atk
+Impish Nature
+- Spiky Shield
+- Wood Hammer
+- Drain Punch
+- Belly Drum
+
+Slowking-Galar @ Leftovers
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 SpD / 2 SpA
+Calm Nature
+- Chilly Reception
+- Sludge Bomb
+- Psyshock
+- Flamethrower
+
+Glimmora @ Focus Sash
+Ability: Toxic Debris
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Mortal Spin
+- Stealth Rock
+- Power Gem
+- Earth Power
+
+Porygon-Z @ Life Orb
+Ability: Adaptability
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Tri Attack
+- Ice Beam
+- Thunderbolt
+- Trick
+
+Sylveon @ Sitrus Berry
+Ability: Pixilate
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Wish
+- Hyper Voice
+- Protect
+- Calm Mind
+"""
+
+TEAM_MOVES_3 = """\
+Indeedee @ Choice Scarf
+Ability: Psychic Surge
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Expanding Force
+- Dazzling Gleam
+- Trick
+- Healing Wish
+
+Kleavor @ Focus Sash
+Ability: Sharpness
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Stone Axe
+- X-Scissor
+- Close Combat
+- Night Slash
+
+Samurott-Hisui @ Assault Vest
+Ability: Sharpness
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Ceaseless Edge
+- Razor Shell
+- Sacred Sword
+- Sucker Punch
+
+Weavile @ Life Orb
+Ability: Pressure
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Triple Axel
+- Knock Off
+- Ice Shard
+- Swords Dance
+
+Dragonite @ Lum Berry
+Ability: Multiscale
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Extreme Speed
+- Ice Spinner
+- Earthquake
+- Dragon Dance
+
+Pelipper @ Damp Rock
+Ability: Drizzle
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Hurricane
+- Weather Ball
+- U-turn
+- Roost
+"""
+
+TEAM_MOVES_4 = """\
+Maushold @ Wide Lens
+Ability: Technician
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Tidy Up
+- Encore
+- Bite
+- U-turn
+
+Froslass @ Focus Sash
+Ability: Snow Cloak
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Blizzard
+- Shadow Ball
+- Destiny Bond
+- Disable
+
+Polteageist @ White Herb
+Ability: Weak Armor
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Shell Smash
+- Stored Power
+- Shadow Ball
+- Strength Sap
+
+Hydrapple @ Leftovers
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Fickle Beam
+- Giga Drain
+- Earth Power
+- Nasty Plot
+
+Primarina @ Assault Vest
+Ability: Liquid Voice
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Sparkling Aria
+- Moonblast
+- Alluring Voice
+- Flip Turn
+
+Hawlucha @ Sitrus Berry
+Ability: Unburden
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Flying Press
+- Acrobatics
+- Encore
+- Swords Dance
+"""
+
+
 
 

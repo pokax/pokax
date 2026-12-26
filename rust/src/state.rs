@@ -110,6 +110,17 @@ impl Terrain {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum ProtectKind {
+    #[default]
+    None = 0,
+    Protect = 1,
+    SpikyShield = 2,
+    KingsShield = 3,
+    BanefulBunker = 4,
+}
+
 #[derive(Clone, Debug)]
 pub struct MoveSlot {
     pub move_idx: usize,
@@ -151,6 +162,28 @@ pub struct PokemonState {
     pub protect_counter: u8,
     pub stall_turns: u8,
     pub protected: bool,
+    pub protect_kind: ProtectKind,
+    pub enduring: bool,
+    pub focus_energy: bool,
+    pub cursed: bool,
+    pub trapped_by_move: bool,
+    pub throat_chop_turns: u8,
+    pub encore_turns: u8,
+    pub encore_move_idx: Option<usize>,
+    pub disable_turns: u8,
+    pub disable_move_idx: Option<usize>,
+    pub perish_turns: u8,
+    pub destiny_bond: bool,
+    pub glaive_rush: bool,
+    pub chilly_reception_vol: bool,
+    pub active_move_actions: u8,
+    /// Champions (`data/mods/champions/scripts.js:302`) resets `timesAttacked` on switch-out!
+    pub times_attacked: u8,
+    pub damaged_by_foe_this_turn: bool,
+    pub hurt_this_turn: bool,
+    pub stats_raised_this_turn: bool,
+    pub stats_lowered_this_turn: bool,
+    pub move_last_turn_failed: bool,
     pub gem_volatile: bool,
     pub flinched: bool,
     pub confusion_turns: u8,
@@ -266,6 +299,27 @@ impl PokemonState {
             protect_counter: 0,
             stall_turns: 0,
             protected: false,
+            protect_kind: ProtectKind::None,
+            enduring: false,
+            focus_energy: false,
+            cursed: false,
+            trapped_by_move: false,
+            throat_chop_turns: 0,
+            encore_turns: 0,
+            encore_move_idx: None,
+            disable_turns: 0,
+            disable_move_idx: None,
+            perish_turns: 0,
+            destiny_bond: false,
+            glaive_rush: false,
+            chilly_reception_vol: false,
+            active_move_actions: 0,
+            times_attacked: 0,
+            damaged_by_foe_this_turn: false,
+            hurt_this_turn: false,
+            stats_raised_this_turn: false,
+            stats_lowered_this_turn: false,
+            move_last_turn_failed: false,
             gem_volatile: false,
             flinched: false,
             confusion_turns: 0,
@@ -334,6 +388,27 @@ impl PokemonState {
         self.protect_counter = 0;
         self.stall_turns = 0;
         self.protected = false;
+        self.protect_kind = ProtectKind::None;
+        self.enduring = false;
+        self.focus_energy = false;
+        self.cursed = false;
+        self.trapped_by_move = false;
+        self.throat_chop_turns = 0;
+        self.encore_turns = 0;
+        self.encore_move_idx = None;
+        self.disable_turns = 0;
+        self.disable_move_idx = None;
+        self.perish_turns = 0;
+        self.destiny_bond = false;
+        self.glaive_rush = false;
+        self.chilly_reception_vol = false;
+        self.active_move_actions = 0;
+        self.times_attacked = 0;
+        self.damaged_by_foe_this_turn = false;
+        self.hurt_this_turn = false;
+        self.stats_raised_this_turn = false;
+        self.stats_lowered_this_turn = false;
+        self.move_last_turn_failed = false;
         self.gem_volatile = false;
         self.flinched = false;
         self.confusion_turns = 0;
@@ -480,6 +555,11 @@ pub struct SideState {
     pub light_screen: u8,
     pub aurora_veil: u8,
     pub tailwind: u8,
+    pub safeguard: u8,
+    pub wish_turns: u8,
+    pub wish_hp: u16,
+    pub healing_wish: bool,
+    pub pending_shed_tail_sub: u16,
     pub total_fainted: u8,
     pub pending_force_switch: bool,
 }
@@ -499,6 +579,11 @@ impl SideState {
             light_screen: 0,
             aurora_veil: 0,
             tailwind: 0,
+            safeguard: 0,
+            wish_turns: 0,
+            wish_hp: 0,
+            healing_wish: false,
+            pending_shed_tail_sub: 0,
             total_fainted: 0,
             pending_force_switch: false,
         }

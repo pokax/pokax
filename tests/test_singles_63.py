@@ -56,6 +56,10 @@ from tests.fixtures import (
     TEAM_ITEMS_2,
     TEAM_ITEMS_3,
     TEAM_ITEMS_4,
+    TEAM_MOVES_1,
+    TEAM_MOVES_2,
+    TEAM_MOVES_3,
+    TEAM_MOVES_4,
     TEAM_PARITY_1,
     TEAM_PARITY_2,
     TEAM_PIVOT_1,
@@ -487,6 +491,14 @@ def test_m23_abilities_parity_against_showdown() -> None:
     assert rep["supported_abilities"] >= 190
     _assert_showdown_parity_games(TEAM_ABILITIES_1, TEAM_ABILITIES_2, num_games=35, seed_base=900, tag="m23a")
     _assert_showdown_parity_games(TEAM_ABILITIES_3, TEAM_ABILITIES_4, num_games=35, seed_base=1000, tag="m23b")
+
+
+def test_m24_moves_and_volatiles_parity_against_showdown() -> None:
+    env = pokax.make("champions_singles_regmd")
+    rep = env.support_report()
+    assert rep["supported_moves"] >= 420
+    _assert_showdown_parity_games(TEAM_MOVES_1, TEAM_MOVES_2, num_games=35, seed_base=1100, tag="m24a")
+    _assert_showdown_parity_games(TEAM_MOVES_3, TEAM_MOVES_4, num_games=35, seed_base=1200, tag="m24b")
 
 
 

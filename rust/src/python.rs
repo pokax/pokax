@@ -67,19 +67,19 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
         for m in 0..6 {
             mon_ent.extend_from_slice(&obs.pokemon_entities[s][m]);
             mon_ids.extend_from_slice(&obs.pokemon_ids[s][m]);
-            for k in 0..4 {
-                mov_ent.extend_from_slice(&obs.move_entities[s][m][k]);
+            for mv in &obs.move_entities[s][m] {
+                mov_ent.extend_from_slice(mv);
             }
             mov_ids.extend_from_slice(&obs.move_ids[s][m]);
         }
     }
     let mut phys = Vec::with_capacity(4 * MOVE_PHYSICS_DIM);
-    for k in 0..4 {
-        phys.extend_from_slice(&obs.move_physics[k]);
+    for p in &obs.move_physics {
+        phys.extend_from_slice(p);
     }
     let mut hist = Vec::with_capacity(EVENT_HISTORY_LEN * EVENT_FEAT_DIM);
-    for h in 0..EVENT_HISTORY_LEN {
-        hist.extend_from_slice(&obs.event_history[h]);
+    for ev in &obs.event_history {
+        hist.extend_from_slice(ev);
     }
     let pmask: Vec<u8> = obs.preview_mask.iter().map(|&b| u8::from(b)).collect();
     let bmask: Vec<u8> = obs.battle_mask.iter().map(|&b| u8::from(b)).collect();

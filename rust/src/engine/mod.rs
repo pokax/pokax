@@ -28,7 +28,7 @@ use crate::pkai::{
 };
 use crate::rng::Rng;
 use crate::ruleset::RulesetConfig;
-use crate::state::{BattleState, FieldState, SideState, Terrain, Weather};
+use crate::state::{BattleState, FieldState, PokemonState, SideState, Terrain, Weather};
 use crate::tracker::Tracker;
 
 /// Controls whether `BattleEngine` records full 4-viewer `PkAIEvent` buffers or runs
@@ -164,6 +164,9 @@ pub struct BattleEngine {
     /// `Flip Turn`, `Parting Shot`, `Eject Button`) until replacement switches in.
     pub(super) pending_queue: Vec<QueuedAction>,
     pub(super) mid_turn_pivot: bool,
+    /// True while `execute_action_queue` still has unexecuted actions after the current one
+    /// (mirrors Showdown `!!this.queue.peek()`, used by `Cud Chew`).
+    pub(super) queue_has_more: bool,
     /// Cached per-side action speed mirroring Showdown's `pokemon.speed` (updated only at
     /// `switchIn` pre-hazards, `commitChoices`, `battle.js:2444` before `move`, and `residual`).
     pub(super) cached_speed: [i32; 2],
@@ -270,6 +273,7 @@ impl BattleEngine {
             field: FieldState::default(),
             winner: None,
             end_reason: None,
+            last_self_ko_side: None,
         };
         let mut engine = Self {
             dex,
@@ -283,10 +287,63 @@ impl BattleEngine {
             full_log: Vec::new(),
             pending_queue: Vec::new(),
             mid_turn_pivot: false,
+            queue_has_more: false,
             cached_speed: [0, 0],
         };
         engine.emit_initial_events();
         Ok(engine)
+    }
+
+    /// Effective active ability ID, respecting `Gastro Acid` suppression and `Transform` `notransform` flag.
+    #[inline]
+    pub(super) fn eff_ability_id(&self, mon: &PokemonState) -> &str {
+        let Some(ab_idx) = mon.ability_idx else {
+            return "";
+        };
+        let ab = &self.dex.abilities[ab_idx];
+        if mon.transformed && ab.no_transform {
+            return "";
+        }
+        if mon.gastro_acid && !ab.cant_suppress {
+            return "";
+        }
+        ab.id.as_str()
+    }
+
+    /// Effective active item ID for item effects, respecting `Klutz` and `Magic Room`
+    /// (`ignore_klutz` items like `Ability Shield` remain active under `Klutz`).
+    #[inline]
+    pub(super) fn eff_item_id(&self, mon: &PokemonState) -> &str {
+        if mon.item_consumed || self.state.field.magic_room > 0 {
+            return "";
+        }
+        let Some(it_idx) = mon.item_idx else {
+            return "";
+        };
+        let item = &self.dex.items[it_idx];
+        if !item.ignore_klutz && self.eff_ability_id(mon) == "klutz" {
+            return "";
+        }
+        item.id.as_str()
+    }
+
+    /// Consume a Pokémon's held item, recording `last_item_idx` and `used_item_this_turn`
+    /// (for `Harvest`, `Pickup`, `Recycle`) and triggering `Unburden`.
+    pub(super) fn consume_held_item(&mut self, side: usize, mon_id: u8) -> Option<usize> {
+        let it_idx = {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if m.item_consumed {
+                return None;
+            }
+            let idx = m.item_idx?;
+            m.item_consumed = true;
+            m.last_item_idx = Some(idx);
+            m.used_item_this_turn = true;
+            m.choice_locked_slot = None;
+            idx
+        };
+        self.mark_unburden_if_needed(side, mon_id);
+        Some(it_idx)
     }
 
     pub(super) fn emit_to(&mut self, viewer_idx: usize, ev: PkAIEvent) {
@@ -471,7 +528,7 @@ impl BattleEngine {
             .config
             .can_mega_evolve(&self.dex, active, self.state.sides[side].mega_used)
             .is_some();
-        let has_av = active.item_id(&self.dex) == "assaultvest";
+        let has_av = self.eff_item_id(active) == "assaultvest";
         let taunted = active.taunt_turns > 0;
         let gravity = self.state.field.gravity > 0;
         let throat_chopped = active.throat_chop_turns > 0;
@@ -550,11 +607,14 @@ impl BattleEngine {
             return false;
         };
         if active.fainted
-            || active.item_id(&self.dex) == "shedshell"
-            || active.ability_id(&self.dex) == "runaway"
+            || self.eff_item_id(active) == "shedshell"
+            || self.eff_ability_id(active) == "runaway"
             || active.has_type(TypeId::Ghost)
         {
             return false;
+        }
+        if self.state.field.fairy_lock > 0 {
+            return true;
         }
         if active.trapped_by_move || active.partially_trapped_turns > 0 {
             return true;
@@ -562,8 +622,8 @@ impl BattleEngine {
         let opp = 1 - side;
         if let Some(opp_mon) = self.state.sides[opp].active_mon(0) {
             if !opp_mon.fainted
-                && opp_mon.ability_id(&self.dex) == "shadowtag"
-                && active.ability_id(&self.dex) != "shadowtag"
+                && self.eff_ability_id(opp_mon) == "shadowtag"
+                && self.eff_ability_id(active) != "shadowtag"
             {
                 return true;
             }

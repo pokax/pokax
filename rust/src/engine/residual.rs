@@ -70,6 +70,9 @@ impl BattleEngine {
                 });
                 // Exact Showdown `Field.clearWeather`: calls `eachEvent('WeatherChange')`!
                 self.each_event_update();
+                for s in 0..2 {
+                    self.check_forecast(s);
+                }
             } else {
                 // Exact Showdown weather `onFieldResidual`: ALWAYS calls `this.eachEvent('Weather')`
                 // (which speedSorts active Pokémon & calls `eachEvent('Update')`) even when no
@@ -160,6 +163,9 @@ impl BattleEngine {
                 }
                 // `eachEvent('Weather')` ends with `eachEvent('Update')` (`battle.js:306`)
                 self.each_event_update();
+                if self.check_winner().is_some() {
+                    return;
+                }
             }
         }
 
@@ -198,6 +204,9 @@ impl BattleEngine {
                 });
                 // Exact Showdown `Field.clearTerrain`: calls `eachEvent('TerrainChange')`!
                 self.each_event_update();
+                for s in 0..2 {
+                    self.check_mimicry(s);
+                }
             }
         }
 
@@ -221,36 +230,83 @@ impl BattleEngine {
             }
         }
 
-        // 3. Per-Pokemon residuals in speed order (only shuffle ties when BOTH sides have a residual handler!)
+        // 3. Per-Pokemon residuals in speed order (only draw tie-break RNG when BOTH sides share an `(order, subOrder)` bucket!)
         let mut res_sides = Vec::with_capacity(2);
-        for side in 0..2 {
+        let mut res_buckets = [0u32; 2];
+        for (side, bucket_slot) in res_buckets.iter_mut().enumerate() {
             if let Some(mon) = self.state.sides[side].active_mon(0) {
                 if mon.fainted {
                     continue;
                 }
-                let item = mon.item_id(&self.dex);
-                let ab = mon.ability_id(&self.dex);
-                let has_res = matches!(item, "leftovers" | "blacksludge" | "flameorb" | "toxicorb")
-                    || mon.leech_seed
-                    || mon.cursed
-                    || mon.salt_cure
-                    || mon.partially_trapped_turns > 0
-                    || mon.taunt_turns > 0
-                    || mon.encore_turns > 0
-                    || mon.disable_turns > 0
-                    || mon.throat_chop_turns > 0
-                    || mon.heal_block_turns > 0
-                    || mon.yawn_turns > 0
-                    || mon.perish_turns > 0
-                    || matches!(mon.status, Status::Brn | Status::Psn | Status::Tox)
-                    || matches!(ab, "speedboost" | "shedskin" | "hydration" | "slowstart");
-                if has_res {
+                let item = self.eff_item_id(mon);
+                let ab = self.eff_ability_id(mon);
+                let mut mask = 0u32;
+                if matches!(item, "leftovers" | "blacksludge") {
+                    mask |= 1 << 0; // order 5 sub 4
+                }
+                if matches!(ab, "shedskin" | "hydration") {
+                    mask |= 1 << 1; // order 5 sub 5
+                }
+                if mon.leech_seed {
+                    mask |= 1 << 2; // order 8
+                }
+                if matches!(mon.status, Status::Psn | Status::Tox) {
+                    mask |= 1 << 3; // order 9
+                }
+                if mon.status == Status::Brn {
+                    mask |= 1 << 4; // order 10
+                }
+                if mon.cursed {
+                    mask |= 1 << 5; // order 12
+                }
+                if mon.partially_trapped_turns > 0 {
+                    mask |= 1 << 6; // order 13
+                }
+                if mon.salt_cure {
+                    mask |= 1 << 7; // order 13
+                }
+                if mon.taunt_turns > 0 {
+                    mask |= 1 << 8; // order 15
+                }
+                if mon.encore_turns > 0 {
+                    mask |= 1 << 9; // order 16
+                }
+                if mon.disable_turns > 0 {
+                    mask |= 1 << 10; // order 19
+                }
+                if mon.throat_chop_turns > 0 {
+                    mask |= 1 << 11; // order 20
+                }
+                if mon.heal_block_turns > 0 {
+                    mask |= 1 << 12; // order 20
+                }
+                if mon.yawn_turns > 0 {
+                    mask |= 1 << 13; // order 23
+                }
+                if mon.perish_turns > 0 {
+                    mask |= 1 << 14; // order 24
+                }
+                if matches!(item, "flameorb" | "toxicorb") {
+                    mask |= 1 << 15; // order 28 sub 3
+                }
+                if matches!(ab, "speedboost" | "slowstart") {
+                    mask |= 1 << 16; // order 28 sub 2
+                }
+                *bucket_slot = mask;
+                if mask != 0 {
                     res_sides.push(side);
                 }
             }
         }
-        let ordered_res = if res_sides.len() == 2 {
+        let ordered_res = if res_sides.len() == 2 && (res_buckets[0] & res_buckets[1]) != 0 {
             self.speed_ordered_sides().to_vec()
+        } else if res_sides.len() == 2 {
+            // Different buckets never speed-tie in Showdown; order deterministically by speed without RNG.
+            if self.cached_speed[0] >= self.cached_speed[1] {
+                vec![0, 1]
+            } else {
+                vec![1, 0]
+            }
         } else {
             res_sides
         };
@@ -261,12 +317,13 @@ impl BattleEngine {
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let item = self.state.sides[side].pokemon[mon_id as usize]
-                .item_id(&self.dex)
+            let item = self
+                .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
                 .to_string();
-            let ab = self.state.sides[side].pokemon[mon_id as usize]
-                .ability_id(&self.dex)
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
                 .to_string();
+            let orig_hp_res = self.state.sides[side].pokemon[mon_id as usize].hp;
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let mg = ab == "magicguard";
 
@@ -696,6 +753,8 @@ impl BattleEngine {
                 let cur_hp = self.state.sides[side].pokemon[mon_id as usize].hp;
                 self.apply_direct_damage(side, cur_hp, "perishsong", false, 0);
             }
+            // Check Emergency Exit after residual damage ticks
+            self.check_emergency_exit(side, orig_hp_res);
         }
 
         // 4. Side condition, Trick Room, and Gravity tick
@@ -795,7 +854,246 @@ impl BattleEngine {
             }
         }
 
-        // 5. Decrement residual volatile durations (`gem`, `stall`, `chillyreception`)
+        // 5. Decrement residual volatile durations (`gem`, `stall`, `chillyreception`),
+        //    plus Magic Room / Wonder Room / Fairy Lock counters
+        if self.state.field.magic_room > 0 {
+            self.state.field.magic_room -= 1;
+            if self.state.field.magic_room == 0 {
+                self.emit_public(PkAIEvent::FieldEffect {
+                    effect: "magicroom".to_string(),
+                    active: false,
+                    duration: None,
+                });
+            }
+        }
+        if self.state.field.wonder_room > 0 {
+            self.state.field.wonder_room -= 1;
+            if self.state.field.wonder_room == 0 {
+                self.emit_public(PkAIEvent::FieldEffect {
+                    effect: "wonderroom".to_string(),
+                    active: false,
+                    duration: None,
+                });
+            }
+        }
+        if self.state.field.fairy_lock > 0 {
+            self.state.field.fairy_lock -= 1;
+            if self.state.field.fairy_lock == 0 {
+                self.emit_public(PkAIEvent::FieldEffect {
+                    effect: "fairylock".to_string(),
+                    active: false,
+                    duration: None,
+                });
+            }
+        }
+
+        // Order 28 SubOrder 2: Moody, Harvest, Cud Chew, Pickup (only speed-sort when BOTH sides have a handler!)
+        let ord28_candidates: Vec<usize> = (0..2)
+            .filter(|&s| {
+                self.state.sides[s].active_mon(0).is_some_and(|m| {
+                    !m.fainted
+                        && matches!(
+                            self.eff_ability_id(m),
+                            "moody" | "harvest" | "cudchew" | "pickup"
+                        )
+                })
+            })
+            .collect();
+        let ord28 = if ord28_candidates.len() == 2 {
+            self.speed_ordered_sides().to_vec()
+        } else {
+            ord28_candidates
+        };
+        for side in ord28 {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            if self.state.sides[side].pokemon[mon_id as usize].fainted {
+                continue;
+            }
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            match ab.as_str() {
+                "moody" => {
+                    let boosts = self.state.sides[side].pokemon[mon_id as usize].boosts;
+                    let plus_pool: Vec<usize> = (0..5).filter(|&i| boosts[i] < 6).collect();
+                    let plus_stat = if !plus_pool.is_empty() {
+                        Some(self.rng.sample(&plus_pool))
+                    } else {
+                        None
+                    };
+                    let minus_pool: Vec<usize> = (0..5)
+                        .filter(|&i| boosts[i] > -6 && Some(i) != plus_stat)
+                        .collect();
+                    let minus_stat = if !minus_pool.is_empty() {
+                        Some(self.rng.sample(&minus_pool))
+                    } else {
+                        None
+                    };
+                    if plus_stat.is_some() || minus_stat.is_some() {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            ability: "moody".to_string(),
+                        });
+                        if let Some(ps) = plus_stat {
+                            self.apply_stat_boost(side, ps, 2, false);
+                        }
+                        if let Some(ms) = minus_stat {
+                            self.apply_stat_boost(side, ms, -1, false);
+                        }
+                    }
+                }
+                "harvest" => {
+                    // Exact Showdown `harvest.onResidual`: `isWeather(Sun) || randomChance(1, 2)`
+                    // ALWAYS rolls 1/2 outside Sun even when holding an item or without a lastItem!
+                    if self.effective_weather() == Weather::Sun || self.rng.chance(1, 2) {
+                        let restore_idx = {
+                            let m = &self.state.sides[side].pokemon[mon_id as usize];
+                            if !m.fainted && m.active_item_idx().is_none() {
+                                m.last_item_idx.filter(|&li| self.dex.items[li].is_berry)
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(bidx) = restore_idx {
+                            let bname = self.dex.items[bidx].id.clone();
+                            {
+                                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                                m.item_idx = Some(bidx);
+                                m.item_consumed = false;
+                                m.last_item_idx = None;
+                            }
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mon_id),
+                                ability: "harvest".to_string(),
+                            });
+                            self.emit_public(PkAIEvent::RevealItem {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mon_id),
+                                item: bname,
+                                state: ItemState::Held,
+                            });
+                            self.check_status_berries(side);
+                            self.check_confusion_berries(side);
+                            self.check_hp_berries(side);
+                            self.check_leppa_berry(side);
+                        }
+                    }
+                }
+                "cudchew" => {
+                    let eat_now = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        if let Some(bidx) = m.cud_chew_berry {
+                            m.cud_chew_counter = m.cud_chew_counter.saturating_sub(1);
+                            if m.cud_chew_counter == 0 {
+                                m.cud_chew_berry = None;
+                                Some(bidx)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(bidx) = eat_now {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            ability: "cudchew".to_string(),
+                        });
+                        // Pass `is_external_bite = true` so Cud Chew doesn't re-arm itself infinitely!
+                        self.apply_berry_eat_effect(side, bidx, true);
+                    }
+                }
+                "pickup" => {
+                    let has_item = self.state.sides[side].pokemon[mon_id as usize]
+                        .active_item_idx()
+                        .is_some();
+                    if !has_item {
+                        let opp = 1 - side;
+                        let target_item = self.state.sides[opp].active_mon(0).and_then(|om| {
+                            if !om.fainted && om.used_item_this_turn {
+                                om.last_item_idx.map(|li| (om.mon_id, li))
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some((oid, it_idx)) = target_item {
+                            // Showdown calls `this.sample(pickupTargets)` (always draws `random(1)`)
+                            let _ = self.rng.sample(&[opp]);
+                            let it_name = self.dex.items[it_idx].id.clone();
+                            self.state.sides[opp].pokemon[oid as usize].last_item_idx = None;
+                            {
+                                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                                m.item_idx = Some(it_idx);
+                                m.item_consumed = false;
+                            }
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mon_id),
+                                ability: "pickup".to_string(),
+                            });
+                            self.emit_public(PkAIEvent::RevealItem {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mon_id),
+                                item: it_name,
+                                state: ItemState::Held,
+                            });
+                            self.check_switch_in_items(side);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Order 29: Shields Down & Hunger Switch (only speed-sort when BOTH sides have a handler!)
+        let ord29_candidates: Vec<usize> = (0..2)
+            .filter(|&s| {
+                self.state.sides[s].active_mon(0).is_some_and(|m| {
+                    !m.fainted && matches!(self.eff_ability_id(m), "shieldsdown" | "hungerswitch")
+                })
+            })
+            .collect();
+        let ord29 = if ord29_candidates.len() == 2 {
+            self.speed_ordered_sides().to_vec()
+        } else {
+            ord29_candidates
+        };
+        for side in ord29 {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            if self.state.sides[side].pokemon[mon_id as usize].fainted {
+                continue;
+            }
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            if ab == "shieldsdown" {
+                self.check_shields_down(side);
+            } else if ab == "hungerswitch" {
+                let cur_sp = self.dex.species
+                    [self.state.sides[side].pokemon[mon_id as usize].species_idx]
+                    .id
+                    .as_str();
+                if cur_sp == "morpeko" {
+                    self.forme_change_battle(side, mon_id, "morpekohangry", false);
+                } else if cur_sp == "morpekohangry" {
+                    self.forme_change_battle(side, mon_id, "morpeko", false);
+                }
+            }
+        }
+
         for side_state in &mut self.state.sides {
             if let Some(mon) = side_state.active_mon_mut(0) {
                 mon.gem_volatile = false;

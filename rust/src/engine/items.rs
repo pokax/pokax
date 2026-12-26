@@ -1,4 +1,6 @@
 //! Berry, herb, terrain seed, and reactive item trigger handlers.
+//! Supports `Klutz`, `Magic Room`, `Ripen` (2x), `Cheek Pouch`, `Cud Chew`, `Harvest`, `Pickup`,
+//! `Unburden`, and `Mental Herb` (including `Attract`).
 
 use crate::pkai::{BoostStage, ItemState, PkAIEvent, Slot};
 use crate::state::{Status, Terrain};
@@ -9,24 +11,187 @@ impl BattleEngine {
     pub(super) fn foe_has_unnerve(&self, side: usize) -> bool {
         self.state.sides[1 - side]
             .active_mon(0)
-            .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "unnerve")
+            .is_some_and(|p| !p.fainted && self.eff_ability_id(p) == "unnerve")
     }
 
     pub(super) fn mark_unburden_if_needed(&mut self, side: usize, mon_id: u8) {
-        if self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "unburden" {
+        let is_unburden =
+            self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]) == "unburden";
+        if is_unburden {
             self.state.sides[side].pokemon[mon_id as usize].unburden = true;
         }
     }
 
-    pub(super) fn on_berry_eaten(&mut self, side: usize) {
+    /// Unified post-berry hook: marks `ate_berry`, arms `Cud Chew` (unless external `Bug Bite`/`Pluck`),
+    /// arms `Ripen` resist-berry extra halving, and triggers `Cheek Pouch` healing.
+    pub(super) fn on_berry_eaten(
+        &mut self,
+        side: usize,
+        berry_idx: Option<usize>,
+        is_external_bite: bool,
+    ) {
         let Some(mon_id) = self.state.sides[side].active[0] else {
             return;
         };
-        let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if !mon.fainted && mon.ability_id(&self.dex) == "cheekpouch" {
-            let heal = (mon.max_hp / 3).max(1);
+        self.state.sides[side].pokemon[mon_id as usize].ate_berry = true;
+        let (fainted, ab, max_hp) = {
+            let mon = &self.state.sides[side].pokemon[mon_id as usize];
+            (
+                mon.fainted,
+                self.eff_ability_id(mon).to_string(),
+                mon.max_hp,
+            )
+        };
+        if !fainted && ab == "cudchew" && !is_external_bite {
+            if let Some(bidx) = berry_idx {
+                if self.dex.items[bidx].is_berry {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.cud_chew_berry = Some(bidx);
+                    m.cud_chew_counter = if self.queue_has_more { 2 } else { 1 };
+                }
+            }
+        }
+        if !fainted && ab == "cheekpouch" {
+            let heal = (max_hp / 3).max(1);
             self.heal_mon(side, heal, "cheekpouch");
         }
+    }
+
+    /// Execute the `onEat` effect of any berry (shared by normal consumption, `Cud Chew`,
+    /// `Bug Bite`, `Pluck`, `Teatime`, and `Stuff Cheeks`). Applies `Ripen` 2x where applicable.
+    pub(super) fn apply_berry_eat_effect(
+        &mut self,
+        side: usize,
+        berry_idx: usize,
+        is_external_bite: bool,
+    ) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        if self.state.sides[side].pokemon[mon_id as usize].fainted {
+            return;
+        }
+        let berry_id = self.dex.items[berry_idx].id.clone();
+        let is_ripen =
+            self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]) == "ripen";
+        let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
+
+        match berry_id.as_str() {
+            "sitrusberry" => {
+                let base = (max_hp / 4).max(1);
+                let amt = if is_ripen { base * 2 } else { base };
+                self.heal_mon(side, amt, "sitrusberry");
+            }
+            "oranberry" => {
+                let amt = if is_ripen { 20 } else { 10 };
+                self.heal_mon(side, amt, "oranberry");
+            }
+            "lumberry" => {
+                let (old_st, had_conf) = {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    let st = m.status;
+                    let c = m.confusion_turns > 0;
+                    m.status = Status::None;
+                    m.status_turns = 0;
+                    m.toxic_counter = 0;
+                    m.confusion_turns = 0;
+                    (st, c)
+                };
+                if old_st != Status::None {
+                    self.emit_public(PkAIEvent::CureStatus {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status(old_st.as_str()),
+                        source: "lumberry".to_string(),
+                    });
+                }
+                if had_conf {
+                    self.emit_public(PkAIEvent::Volatile {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        volatile: "confusion".to_string(),
+                        active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
+                    });
+                }
+            }
+            "cheriberry" | "chestoberry" | "pechaberry" | "rawstberry" | "aspearberry" => {
+                let cur_st = self.state.sides[side].pokemon[mon_id as usize].status;
+                let matches = matches!(
+                    (berry_id.as_str(), cur_st),
+                    ("cheriberry", Status::Par)
+                        | ("chestoberry", Status::Slp)
+                        | ("pechaberry", Status::Psn | Status::Tox)
+                        | ("rawstberry", Status::Brn)
+                        | ("aspearberry", Status::Frz)
+                );
+                if matches {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.status = Status::None;
+                    m.status_turns = 0;
+                    m.toxic_counter = 0;
+                    self.emit_public(PkAIEvent::CureStatus {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status(cur_st.as_str()),
+                        source: berry_id.clone(),
+                    });
+                }
+            }
+            "persimberry" => {
+                if self.state.sides[side].pokemon[mon_id as usize].confusion_turns > 0 {
+                    self.state.sides[side].pokemon[mon_id as usize].confusion_turns = 0;
+                    self.emit_public(PkAIEvent::Volatile {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        volatile: "confusion".to_string(),
+                        active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
+                    });
+                }
+            }
+            "leppaberry" => {
+                let target_slot = {
+                    let mon = &self.state.sides[side].pokemon[mon_id as usize];
+                    mon.moves_slice()
+                        .iter()
+                        .position(|ms| ms.pp == 0)
+                        .or_else(|| mon.moves_slice().iter().position(|ms| ms.pp < ms.max_pp))
+                };
+                if let Some(slot) = target_slot {
+                    let add_pp = if is_ripen { 20 } else { 10 };
+                    let (mv_id, added) = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        let ms = &mut m.moves[slot];
+                        let before = ms.pp;
+                        ms.pp = (ms.pp + add_pp).min(ms.max_pp);
+                        (
+                            self.dex.moves[ms.move_idx].id.clone(),
+                            (ms.pp - before) as i8,
+                        )
+                    };
+                    if added > 0 {
+                        self.emit_public(PkAIEvent::PpChange {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            move_id: mv_id,
+                            delta: added,
+                        });
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.on_berry_eaten(side, Some(berry_idx), is_external_bite);
     }
 
     pub(super) fn check_switch_in_items(&mut self, side: usize) {
@@ -37,7 +202,7 @@ impl BattleEngine {
         if mon.fainted {
             return;
         }
-        if mon.item_id(&self.dex) == "airballoon" && self.state.field.gravity == 0 {
+        if self.eff_item_id(mon) == "airballoon" && self.state.field.gravity == 0 {
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -57,10 +222,10 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed {
+        if mon.fainted {
             return;
         }
-        let item = mon.item_id(&self.dex);
+        let item = self.eff_item_id(mon);
         let match_stat = match (item, self.state.field.terrain) {
             ("electricseed", Terrain::Electric) => Some((1usize, "electricseed")),
             ("grassyseed", Terrain::Grassy) => Some((1usize, "grassyseed")),
@@ -69,8 +234,7 @@ impl BattleEngine {
             _ => None,
         };
         if let Some((stat_idx, item_name)) = match_stat {
-            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
-            self.mark_unburden_if_needed(side, mon_id);
+            self.consume_held_item(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -90,10 +254,10 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed || mon.status == Status::None {
+        if mon.fainted || mon.status == Status::None {
             return;
         }
-        let item = mon.item_id(&self.dex);
+        let item = self.eff_item_id(mon);
         let st = mon.status;
         let matches = item == "lumberry"
             || matches!(
@@ -106,12 +270,11 @@ impl BattleEngine {
             );
         if matches {
             let item_name = item.to_string();
+            let bidx = self.consume_held_item(side, mon_id);
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-            m.item_consumed = true;
             m.status = Status::None;
             m.status_turns = 0;
             m.toxic_counter = 0;
-            self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -126,7 +289,7 @@ impl BattleEngine {
                 status: pk_status(st.as_str()),
                 source: item_name,
             });
-            self.on_berry_eaten(side);
+            self.on_berry_eaten(side, bidx, false);
         }
     }
 
@@ -138,16 +301,14 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed || mon.confusion_turns == 0 {
+        if mon.fainted || mon.confusion_turns == 0 {
             return;
         }
-        let item = mon.item_id(&self.dex);
+        let item = self.eff_item_id(mon);
         if matches!(item, "persimberry" | "lumberry") {
             let item_name = item.to_string();
-            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-            m.item_consumed = true;
-            m.confusion_turns = 0;
-            self.mark_unburden_if_needed(side, mon_id);
+            let bidx = self.consume_held_item(side, mon_id);
+            self.state.sides[side].pokemon[mon_id as usize].confusion_turns = 0;
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -165,7 +326,7 @@ impl BattleEngine {
                 duration: None,
                 sub_hp: None,
             });
-            self.on_berry_eaten(side);
+            self.on_berry_eaten(side, bidx, false);
         }
     }
 
@@ -177,19 +338,19 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed || mon.item_id(&self.dex) != "leppaberry" {
+        if mon.fainted || self.eff_item_id(mon) != "leppaberry" {
             return;
         }
         let zero_slot = mon.moves_slice().iter().position(|ms| ms.pp == 0);
         if let Some(slot) = zero_slot {
-            let add_pp = if mon.ability_id(&self.dex) == "ripen" {
+            let add_pp = if self.eff_ability_id(mon) == "ripen" {
                 20
             } else {
                 10
             };
+            let bidx = self.consume_held_item(side, mon_id);
             let (mv_id, added) = {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                m.item_consumed = true;
                 let ms = &mut m.moves[slot];
                 let before = ms.pp;
                 ms.pp = (ms.pp + add_pp).min(ms.max_pp);
@@ -198,7 +359,6 @@ impl BattleEngine {
                     (ms.pp - before) as i8,
                 )
             };
-            self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -215,7 +375,7 @@ impl BattleEngine {
                     delta: added,
                 });
             }
-            self.on_berry_eaten(side);
+            self.on_berry_eaten(side, bidx, false);
         }
     }
 
@@ -224,23 +384,31 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed || mon.item_id(&self.dex) != "mentalherb" {
+        if mon.fainted || self.eff_item_id(mon) != "mentalherb" {
             return;
         }
-        if mon.taunt_turns > 0 || mon.encore_turns > 0 || mon.disable_turns > 0 {
-            let (had_t, had_e, had_d) = (
+        if mon.taunt_turns > 0
+            || mon.encore_turns > 0
+            || mon.disable_turns > 0
+            || mon.attracted
+            || mon.heal_block_turns > 0
+        {
+            let (had_t, had_e, had_d, had_a, had_hb) = (
                 mon.taunt_turns > 0,
                 mon.encore_turns > 0,
                 mon.disable_turns > 0,
+                mon.attracted,
+                mon.heal_block_turns > 0,
             );
+            self.consume_held_item(side, mon_id);
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-            m.item_consumed = true;
             m.taunt_turns = 0;
             m.encore_turns = 0;
             m.encore_move_idx = None;
             m.disable_turns = 0;
             m.disable_move_idx = None;
-            self.mark_unburden_if_needed(side, mon_id);
+            m.attracted = false;
+            m.heal_block_turns = 0;
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -248,41 +416,25 @@ impl BattleEngine {
                 item: "mentalherb".to_string(),
                 state: ItemState::Consumed,
             });
-            if had_t {
-                self.emit_public(PkAIEvent::Volatile {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    volatile: "taunt".to_string(),
-                    active: false,
-                    detail: None,
-                    duration: None,
-                    sub_hp: None,
-                });
-            }
-            if had_e {
-                self.emit_public(PkAIEvent::Volatile {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    volatile: "encore".to_string(),
-                    active: false,
-                    detail: None,
-                    duration: None,
-                    sub_hp: None,
-                });
-            }
-            if had_d {
-                self.emit_public(PkAIEvent::Volatile {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    volatile: "disable".to_string(),
-                    active: false,
-                    detail: None,
-                    duration: None,
-                    sub_hp: None,
-                });
+            for (flag, name) in [
+                (had_t, "taunt"),
+                (had_e, "encore"),
+                (had_d, "disable"),
+                (had_a, "attract"),
+                (had_hb, "healblock"),
+            ] {
+                if flag {
+                    self.emit_public(PkAIEvent::Volatile {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        volatile: name.to_string(),
+                        active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
+                    });
+                }
             }
         }
     }
@@ -295,15 +447,15 @@ impl BattleEngine {
             return;
         };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
-        if mon.fainted || mon.item_consumed {
+        if mon.fainted {
             return;
         }
-        let item = mon.item_id(&self.dex);
+        let item = self.eff_item_id(mon);
         let hp = mon.hp;
         let max_hp = mon.max_hp;
+        let is_ripen = self.eff_ability_id(mon) == "ripen";
         if item == "sitrusberry" && hp * 2 <= max_hp {
-            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
-            self.mark_unburden_if_needed(side, mon_id);
+            let bidx = self.consume_held_item(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -311,11 +463,12 @@ impl BattleEngine {
                 item: "sitrusberry".to_string(),
                 state: ItemState::Consumed,
             });
-            self.heal_mon(side, (max_hp / 4).max(1), "sitrusberry");
-            self.on_berry_eaten(side);
+            let base = (max_hp / 4).max(1);
+            let amt = if is_ripen { base * 2 } else { base };
+            self.heal_mon(side, amt, "sitrusberry");
+            self.on_berry_eaten(side, bidx, false);
         } else if item == "oranberry" && hp * 2 <= max_hp {
-            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
-            self.mark_unburden_if_needed(side, mon_id);
+            let bidx = self.consume_held_item(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -323,8 +476,9 @@ impl BattleEngine {
                 item: "oranberry".to_string(),
                 state: ItemState::Consumed,
             });
-            self.heal_mon(side, 10, "oranberry");
-            self.on_berry_eaten(side);
+            let amt = if is_ripen { 20 } else { 10 };
+            self.heal_mon(side, amt, "oranberry");
+            self.on_berry_eaten(side, bidx, false);
         }
     }
 
@@ -338,7 +492,7 @@ impl BattleEngine {
                 continue;
             }
             // 1. Opportunist ability copies foe positive boosts (cannot re-trigger foe Opportunist/Mirror Herb)
-            if mon.ability_id(&self.dex) == "opportunist" && mon.opportunist_ready {
+            if self.eff_ability_id(mon) == "opportunist" && mon.opportunist_ready {
                 let boosts = mon.opportunist_boosts;
                 {
                     let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -375,16 +529,13 @@ impl BattleEngine {
                 }
             }
             let mon = &self.state.sides[side].pokemon[mon_id as usize];
-            if mon.item_consumed {
-                continue;
-            }
-            let item = mon.item_id(&self.dex);
+            let item = self.eff_item_id(mon);
             if item == "whiteherb" {
                 let has_neg = mon.boosts.iter().any(|&b| b < 0);
                 if has_neg {
+                    self.consume_held_item(side, mon_id);
                     let new_boosts = {
                         let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                        m.item_consumed = true;
                         for b in &mut m.boosts {
                             if *b < 0 {
                                 *b = 0;
@@ -392,7 +543,6 @@ impl BattleEngine {
                         }
                         m.boosts
                     };
-                    self.mark_unburden_if_needed(side, mon_id);
                     self.emit_public(PkAIEvent::RevealItem {
                         side: pk_side(side),
                         slot: Slot::A,
@@ -410,13 +560,12 @@ impl BattleEngine {
                 }
             } else if item == "mirrorherb" && mon.mirror_herb_ready {
                 let boosts = mon.mirror_herb_boosts;
+                self.consume_held_item(side, mon_id);
                 {
                     let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                    m.item_consumed = true;
                     m.mirror_herb_ready = false;
                     m.mirror_herb_boosts = [0; 7];
                 }
-                self.mark_unburden_if_needed(side, mon_id);
                 self.emit_public(PkAIEvent::RevealItem {
                     side: pk_side(side),
                     slot: Slot::A,

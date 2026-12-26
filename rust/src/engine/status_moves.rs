@@ -160,7 +160,7 @@ impl BattleEngine {
                 return (any, false);
             }
             "chillyreception" => {
-                let item = self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex);
+                let item = self.eff_item_id(&self.state.sides[side].pokemon[mon_id as usize]);
                 let turns = if item == "icyrock" { 8 } else { 5 };
                 self.set_weather(Weather::Snow, turns, "chillyreception");
                 return (true, true);
@@ -425,7 +425,7 @@ impl BattleEngine {
             if self.state.field.weather == wt {
                 return (false, false);
             }
-            let item = self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex);
+            let item = self.eff_item_id(&self.state.sides[side].pokemon[mon_id as usize]);
             let turns = match (wt, item) {
                 (Weather::Sun, "heatrock")
                 | (Weather::Rain, "damprock")
@@ -440,7 +440,7 @@ impl BattleEngine {
             if self.state.field.terrain == tt {
                 return (false, false);
             }
-            let turns = if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
+            let turns = if self.eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
                 == "terrainextender"
             {
                 8
@@ -471,7 +471,7 @@ impl BattleEngine {
         // Side conditions (screens, tailwind, safeguard, hazards — never refresh if already active!)
         if let Some(sc) = &mv.side_condition {
             let light_clay =
-                self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex) == "lightclay";
+                self.eff_item_id(&self.state.sides[side].pokemon[mon_id as usize]) == "lightclay";
             let screen_turns = if light_clay { 8 } else { 5 };
             match sc.as_str() {
                 "reflect" => {
@@ -663,8 +663,14 @@ impl BattleEngine {
                 return (true, false);
             }
             "taunt" => {
-                // Exact Showdown `taunt.condition`: fails if already active; `if (target.activeTurns && !willMove) duration++`
-                if self.state.sides[opp].pokemon[opp_id as usize].taunt_turns > 0 {
+                // Exact Showdown `taunt.condition`: fails if already active or blocked by Aroma Veil;
+                // `if (target.activeTurns && !willMove) duration++`
+                let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                let mold_breaker = matches!(
+                    self.eff_ability_id(&self.state.sides[side].pokemon[atk_id as usize]),
+                    "moldbreaker" | "teravolt" | "turboblaze"
+                );
+                if om.taunt_turns > 0 || (!mold_breaker && self.eff_ability_id(om) == "aromaveil") {
                     return (false, false);
                 }
                 let opp_active_turns = self.state.sides[opp].pokemon[opp_id as usize].active_turns;
@@ -798,7 +804,7 @@ impl BattleEngine {
                     apply_boost(opp_mon.stats[1] as u32, opp_mon.boosts[0]).max(1) as u16;
                 let opp_ooze = opp_mon.ability_id(&self.dex) == "liquidooze";
                 let atk_big_root =
-                    self.state.sides[side].pokemon[atk_id as usize].item_id(&self.dex) == "bigroot";
+                    self.eff_item_id(&self.state.sides[side].pokemon[atk_id as usize]) == "bigroot";
                 let heal_amt = if atk_big_root {
                     poke_round_4096(heal_amt as u32, 5324).max(1) as u16
                 } else {
@@ -818,13 +824,17 @@ impl BattleEngine {
             }
             "yawn" => {
                 let om = &self.state.sides[opp].pokemon[opp_id as usize];
-                let ab = om.ability_id(&self.dex);
+                let ab = self.eff_ability_id(om);
                 let slp_immune = om.status != Status::None
                     || om.yawn_turns > 0
                     || matches!(
                         ab,
                         "insomnia" | "vitalspirit" | "sweetveil" | "purifyingsalt"
                     )
+                    || (ab == "flowerveil" && om.has_type(TypeId::Grass))
+                    || (ab == "shieldsdown"
+                        && !om.transformed
+                        && self.dex.species[om.species_idx].id == "miniormeteor")
                     || (ab == "leafguard" && self.effective_weather() == Weather::Sun)
                     || (matches!(self.state.field.terrain, Terrain::Electric | Terrain::Misty)
                         && self.is_grounded(om))

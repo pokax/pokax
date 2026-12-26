@@ -186,6 +186,12 @@ pub struct PokemonState {
     pub base_ability_idx: Option<usize>,
     pub item_idx: Option<usize>,
     pub item_consumed: bool,
+    pub last_item_idx: Option<usize>,
+    pub used_item_this_turn: bool,
+    pub ate_berry: bool,
+    pub cud_chew_berry: Option<usize>,
+    pub cud_chew_counter: u8,
+    pub ripen_berry_weaken: bool,
     pub moves: [MoveSlot; 4],
     pub num_moves: u8,
     pub boosts: [i8; 7], // atk, def, spa, spd, spe, acc, eva
@@ -233,6 +239,8 @@ pub struct PokemonState {
     /// Flash Fire boost: per Reg M-D v1.3, persists across Mega Evolution (Mega Heatran).
     pub flash_fire_boost: bool,
     pub first_turn_active: bool,
+    /// True only when switched in mid-battle (NOT Team Preview leads); cleared at end of turn (`Payback`).
+    pub newly_switched: bool,
     pub active_turns: u8,
     pub moved_this_turn: bool,
     pub last_move_idx: Option<usize>,
@@ -256,6 +264,19 @@ pub struct PokemonState {
     pub metronome_count: u8,
     pub mirror_herb_boosts: [i8; 7],
     pub mirror_herb_ready: bool,
+    pub attracted: bool,
+    pub gastro_acid: bool,
+    pub transformed: bool,
+    pub pre_transform_species_idx: usize,
+    pub pre_transform_types: [TypeId; 2],
+    pub pre_transform_has_second_type: bool,
+    pub pre_transform_stats: [u16; 6],
+    pub pre_transform_moves: [MoveSlot; 4],
+    pub pre_transform_num_moves: u8,
+    pub illusion_mon_id: Option<u8>,
+    pub hero_transformed: bool,
+    pub hero_message_displayed: bool,
+    pub emergency_exit_pending: bool,
 }
 
 /// Pure ruleset-independent initializer bundle for constructing a `PokemonState`.
@@ -301,6 +322,12 @@ impl PokemonState {
             base_ability_idx: init.ability_idx,
             item_idx: init.item_idx,
             item_consumed: false,
+            last_item_idx: None,
+            used_item_this_turn: false,
+            ate_berry: false,
+            cud_chew_berry: None,
+            cud_chew_counter: 0,
+            ripen_berry_weaken: false,
             moves: init.moves,
             num_moves: init.num_moves,
             boosts: [0; 7],
@@ -345,6 +372,7 @@ impl PokemonState {
             substitute_hp: 0,
             flash_fire_boost: false,
             first_turn_active: false,
+            newly_switched: false,
             active_turns: 0,
             moved_this_turn: false,
             last_move_idx: None,
@@ -368,6 +396,19 @@ impl PokemonState {
             metronome_count: 0,
             mirror_herb_boosts: [0; 7],
             mirror_herb_ready: false,
+            attracted: false,
+            gastro_acid: false,
+            transformed: false,
+            pre_transform_species_idx: init.species_idx,
+            pre_transform_types: init.types,
+            pre_transform_has_second_type: init.has_second_type,
+            pre_transform_stats: init.stats,
+            pre_transform_moves: init.moves,
+            pre_transform_num_moves: init.num_moves,
+            illusion_mon_id: None,
+            hero_transformed: false,
+            hero_message_displayed: false,
+            emergency_exit_pending: false,
         }
     }
 
@@ -452,6 +493,7 @@ impl PokemonState {
         self.substitute_hp = 0;
         self.flash_fire_boost = false;
         self.first_turn_active = false;
+        self.newly_switched = false;
         self.active_turns = 0;
         self.moved_this_turn = false;
         self.last_move_idx = None;
@@ -472,6 +514,22 @@ impl PokemonState {
         self.metronome_count = 0;
         self.mirror_herb_boosts = [0; 7];
         self.mirror_herb_ready = false;
+        self.attracted = false;
+        self.gastro_acid = false;
+        self.cud_chew_berry = None;
+        self.cud_chew_counter = 0;
+        self.ripen_berry_weaken = false;
+        self.illusion_mon_id = None;
+        self.emergency_exit_pending = false;
+        if self.transformed {
+            self.transformed = false;
+            self.species_idx = self.pre_transform_species_idx;
+            self.types = self.pre_transform_types;
+            self.has_second_type = self.pre_transform_has_second_type;
+            self.stats = self.pre_transform_stats;
+            self.moves = self.pre_transform_moves;
+            self.num_moves = self.pre_transform_num_moves;
+        }
         self.is_active = false;
     }
 
@@ -584,6 +642,9 @@ pub struct FieldState {
     pub terrain_turns: u8,
     pub trick_room: u8,
     pub gravity: u8,
+    pub magic_room: u8,
+    pub wonder_room: u8,
+    pub fairy_lock: u8,
     pub turn: u16,
 }
 
@@ -594,4 +655,7 @@ pub struct BattleState {
     pub field: FieldState,
     pub winner: Option<u8>,
     pub end_reason: Option<String>,
+    /// Tracks which side self-KO'd via Self-Destruct / Explosion / Misty Explosion / Final Gambit
+    /// so simultaneous last-Pokémon KOs award the win to `1 - side` (Gen 9 / Champions rule).
+    pub last_self_ko_side: Option<u8>,
 }

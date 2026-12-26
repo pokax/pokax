@@ -95,10 +95,15 @@ impl BattleEngine {
     pub(super) fn resolve_force_switch(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
         let both_forcing =
             self.state.sides[0].pending_force_switch && self.state.sides[1].pending_force_switch;
-        if both_forcing && self.cached_speed[0] == self.cached_speed[1] {
-            // `BattleQueue.sort` tie-break for simultaneous `instaswitch` actions
-            let _ = self.rng.random(2);
+        if both_forcing {
+            let s0 = self.effective_action_speed(0);
+            let s1 = self.effective_action_speed(1);
+            if s0 == s1 {
+                // `BattleQueue.sort` tie-break for simultaneous `instaswitch` actions
+                let _ = self.rng.random(2);
+            }
         }
+        self.queue_has_more = self.mid_turn_pivot;
         let mut switched_sides = Vec::new();
         for (side, action) in actions.iter().enumerate() {
             if !self.state.sides[side].pending_force_switch {
@@ -266,8 +271,8 @@ impl BattleEngine {
                                 self.dex.moves[ms.move_idx].category == MoveCategory::Status
                             });
                             (
-                                p.ability_id(&self.dex).to_string(),
-                                p.item_id(&self.dex).to_string(),
+                                self.eff_ability_id(p).to_string(),
+                                self.eff_item_id(p).to_string(),
                                 is_st,
                             )
                         })
@@ -360,6 +365,8 @@ impl BattleEngine {
         while idx < queue.len() {
             let item = queue[idx].clone();
             idx += 1;
+            // In Showdown, `{ choice: "residual" }` stays at the back of `this.queue` until `run_residual_phase` pops it.
+            self.queue_has_more = true;
 
             match item.kind {
                 QueuedKind::Switch { to_mon } => {
@@ -453,6 +460,9 @@ impl BattleEngine {
                                         return Some((MoveCategory::Physical, q.priority));
                                     }
                                     let om = self.state.sides[q.side].active_mon(0)?;
+                                    if om.must_recharge {
+                                        return Some((MoveCategory::Status, 0));
+                                    }
                                     let ms = om.moves_slice().get(oslot? as usize)?;
                                     return Some((
                                         self.dex.moves[ms.move_idx].category,
@@ -481,11 +491,16 @@ impl BattleEngine {
                         return Ok(());
                     }
                     self.each_event_update(); // end of `move` action (`runAction:2399`)
-                                              // Mid-turn switches (U-turn / Volt Switch / Flip Turn / Parting Shot / Eject Button):
-                                              // Note: in Gen 9 / Champions Showdown, U-turn hitting Eject Button sets switchFlag on BOTH sides!
+                                              // Mid-turn switches (U-turn / Volt Switch / Flip Turn / Parting Shot / Eject Button / Emergency Exit):
+                                              // Note: in Gen 9 / Champions Showdown, U-turn hitting Eject Button / Emergency Exit sets switchFlag on BOTH sides!
                     let mut any_mid_switch = false;
                     for (p_side, &flag) in switch_flags.iter().enumerate() {
-                        if flag && !self.state.sides[p_side].bench_alive_mon_ids().is_empty() {
+                        let ee = self.state.sides[p_side]
+                            .active_mon_mut(0)
+                            .is_some_and(|m| std::mem::take(&mut m.emergency_exit_pending));
+                        if (flag || ee)
+                            && !self.state.sides[p_side].bench_alive_mon_ids().is_empty()
+                        {
                             self.state.sides[p_side].pending_force_switch = true;
                             any_mid_switch = true;
                         }
@@ -528,6 +543,7 @@ impl BattleEngine {
         }
 
         // Residual phase
+        self.queue_has_more = false;
         self.run_residual_phase();
 
         if self.check_terminal_or_force_switch() {
@@ -548,7 +564,9 @@ impl BattleEngine {
         for side in 0..2 {
             if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
                 mon.first_turn_active = false;
+                mon.newly_switched = false;
                 mon.active_turns = mon.active_turns.saturating_add(1);
+                mon.used_item_this_turn = false;
             }
             // Exact Showdown `Battle.endTurn` (`battle.js:1418`): `runEvent('DisableMove', pokemon)`
             // calls `speedSort(handlers)` whenever a live active mon has >=2 volatile `onDisableMove`
@@ -593,7 +611,13 @@ impl BattleEngine {
         let a0 = self.state.sides[0].alive_brought_count();
         let a1 = self.state.sides[1].alive_brought_count();
         match (a0 == 0, a1 == 0) {
-            (true, true) => Some(2), // tie sentinel
+            (true, true) => {
+                if let Some(self_ko) = self.state.last_self_ko_side {
+                    Some(1 - self_ko)
+                } else {
+                    Some(2) // tie sentinel
+                }
+            }
             (true, false) => Some(1),
             (false, true) => Some(0),
             (false, false) => None,
@@ -619,8 +643,11 @@ impl BattleEngine {
         }
         let mut need_switch = false;
         for side_state in &mut self.state.sides {
+            let ee = side_state
+                .active_mon_mut(0)
+                .is_some_and(|m| std::mem::take(&mut m.emergency_exit_pending));
             let active_dead = side_state.active_mon(0).is_none_or(|p| p.fainted);
-            if active_dead && !side_state.bench_alive_mon_ids().is_empty() {
+            if (active_dead || ee) && !side_state.bench_alive_mon_ids().is_empty() {
                 side_state.pending_force_switch = true;
                 need_switch = true;
             }
@@ -679,7 +706,7 @@ impl BattleEngine {
         };
         let mut spe = apply_boost(mon.stats[5] as u32, mon.boosts[4]);
         let ab = mon.ability_id(&self.dex);
-        let item = mon.item_id(&self.dex);
+        let item = self.eff_item_id(mon);
         let weather = self.effective_weather();
 
         // Weather, terrain, status, Unburden, Slow Start speed abilities
@@ -747,19 +774,17 @@ impl BattleEngine {
     }
 
     pub(super) fn is_grounded(&self, mon: &PokemonState) -> bool {
-        if self.state.field.gravity > 0
-            || mon.roost_grounded
-            || mon.item_id(&self.dex) == "ironball"
+        if self.state.field.gravity > 0 || mon.roost_grounded || self.eff_item_id(mon) == "ironball"
         {
             return true;
         }
         if mon.has_type(TypeId::Flying) {
             return false;
         }
-        if mon.ability_id(&self.dex) == "levitate" {
+        if self.eff_ability_id(mon) == "levitate" {
             return false;
         }
-        if mon.item_id(&self.dex) == "airballoon" {
+        if self.eff_item_id(mon) == "airballoon" {
             return false;
         }
         true

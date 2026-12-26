@@ -254,7 +254,7 @@ def check_battle_mask_vs_showdown_request(
                         ps_mask[4 + slot_i] = True
             if not any_mv:
                 ps_mask[14] = True
-        if not act.get("trapped"):
+        if not act.get("trapped") and not act.get("maybeTrapped"):
             for pos, mon in enumerate(side_mons):
                 if pos >= len(party_order):
                     continue

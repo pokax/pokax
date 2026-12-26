@@ -1123,6 +1123,256 @@ Adamant Nature
 - Swords Dance
 """
 
+# Stage 2 parity teams exercising all newly implemented Reg M-D abilities (236/236 = 100%)
+TEAM_ABILITIES_5 = """\
+Espeon @ Leftovers
+Ability: Magic Bounce
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Dazzling Gleam
+- Calm Mind
+- Expanding Force
+- Confuse Ray
+
+Palafin @ Choice Band
+Ability: Zero to Hero
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Flip Turn
+- Close Combat
+- Aqua Jet
+- Body Slam
+
+Aegislash @ Weakness Policy
+Ability: Stance Change
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- King's Shield
+- Iron Head
+- Close Combat
+- Flash Cannon
+
+Zoroark-Hisui @ Life Orb
+Ability: Illusion
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Bitter Malice
+- Flamethrower
+- Dark Pulse
+- Calm Mind
+
+Trevenant @ Lum Berry
+Ability: Harvest
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Drain Punch
+- Earthquake
+- Grassy Glide
+- Disable
+
+Tauros-Paldea-Combat @ Sitrus Berry
+Ability: Cud Chew
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Close Combat
+- Earthquake
+- Bulk Up
+- Protect
+"""
+
+TEAM_ABILITIES_6 = """\
+Golisopod @ Assault Vest
+Ability: Emergency Exit
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- First Impression
+- Aqua Jet
+- Close Combat
+- Drill Run
+
+Vileplume @ Big Root
+Ability: Effect Spore
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Giga Drain
+- Moonblast
+- Leech Seed
+- Charm
+
+Cofagrigus @ Rocky Helmet
+Ability: Mummy
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Body Press
+- Hex
+- Iron Defense
+- Haze
+
+Runerigus @ Leftovers
+Ability: Wandering Spirit
+Level: 50
+EVs: 32 HP / 32 Def / 2 Atk
+Impish Nature
+- Earthquake
+- Body Press
+- Calm Mind
+- Disable
+
+Appletun @ Sitrus Berry
+Ability: Ripen
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Apple Acid
+- Dragon Pulse
+- Giga Drain
+- Amnesia
+
+Gengar @ Focus Sash
+Ability: Cursed Body
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Hex
+- Dazzling Gleam
+- Energy Ball
+- Disable
+"""
+
+TEAM_ABILITIES_7 = """\
+Lopunny @ Choice Band
+Ability: Klutz
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Close Combat
+- Drain Punch
+- Encore
+- Acrobatics
+
+Glalie @ Leftovers
+Ability: Moody
+Level: 50
+EVs: 32 HP / 2 Def / 32 Spe
+Timid Nature
+- Freeze-Dry
+- Earthquake
+- Disable
+- Endure
+
+Weavile
+Ability: Pickpocket
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Fake Out
+- Brick Break
+- Foul Play
+- Aerial Ace
+
+Delphox
+Ability: Magician
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Flamethrower
+- Dazzling Gleam
+- Grass Knot
+- Encore
+
+Diggersby
+Ability: Pickup
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Fire Punch
+- Ice Punch
+- Bulk Up
+
+Castform @ Sitrus Berry
+Ability: Forecast
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Spe
+Modest Nature
+- Rain Dance
+- Hurricane
+- Flamethrower
+- Ice Beam
+"""
+
+TEAM_ABILITIES_8 = """\
+Stunfisk-Galar @ Leftovers
+Ability: Mimicry
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Earthquake
+- Flash Cannon
+- Foul Play
+- Pain Split
+
+Kecleon @ Focus Sash
+Ability: Color Change
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Fake Out
+- Drain Punch
+- Fire Punch
+- Ice Punch
+
+Morpeko @ Life Orb
+Ability: Hunger Switch
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Electric Terrain
+- Crunch
+- Fake Out
+- Brick Break
+
+Clefable @ Rocky Helmet
+Ability: Cute Charm
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Dazzling Gleam
+- Calm Mind
+- Encore
+- Air Slash
+
+Musharna @ Sitrus Berry
+Ability: Forewarn
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Moonblast
+- Energy Ball
+- Hypnosis
+- Calm Mind
+
+Florges @ Light Clay
+Ability: Flower Veil
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Moonblast
+- Giga Drain
+- Calm Mind
+- Misty Terrain
+"""
+
+
 
 
 

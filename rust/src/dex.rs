@@ -225,6 +225,14 @@ pub struct MoveData {
     pub heal_flag: bool,
     pub bypass_sub: bool,
     pub fail_encore: bool,
+    pub reflectable: bool,
+    pub charge: bool,
+    pub future_move: bool,
+    pub fail_copycat: bool,
+    pub no_sleep_talk: bool,
+    pub cant_use_twice: bool,
+    pub minimize_boost: bool,
+    pub wind: bool,
     pub multi_accuracy: bool,
     pub ignore_immunity_false: bool,
     pub ignore_defensive: bool,
@@ -242,6 +250,7 @@ pub struct ItemData {
     pub name: String,
     pub is_mega_stone: bool,
     pub is_berry: bool,
+    pub ignore_klutz: bool,
     pub callbacks: Vec<String>,
     pub core_ref: bool,
     pub support: SupportStatus,
@@ -252,6 +261,13 @@ pub struct AbilityData {
     pub idx: u16,
     pub id: String,
     pub name: String,
+    pub breakable: bool,
+    pub cant_suppress: bool,
+    pub fail_roleplay: bool,
+    pub fail_skill_swap: bool,
+    pub no_entrain: bool,
+    pub no_trace: bool,
+    pub no_transform: bool,
     pub callbacks: Vec<String>,
     pub core_ref: bool,
     pub support: SupportStatus,
@@ -854,6 +870,47 @@ pub fn is_implemented_ability(id: &str) -> bool {
             | "parentalbond"
             | "trace"
             | "embodyaspectwellspring"
+            // M3 Stage 2: Remaining 40 Reg M-D abilities -> 236/236 (100%)
+            | "anticipation"
+            | "colorchange"
+            | "commander"
+            | "costar"
+            | "cudchew"
+            | "curiousmedicine"
+            | "cursedbody"
+            | "cutecharm"
+            | "effectspore"
+            | "emergencyexit"
+            | "flowerveil"
+            | "forecast"
+            | "forewarn"
+            | "friendguard"
+            | "frisk"
+            | "gulpmissile"
+            | "harvest"
+            | "healer"
+            | "hospitality"
+            | "hungerswitch"
+            | "illusion"
+            | "imposter"
+            | "klutz"
+            | "magicbounce"
+            | "magician"
+            | "mimicry"
+            | "minus"
+            | "moody"
+            | "mummy"
+            | "pickpocket"
+            | "pickup"
+            | "plus"
+            | "receiver"
+            | "ripen"
+            | "shieldsdown"
+            | "stancechange"
+            | "symbiosis"
+            | "telepathy"
+            | "wanderingspirit"
+            | "zerotohero"
     )
 }
 
@@ -1160,6 +1217,14 @@ impl Dex {
                     heal_flag: flag("heal"),
                     bypass_sub: flag("bypasssub"),
                     fail_encore: flag("failencore"),
+                    reflectable: flag("reflectable"),
+                    charge: flag("charge"),
+                    future_move: flag("futuremove"),
+                    fail_copycat: flag("failcopycat"),
+                    no_sleep_talk: flag("nosleeptalk"),
+                    cant_use_twice: flag("cantusetwice"),
+                    minimize_boost: flag("minimize"),
+                    wind: flag("wind"),
                     multi_accuracy: mv
                         .get("multiaccuracy")
                         .and_then(|v| v.as_bool())
@@ -1226,6 +1291,14 @@ impl Dex {
                 heal_flag: false,
                 bypass_sub: false,
                 fail_encore: false,
+                reflectable: false,
+                charge: false,
+                future_move: false,
+                fail_copycat: true,
+                no_sleep_talk: true,
+                cant_use_twice: false,
+                minimize_boost: false,
+                wind: false,
                 multi_accuracy: false,
                 ignore_immunity_false: false,
                 ignore_defensive: false,
@@ -1267,6 +1340,17 @@ impl Dex {
                     }
                 }
                 let is_berry = iv.get("isBerry").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ignore_klutz = matches!(
+                    id.as_str(),
+                    "abilityshield"
+                        | "machobrace"
+                        | "poweranklet"
+                        | "powerband"
+                        | "powerbelt"
+                        | "powerbracer"
+                        | "powerlens"
+                        | "powerweight"
+                );
                 let callbacks: Vec<String> = iv
                     .get("callbacks")
                     .and_then(|v| v.as_array())
@@ -1292,6 +1376,7 @@ impl Dex {
                     name,
                     is_mega_stone,
                     is_berry,
+                    ignore_klutz,
                     callbacks,
                     core_ref,
                     support,
@@ -1344,11 +1429,26 @@ impl Dex {
                     SupportStatus::Unsupported
                 };
 
+                let aflags = av.get("flags").and_then(|v| v.as_object());
+                let aflag = |k: &str| {
+                    aflags
+                        .and_then(|o| o.get(k))
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        != 0
+                };
                 abilities_by_id.insert(id.clone(), i);
                 abilities.push(AbilityData {
                     idx: (i + 1) as u16,
                     id,
                     name,
+                    breakable: aflag("breakable"),
+                    cant_suppress: aflag("cantsuppress"),
+                    fail_roleplay: aflag("failroleplay"),
+                    fail_skill_swap: aflag("failskillswap"),
+                    no_entrain: aflag("noentrain"),
+                    no_trace: aflag("notrace"),
+                    no_transform: aflag("notransform"),
                     callbacks,
                     core_ref,
                     support,

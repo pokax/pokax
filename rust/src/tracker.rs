@@ -6,41 +6,61 @@
 use crate::dex::{Dex, TypeId};
 use crate::pkai::{
     codec::singles_63, ActionCandidate, FormatShape, ItemState, MajorStatus, Phase, PkAIAction,
-    PkAIEvent, PreviewMon, Side, SlotRequest, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM,
+    PkAIEvent, PokeType, PreviewMon, Side, SlotRequest, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM,
 };
 use crate::ruleset::RulesetSpec;
 use crate::state::{Status, Terrain, Weather};
 
+#[inline]
+fn type_from_pkai(t: PokeType) -> TypeId {
+    match t {
+        PokeType::Normal => TypeId::Normal,
+        PokeType::Fighting => TypeId::Fighting,
+        PokeType::Flying => TypeId::Flying,
+        PokeType::Poison => TypeId::Poison,
+        PokeType::Ground => TypeId::Ground,
+        PokeType::Rock => TypeId::Rock,
+        PokeType::Bug => TypeId::Bug,
+        PokeType::Ghost => TypeId::Ghost,
+        PokeType::Steel => TypeId::Steel,
+        PokeType::Fire => TypeId::Fire,
+        PokeType::Water => TypeId::Water,
+        PokeType::Grass => TypeId::Grass,
+        PokeType::Electric => TypeId::Electric,
+        PokeType::Psychic => TypeId::Psychic,
+        PokeType::Ice => TypeId::Ice,
+        PokeType::Dragon => TypeId::Dragon,
+        PokeType::Dark => TypeId::Dark,
+        PokeType::Fairy => TypeId::Fairy,
+        PokeType::Stellar | PokeType::Typeless => TypeId::Typeless,
+    }
+}
+
 pub const EVENT_HISTORY_LEN: usize = 32;
 pub const EVENT_FEAT_DIM: usize = 10;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TrackedMove {
     pub move_idx: Option<usize>,
-    pub move_id: String,
     pub pp: u8,
     pub max_pp: u8,
     pub revealed: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub struct TrackedMon {
     pub mon_id: u8,
     pub species_idx: Option<usize>,
-    pub species_id: String,
     pub level: u8,
     pub hp_num: u16,
     pub hp_den: u16,
     pub status: Status,
     pub status_turns: u8,
     pub ability_idx: Option<usize>,
-    pub ability_id: String,
     pub base_ability_idx: Option<usize>,
-    pub base_ability_id: String,
     pub item_idx: Option<usize>,
-    pub item_id: String,
     pub item_consumed: bool,
-    pub tera_type: Option<String>,
+    pub tera_type: Option<TypeId>,
     pub terastallized: bool,
     pub types_override: Option<[TypeId; 2]>,
     pub types_override_has_second: bool,
@@ -78,18 +98,14 @@ impl Default for TrackedMon {
         Self {
             mon_id: 0,
             species_idx: None,
-            species_id: String::new(),
             level: 50,
             hp_num: 100,
             hp_den: 100,
             status: Status::None,
             status_turns: 0,
             ability_idx: None,
-            ability_id: String::new(),
             base_ability_idx: None,
-            base_ability_id: String::new(),
             item_idx: None,
-            item_id: String::new(),
             item_consumed: false,
             tera_type: None,
             terastallized: false,
@@ -127,6 +143,24 @@ impl Default for TrackedMon {
 }
 
 impl TrackedMon {
+    #[inline]
+    pub fn ability_id<'a>(&self, dex: &'a Dex) -> &'a str {
+        self.ability_idx
+            .map(|i| dex.abilities[i].id.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
+    pub fn item_id<'a>(&self, dex: &'a Dex) -> &'a str {
+        if self.item_consumed {
+            return "";
+        }
+        self.item_idx
+            .map(|i| dex.items[i].id.as_str())
+            .unwrap_or("")
+    }
+
+    #[inline]
     pub fn hp_frac(&self) -> f32 {
         if self.fainted || self.hp_den == 0 {
             0.0
@@ -149,7 +183,6 @@ impl TrackedMon {
     pub fn clear_volatiles_on_switch_out(&mut self) {
         self.is_active = false;
         self.ability_idx = self.base_ability_idx;
-        self.ability_id = self.base_ability_id.clone();
         self.types_override = None;
         self.types_override_has_second = false;
         self.boosts = [0; 7];
@@ -174,28 +207,25 @@ impl TrackedMon {
     }
 
     pub fn record_move_used(&mut self, move_id: &str, pp_cost: u8, dex: &Dex) {
-        let m_idx = dex.move_idx(move_id);
+        let Some(m_idx) = dex.move_idx(move_id) else {
+            return;
+        };
         for slot in &mut self.moves {
-            if slot.move_id == move_id {
+            if slot.move_idx == Some(m_idx) {
                 slot.revealed = true;
                 slot.pp = slot.pp.saturating_sub(pp_cost);
                 return;
             }
         }
         for slot in &mut self.moves {
-            if !slot.revealed && slot.move_id.is_empty() {
-                let max_pp = m_idx
-                    .map(|i| {
-                        let m = &dex.moves[i];
-                        if m.no_pp_boosts {
-                            m.pp
-                        } else {
-                            (m.pp.min(20) / 5 + 1) * 4
-                        }
-                    })
-                    .unwrap_or(16);
-                slot.move_idx = m_idx;
-                slot.move_id = move_id.to_string();
+            if !slot.revealed && slot.move_idx.is_none() {
+                let m = &dex.moves[m_idx];
+                let max_pp = if m.no_pp_boosts {
+                    m.pp
+                } else {
+                    (m.pp.min(20) / 5 + 1) * 4
+                };
+                slot.move_idx = Some(m_idx);
                 slot.max_pp = max_pp;
                 slot.pp = max_pp.saturating_sub(pp_cost);
                 slot.revealed = true;
@@ -205,7 +235,7 @@ impl TrackedMon {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct TrackedSide {
     pub mons: [TrackedMon; 6],
     pub team_len: usize,
@@ -346,11 +376,10 @@ impl Tracker {
         for (i, pm) in list.iter().take(6).enumerate() {
             let mon = &mut side.mons[i];
             mon.mon_id = pm.mon_id.as_u8();
-            mon.species_id = pm.species.clone();
             mon.species_idx = dex.species_idx(&pm.species);
             mon.level = pm.level;
             mon.revealed = is_own;
-            mon.tera_type = pm.tera_type.map(|t| format!("{t:?}"));
+            mon.tera_type = pm.tera_type.map(type_from_pkai);
             if let Some(stats) = pm.stats {
                 mon.known_stats = Some(stats);
                 mon.hp_num = stats[0];
@@ -361,13 +390,10 @@ impl Tracker {
             }
             mon.known_sp = pm.sp;
             if let Some(ab) = &pm.ability {
-                mon.ability_id = ab.clone();
                 mon.ability_idx = dex.ability_idx(ab);
-                mon.base_ability_id = ab.clone();
                 mon.base_ability_idx = mon.ability_idx;
             }
             if let Some(it) = &pm.item {
-                mon.item_id = it.clone();
                 mon.item_idx = dex.item_idx(it);
             }
             if let Some(mvs) = &pm.moves {
@@ -385,7 +411,6 @@ impl Tracker {
                         .unwrap_or(16);
                     mon.moves[j] = TrackedMove {
                         move_idx: midx,
-                        move_id: mid.clone(),
                         pp: max_pp,
                         max_pp,
                         revealed: true,
@@ -393,6 +418,115 @@ impl Tracker {
                 }
             }
         }
+    }
+
+    /// Zero-allocation initialization for `EmitMode::Headless`, matching `StartBattle` +
+    /// viewer-filtered `TeamPreview` bit-for-bit without constructing temporary `PreviewMon` Vecs.
+    pub fn init_headless_battle(
+        &mut self,
+        shape: FormatShape,
+        open_team_sheets: bool,
+        ruleset: RulesetSpec,
+        sides_pokemon: [&[crate::state::PokemonState]; 2],
+    ) {
+        self.shape = shape;
+        self.active_slots = shape.active_slots;
+        self.bring_size = shape.bring_size;
+        self.open_team_sheets = open_team_sheets;
+        self.ruleset = ruleset;
+        self.phase = Phase::TeamPreview;
+
+        let own_idx = self.viewer_side.min(1);
+        let opp_idx = 1 - own_idx;
+        for (rel_s, abs_s, full_info, is_own) in [
+            (0usize, own_idx, true, true),
+            (1usize, opp_idx, open_team_sheets, open_team_sheets),
+        ] {
+            let list = sides_pokemon[abs_s];
+            let side = &mut self.sides[rel_s];
+            side.team_len = list.len().min(6);
+            for (i, p) in list.iter().take(6).enumerate() {
+                let mon = &mut side.mons[i];
+                mon.mon_id = p.mon_id;
+                mon.species_idx = Some(p.base_species_idx);
+                mon.level = p.level;
+                mon.revealed = is_own;
+                if full_info {
+                    mon.known_stats = if rel_s == 0 { Some(p.stats) } else { None };
+                    if let Some(st) = mon.known_stats {
+                        mon.hp_num = st[0];
+                        mon.hp_den = st[0];
+                    } else {
+                        mon.hp_num = 100;
+                        mon.hp_den = 100;
+                    }
+                    mon.known_sp = if rel_s == 0 { Some(p.sp) } else { None };
+                    mon.ability_idx = p.base_ability_idx;
+                    mon.base_ability_idx = p.base_ability_idx;
+                    mon.item_idx = p.item_idx;
+                    for (j, ms) in p.moves_slice().iter().enumerate() {
+                        mon.moves[j] = TrackedMove {
+                            move_idx: Some(ms.move_idx),
+                            pp: ms.max_pp,
+                            max_pp: ms.max_pp,
+                            revealed: true,
+                        };
+                    }
+                } else {
+                    mon.hp_num = 100;
+                    mon.hp_den = 100;
+                }
+            }
+        }
+    }
+
+    /// Zero-allocation fast request update for `EmitMode::Headless`, matching `feed(PkAIEvent::Request)`
+    /// bit-for-bit without building `Vec<PkAIAction>` or cloning `SlotRequest` Vecs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_request_fast(
+        &mut self,
+        turn: u16,
+        phase: Phase,
+        needs_action: bool,
+        shape: FormatShape,
+        slot_req: Option<SlotRequest>,
+        legal_switch_mask: u8,
+        preview_mask: [bool; PREVIEW_ACTION_DIM],
+        battle_mask: [bool; BATTLE_ACTION_DIM],
+        own_pokemon: &[crate::state::PokemonState],
+    ) {
+        self.turn = turn;
+        self.phase = phase;
+        self.needs_action = needs_action;
+        self.shape = shape;
+        self.active_slots = shape.active_slots;
+        self.bring_size = shape.bring_size;
+        self.slot_requests.clear();
+        if let Some(sr) = slot_req {
+            self.can_mega = sr.can_mega;
+            self.can_tera = sr.can_tera;
+            self.trapped = sr.trapped;
+            self.slot_requests.push(sr);
+        } else {
+            self.can_mega = false;
+            self.can_tera = false;
+            self.trapped = false;
+        }
+        self.legal_switch_mask = legal_switch_mask;
+        self.legal_revive_mask = 0;
+        for p in own_pokemon {
+            let idx = p.mon_id as usize;
+            if idx < 6 {
+                if p.brought {
+                    self.sides[0].mons[idx].brought = true;
+                }
+                if self.sides[0].mons[idx].known_stats != Some(p.stats) {
+                    self.sides[0].mons[idx].known_stats = Some(p.stats);
+                }
+            }
+        }
+        self.preview_mask = preview_mask;
+        self.battle_mask = battle_mask;
     }
 
     /// Return a Mortal-style multi-mode `ActionCandidate` snapshot.
@@ -487,22 +621,42 @@ impl Tracker {
                 }
                 self.preview_mask = [false; PREVIEW_ACTION_DIM];
                 self.battle_mask = [false; BATTLE_ACTION_DIM];
-                for act in legal_actions {
-                    match act {
-                        PkAIAction::TeamSelect { order } => {
-                            let raw: Vec<u8> = order.iter().map(|m| m.as_u8()).collect();
-                            if let Some(idx) = singles_63::order_to_preview_index(&raw) {
-                                self.preview_mask[idx] = true;
-                            }
-                        }
-                        other => {
-                            if let Some(idx) =
-                                singles_63::encode_battle_action(other, self.ruleset.gimmick)
-                            {
-                                if idx < BATTLE_ACTION_DIM {
-                                    self.battle_mask[idx] = true;
+                if !legal_actions.is_empty() {
+                    for act in legal_actions {
+                        match act {
+                            PkAIAction::TeamSelect { order } => {
+                                let raw: Vec<u8> = order.iter().map(|m| m.as_u8()).collect();
+                                if let Some(idx) = singles_63::order_to_preview_index(&raw) {
+                                    self.preview_mask[idx] = true;
                                 }
                             }
+                            other => {
+                                if let Some(idx) =
+                                    singles_63::encode_battle_action(other, self.ruleset.gimmick)
+                                {
+                                    if idx < BATTLE_ACTION_DIM {
+                                        self.battle_mask[idx] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    // Derive bitmasks directly from ActionCandidate when `legal_actions` is omitted
+                    if self.phase == Phase::TeamPreview && self.needs_action {
+                        let n = self.sides[0].team_len as u8;
+                        for (idx, slot) in self.preview_mask.iter_mut().enumerate() {
+                            if let Some([a, b, c]) = singles_63::preview_index_to_order(idx) {
+                                if a < n && b < n && c < n {
+                                    *slot = true;
+                                }
+                            }
+                        }
+                    }
+                    if self.phase != Phase::TeamPreview {
+                        let bits = self.action_candidate().singles_63_battle_mask_bits();
+                        for (idx, slot) in self.battle_mask.iter_mut().enumerate() {
+                            *slot = ((bits >> idx) & 1) != 0;
                         }
                     }
                 }
@@ -599,7 +753,6 @@ impl Tracker {
                     mon.is_active = true;
                     mon.brought = true;
                     mon.revealed = true;
-                    mon.species_id = species.clone();
                     mon.species_idx = dex.species_idx(species);
                     mon.hp_num = *hp_num;
                     mon.hp_den = *hp_den;
@@ -641,7 +794,6 @@ impl Tracker {
                 mon.is_active = true;
                 mon.brought = true;
                 mon.revealed = true;
-                mon.species_id = species.clone();
                 mon.species_idx = dex.species_idx(species);
                 mon.hp_num = *hp_num;
                 mon.hp_den = *hp_den;
@@ -669,17 +821,13 @@ impl Tracker {
                 self.sides[rs].mega_used = true;
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.is_mega = true;
-                mon.species_id = new_species.clone();
                 mon.species_idx = dex.species_idx(new_species);
                 mon.types_override = None;
                 mon.types_override_has_second = false;
-                mon.item_id = item.clone();
                 mon.item_idx = dex.item_idx(item);
                 if let Some(sp_i) = mon.species_idx {
                     if let Some(ab) = dex.species[sp_i].abilities.first() {
-                        mon.ability_id = ab.clone();
                         mon.ability_idx = dex.ability_idx(ab);
-                        mon.base_ability_id = ab.clone();
                         mon.base_ability_idx = mon.ability_idx;
                     }
                 }
@@ -706,7 +854,7 @@ impl Tracker {
                 self.sides[rs].tera_used = true;
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.terastallized = true;
-                mon.tera_type = Some(format!("{tera_type:?}"));
+                mon.tera_type = Some(type_from_pkai(*tera_type));
                 self.push_event_token([
                     3.5,
                     rs as f32,
@@ -729,7 +877,6 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
-                mon.species_id = new_species.clone();
                 mon.species_idx = dex.species_idx(new_species);
                 mon.types_override = None;
                 mon.types_override_has_second = false;
@@ -766,13 +913,11 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
-                if mon.base_ability_id.is_empty() {
+                if mon.base_ability_idx.is_none() {
                     if let Some(old) = old_ability {
-                        mon.base_ability_id = old.clone();
                         mon.base_ability_idx = dex.ability_idx(old);
                     }
                 }
-                mon.ability_id = ability.clone();
                 mon.ability_idx = dex.ability_idx(ability);
             }
             PkAIEvent::MoveSetChange {
@@ -788,7 +933,6 @@ impl Tracker {
                     let midx = dex.move_idx(mid);
                     mon.moves[j] = TrackedMove {
                         move_idx: midx,
-                        move_id: mid.clone(),
                         pp: *pp,
                         max_pp: (*pp).max(5),
                         revealed: true,
@@ -807,7 +951,7 @@ impl Tracker {
                 let opp_rs = 1 - rs;
                 let opp_pressure = self.sides[opp_rs].active_mon_ids[0].is_some_and(|oid| {
                     let om = &self.sides[opp_rs].mons[oid as usize];
-                    !om.fainted && om.ability_id == "pressure"
+                    !om.fainted && om.ability_id(dex) == "pressure"
                 });
                 let pressure_applies = opp_pressure
                     && dex.move_idx(move_id).is_some_and(|idx| {
@@ -1058,10 +1202,8 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
-                mon.ability_id = ability.clone();
                 mon.ability_idx = dex.ability_idx(ability);
-                if mon.base_ability_id.is_empty() {
-                    mon.base_ability_id = ability.clone();
+                if mon.base_ability_idx.is_none() {
                     mon.base_ability_idx = mon.ability_idx;
                 }
             }
@@ -1074,7 +1216,6 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
-                mon.item_id = item.clone();
                 mon.item_idx = dex.item_idx(item);
                 mon.item_consumed = matches!(state, ItemState::Consumed | ItemState::Removed);
             }
@@ -1087,11 +1228,13 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
-                for m in &mut mon.moves {
-                    if m.move_id == *move_id {
-                        let new_pp = (m.pp as i16 + *delta as i16).clamp(0, m.max_pp as i16);
-                        m.pp = new_pp as u8;
-                        break;
+                if let Some(target_idx) = dex.move_idx(move_id) {
+                    for m in &mut mon.moves {
+                        if m.move_idx == Some(target_idx) {
+                            let new_pp = (m.pp as i16 + *delta as i16).clamp(0, m.max_pp as i16);
+                            m.pp = new_pp as u8;
+                            break;
+                        }
                     }
                 }
             }

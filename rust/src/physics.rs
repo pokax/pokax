@@ -50,11 +50,11 @@ pub fn visible_speed_bounds(
         lo *= 2.0;
         hi *= 2.0;
     }
-    if !mon.item_consumed && mon.item_id == "choicescarf" {
+    if !mon.item_consumed && mon.item_id(dex) == "choicescarf" {
         lo *= 1.5;
         hi *= 1.5;
     }
-    match mon.ability_id.as_str() {
+    match mon.ability_id(dex) {
         "swiftswim" if weather == Weather::Rain => {
             lo *= 2.0;
             hi *= 2.0;
@@ -189,15 +189,16 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
             let mut atk = atk_base * stage_mult(me.boosts[if is_phys { 0 } else { 2 }]);
             let mut def = (if is_phys { opp_def } else { opp_spd })
                 * stage_mult(opp.boosts[if is_phys { 1 } else { 3 }]);
+            let me_item = me.item_id(dex);
             if !me.item_consumed {
-                if is_phys && me.item_id == "choiceband" {
+                if is_phys && me_item == "choiceband" {
                     atk *= 1.5;
                 }
-                if !is_phys && me.item_id == "choicespecs" {
+                if !is_phys && me_item == "choicespecs" {
                     atk *= 1.5;
                 }
             }
-            if !opp.item_consumed && !is_phys && opp.item_id == "assaultvest" {
+            if !opp.item_consumed && !is_phys && opp.item_id(dex) == "assaultvest" {
                 def *= 1.5;
             }
             let base = (((2.0 * me.level as f32 / 5.0 + 2.0) * mv.base_power as f32 * atk
@@ -205,10 +206,14 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
                 / 50.0)
                 + 2.0;
             let mut mult = eff_mult * if is_stab { 1.5 } else { 1.0 };
-            if is_phys && me.status == Status::Brn && me.ability_id != "guts" && mv.id != "facade" {
+            if is_phys
+                && me.status == Status::Brn
+                && me.ability_id(dex) != "guts"
+                && mv.id != "facade"
+            {
                 mult *= 0.5;
             }
-            if !me.item_consumed && me.item_id == "lifeorb" {
+            if !me.item_consumed && me_item == "lifeorb" {
                 mult *= 1.3;
             }
             if tracker.weather == Weather::Sun {

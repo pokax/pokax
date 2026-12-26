@@ -1,0 +1,453 @@
+//! Berry, herb, terrain seed, and reactive item trigger handlers.
+
+use crate::pkai::{BoostStage, ItemState, PkAIEvent, Slot};
+use crate::state::{Status, Terrain};
+
+use super::{pk_boosts, pk_mon, pk_side, pk_stat, pk_status, BattleEngine};
+
+impl BattleEngine {
+    pub(super) fn foe_has_unnerve(&self, side: usize) -> bool {
+        self.state.sides[1 - side]
+            .active_mon(0)
+            .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "unnerve")
+    }
+
+    pub(super) fn mark_unburden_if_needed(&mut self, side: usize, mon_id: u8) {
+        if self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "unburden" {
+            self.state.sides[side].pokemon[mon_id as usize].unburden = true;
+        }
+    }
+
+    pub(super) fn on_berry_eaten(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if !mon.fainted && mon.ability_id(&self.dex) == "cheekpouch" {
+            let heal = (mon.max_hp / 3).max(1);
+            self.heal_mon(side, heal, "cheekpouch");
+        }
+    }
+
+    pub(super) fn check_switch_in_items(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted {
+            return;
+        }
+        if mon.item_id(&self.dex) == "airballoon" && self.state.field.gravity == 0 {
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "airballoon".to_string(),
+                state: ItemState::Held,
+            });
+        }
+        self.check_terrain_seed(side);
+        self.check_status_berries(side);
+        self.check_hp_berries(side);
+        self.check_leppa_berry(side);
+    }
+
+    pub(super) fn check_terrain_seed(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed {
+            return;
+        }
+        let item = mon.item_id(&self.dex);
+        let match_stat = match (item, self.state.field.terrain) {
+            ("electricseed", Terrain::Electric) => Some((1usize, "electricseed")),
+            ("grassyseed", Terrain::Grassy) => Some((1usize, "grassyseed")),
+            ("mistyseed", Terrain::Misty) => Some((3usize, "mistyseed")),
+            ("psychicseed", Terrain::Psychic) => Some((3usize, "psychicseed")),
+            _ => None,
+        };
+        if let Some((stat_idx, item_name)) = match_stat {
+            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: item_name.to_string(),
+                state: ItemState::Consumed,
+            });
+            self.apply_stat_boost(side, stat_idx, 1, false);
+        }
+    }
+
+    pub(super) fn check_status_berries(&mut self, side: usize) {
+        if self.foe_has_unnerve(side) {
+            return;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed || mon.status == Status::None {
+            return;
+        }
+        let item = mon.item_id(&self.dex);
+        let st = mon.status;
+        let matches = item == "lumberry"
+            || matches!(
+                (item, st),
+                ("cheriberry", Status::Par)
+                    | ("chestoberry", Status::Slp)
+                    | ("pechaberry", Status::Psn | Status::Tox)
+                    | ("rawstberry", Status::Brn)
+                    | ("aspearberry", Status::Frz)
+            );
+        if matches {
+            let item_name = item.to_string();
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.item_consumed = true;
+            m.status = Status::None;
+            m.status_turns = 0;
+            m.toxic_counter = 0;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: item_name.clone(),
+                state: ItemState::Consumed,
+            });
+            self.emit_public(PkAIEvent::CureStatus {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                status: pk_status(st.as_str()),
+                source: item_name,
+            });
+            self.on_berry_eaten(side);
+        }
+    }
+
+    pub(super) fn check_confusion_berries(&mut self, side: usize) {
+        if self.foe_has_unnerve(side) {
+            return;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed || mon.confusion_turns == 0 {
+            return;
+        }
+        let item = mon.item_id(&self.dex);
+        if matches!(item, "persimberry" | "lumberry") {
+            let item_name = item.to_string();
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.item_consumed = true;
+            m.confusion_turns = 0;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: item_name,
+                state: ItemState::Consumed,
+            });
+            self.emit_public(PkAIEvent::Volatile {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                volatile: "confusion".to_string(),
+                active: false,
+                detail: None,
+                duration: None,
+                sub_hp: None,
+            });
+            self.on_berry_eaten(side);
+        }
+    }
+
+    pub(super) fn check_leppa_berry(&mut self, side: usize) {
+        if self.foe_has_unnerve(side) {
+            return;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed || mon.item_id(&self.dex) != "leppaberry" {
+            return;
+        }
+        let zero_slot = mon.moves_slice().iter().position(|ms| ms.pp == 0);
+        if let Some(slot) = zero_slot {
+            let add_pp = if mon.ability_id(&self.dex) == "ripen" {
+                20
+            } else {
+                10
+            };
+            let (mv_id, added) = {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.item_consumed = true;
+                let ms = &mut m.moves[slot];
+                let before = ms.pp;
+                ms.pp = (ms.pp + add_pp).min(ms.max_pp);
+                (
+                    self.dex.moves[ms.move_idx].id.clone(),
+                    (ms.pp - before) as i8,
+                )
+            };
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "leppaberry".to_string(),
+                state: ItemState::Consumed,
+            });
+            if added > 0 {
+                self.emit_public(PkAIEvent::PpChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    move_id: mv_id,
+                    delta: added,
+                });
+            }
+            self.on_berry_eaten(side);
+        }
+    }
+
+    pub(super) fn check_mental_herb(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed || mon.item_id(&self.dex) != "mentalherb" {
+            return;
+        }
+        if mon.taunt_turns > 0 || mon.encore_turns > 0 || mon.disable_turns > 0 {
+            let (had_t, had_e, had_d) = (
+                mon.taunt_turns > 0,
+                mon.encore_turns > 0,
+                mon.disable_turns > 0,
+            );
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.item_consumed = true;
+            m.taunt_turns = 0;
+            m.encore_turns = 0;
+            m.encore_move_idx = None;
+            m.disable_turns = 0;
+            m.disable_move_idx = None;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "mentalherb".to_string(),
+                state: ItemState::Consumed,
+            });
+            if had_t {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "taunt".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+            if had_e {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "encore".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+            if had_d {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "disable".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+        }
+    }
+
+    pub(super) fn check_hp_berries(&mut self, side: usize) {
+        if self.foe_has_unnerve(side) {
+            return;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed {
+            return;
+        }
+        let item = mon.item_id(&self.dex);
+        let hp = mon.hp;
+        let max_hp = mon.max_hp;
+        if item == "sitrusberry" && hp * 2 <= max_hp {
+            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "sitrusberry".to_string(),
+                state: ItemState::Consumed,
+            });
+            self.heal_mon(side, (max_hp / 4).max(1), "sitrusberry");
+            self.on_berry_eaten(side);
+        } else if item == "oranberry" && hp * 2 <= max_hp {
+            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
+            self.mark_unburden_if_needed(side, mon_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "oranberry".to_string(),
+                state: ItemState::Consumed,
+            });
+            self.heal_mon(side, 10, "oranberry");
+            self.on_berry_eaten(side);
+        }
+    }
+
+    pub(super) fn flush_reactive_herbs(&mut self) {
+        for side in 0..2 {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            let mon = &self.state.sides[side].pokemon[mon_id as usize];
+            if mon.fainted {
+                continue;
+            }
+            // 1. Opportunist ability copies foe positive boosts (cannot re-trigger foe Opportunist/Mirror Herb)
+            if mon.ability_id(&self.dex) == "opportunist" && mon.opportunist_ready {
+                let boosts = mon.opportunist_boosts;
+                {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.opportunist_ready = false;
+                    m.opportunist_boosts = [0; 7];
+                }
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    ability: "opportunist".to_string(),
+                });
+                for (st_i, &d) in boosts.iter().enumerate() {
+                    if d <= 0 {
+                        continue;
+                    }
+                    let actual = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        let old = m.boosts[st_i];
+                        let new_val = (old + d).clamp(-6, 6);
+                        m.boosts[st_i] = new_val;
+                        new_val - old
+                    };
+                    if actual != 0 {
+                        self.emit_public(PkAIEvent::Boost {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            stat: pk_stat(st_i),
+                            delta: BoostStage::clamped(actual),
+                            source: None,
+                        });
+                    }
+                }
+            }
+            let mon = &self.state.sides[side].pokemon[mon_id as usize];
+            if mon.item_consumed {
+                continue;
+            }
+            let item = mon.item_id(&self.dex);
+            if item == "whiteherb" {
+                let has_neg = mon.boosts.iter().any(|&b| b < 0);
+                if has_neg {
+                    let new_boosts = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.item_consumed = true;
+                        for b in &mut m.boosts {
+                            if *b < 0 {
+                                *b = 0;
+                            }
+                        }
+                        m.boosts
+                    };
+                    self.mark_unburden_if_needed(side, mon_id);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        item: "whiteherb".to_string(),
+                        state: ItemState::Consumed,
+                    });
+                    self.emit_public(PkAIEvent::SetBoosts {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        boosts: pk_boosts(new_boosts),
+                        source: "whiteherb".to_string(),
+                    });
+                }
+            } else if item == "mirrorherb" && mon.mirror_herb_ready {
+                let boosts = mon.mirror_herb_boosts;
+                {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.item_consumed = true;
+                    m.mirror_herb_ready = false;
+                    m.mirror_herb_boosts = [0; 7];
+                }
+                self.mark_unburden_if_needed(side, mon_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: "mirrorherb".to_string(),
+                    state: ItemState::Consumed,
+                });
+                // Apply copied boosts directly (cannot re-trigger opponent's Mirror Herb!)
+                for (st_i, &d) in boosts.iter().enumerate() {
+                    if d <= 0 {
+                        continue;
+                    }
+                    let actual = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        let old = m.boosts[st_i];
+                        let new_val = (old + d).clamp(-6, 6);
+                        m.boosts[st_i] = new_val;
+                        new_val - old
+                    };
+                    if actual != 0 {
+                        self.emit_public(PkAIEvent::Boost {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            stat: pk_stat(st_i),
+                            delta: BoostStage::clamped(actual),
+                            source: None,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}

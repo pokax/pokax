@@ -1,0 +1,1878 @@
+//! Damage calculation, type effectiveness, hit triggers, secondaries, status, and stat boosts.
+
+use crate::dex::{MoveCategory, MoveData, MultiHit, TypeId};
+use crate::pkai::{BoostStage, Gender, ItemState, PkAIEvent, Slot};
+use crate::state::{PokemonState, Status, Terrain, Weather};
+
+use super::{
+    apply_boost, chain_mod, modify_frac, pk_mon, pk_side, pk_stat, pk_status, poke_round_4096,
+    BattleEngine,
+};
+
+impl BattleEngine {
+    pub(super) fn move_effectiveness(
+        &self,
+        mv: &MoveData,
+        atk_side: usize,
+        def_side: usize,
+    ) -> Option<i8> {
+        let def = self.state.sides[def_side].active_mon(0)?;
+        let atk = self.state.sides[atk_side].active_mon(0)?;
+        let gravity = self.state.field.gravity > 0;
+        let def_item = def.item_id(&self.dex);
+        // Air Balloon grants Ground immunity while held (unless Gravity)
+        if mv.move_type == TypeId::Ground && def_item == "airballoon" && !gravity {
+            return None;
+        }
+        // Iron Ball grounds Flying types and makes Ground moves neutral (0) against them
+        if mv.move_type == TypeId::Ground
+            && def_item == "ironball"
+            && def.has_type(TypeId::Flying)
+            && !gravity
+        {
+            return Some(0);
+        }
+        let (eff_types, eff_has_second) = if def.roost_grounded && def.has_type(TypeId::Flying) {
+            if !def.has_second_type {
+                ([TypeId::Normal, TypeId::Normal], false)
+            } else if def.types[0] == TypeId::Flying {
+                ([def.types[1], def.types[1]], false)
+            } else {
+                ([def.types[0], def.types[0]], false)
+            }
+        } else {
+            (def.types, def.has_second_type)
+        };
+        let mut eff = self
+            .dex
+            .type_effectiveness(mv.move_type, eff_types, eff_has_second);
+        // Freeze-Dry is super-effective against Water
+        if mv.id == "freezedry" && def.has_type(TypeId::Water) {
+            eff = Some(eff.unwrap_or(0) + 2);
+        }
+        // Scrappy / Mind's Eye bypass Ghost immunity for Normal/Fighting
+        if eff.is_none()
+            && matches!(mv.move_type, TypeId::Normal | TypeId::Fighting)
+            && matches!(atk.ability_id(&self.dex), "scrappy" | "mindseye")
+        {
+            eff = Some(0);
+        }
+        // Flying Press adds Flying effectiveness onto Fighting effectiveness
+        if mv.id == "flyingpress" {
+            if let Some(base_eff) = eff {
+                let fly_eff = self
+                    .dex
+                    .type_effectiveness(TypeId::Flying, eff_types, eff_has_second)
+                    .unwrap_or(0);
+                eff = Some(base_eff + fly_eff);
+            }
+        }
+        eff
+    }
+
+    /// Exact Showdown Gen 9 / Champions damage calculation (`sim/battle-actions.ts`).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compute_damage(
+        &mut self,
+        side: usize,
+        opp: usize,
+        mv: &MoveData,
+        is_struggle: bool,
+        gem_active: bool,
+        type_changer_boosted: bool,
+        has_remaining_move: bool,
+        hit_i: u8,
+    ) -> (u16, bool, i8) {
+        let atk_mon = *self.state.sides[side].active_mon(0).unwrap();
+        let def_mon = *self.state.sides[opp].active_mon(0).unwrap();
+        let atk_ab = atk_mon.ability_id(&self.dex);
+        let def_ab = def_mon.ability_id(&self.dex);
+        let mold_breaker = matches!(atk_ab, "moldbreaker" | "teravolt" | "turboblaze");
+        let is_phys = mv.category == MoveCategory::Physical;
+        let bypass_sub = mv.sound || mv.bypass_sub || matches!(atk_ab, "infiltrator" | "stalwart");
+        let hits_sub = def_mon.substitute_hp > 0 && !bypass_sub;
+
+        // Disguise / Ice Face active check (when not Mold Breaker and not hitting Substitute)
+        let disguise_intact = !mold_breaker
+            && !hits_sub
+            && def_ab == "disguise"
+            && matches!(
+                self.dex.species[def_mon.species_idx].id.as_str(),
+                "mimikyu" | "mimikyutotem"
+            );
+        let ice_face_intact = !mold_breaker
+            && !hits_sub
+            && is_phys
+            && def_ab == "iceface"
+            && self.dex.species[def_mon.species_idx].id == "eiscue";
+
+        // OHKO moves (Fissure / Guillotine / Horn Drill / Sheer Cold: bypass crit & randomizer)
+        if mv.ohko.is_some() {
+            return (def_mon.max_hp, false, 0);
+        }
+
+        // Fixed damage moves (Seismic Toss / Night Shade / Super Fang / Endeavor / Final Gambit)
+        match mv.id.as_str() {
+            "seismictoss" | "nightshade" => return (atk_mon.level as u16, false, 0),
+            "superfang" => return ((def_mon.hp / 2).max(1), false, 0),
+            "endeavor" => return (def_mon.hp.saturating_sub(atk_mon.hp), false, 0),
+            "finalgambit" => return (atk_mon.hp, false, 0),
+            _ => {}
+        }
+
+        // Crit ratio & roll (EXACT Showdown order: before basePower & randomizer!)
+        let mut crit_ratio = mv.crit_ratio as i32;
+        if atk_mon.focus_energy {
+            crit_ratio += 2;
+        }
+        if atk_ab == "superluck" {
+            crit_ratio += 1;
+        }
+        if matches!(atk_mon.item_id(&self.dex), "scopelens" | "razorclaw") {
+            crit_ratio += 1;
+        } else if atk_mon.item_id(&self.dex) == "leek"
+            && matches!(
+                self.dex.species[atk_mon.base_species_idx]
+                    .base_species
+                    .as_str(),
+                "farfetchd" | "sirfetchd"
+            )
+        {
+            crit_ratio += 2;
+        }
+        if atk_ab == "merciless" && matches!(def_mon.status, Status::Psn | Status::Tox) {
+            crit_ratio = 4;
+        }
+        let crit_ratio = crit_ratio.clamp(0, 4) as usize;
+        const CRIT_DENOM: [u32; 5] = [0, 24, 8, 2, 1];
+        let crit_blocked = (!mold_breaker && matches!(def_ab, "battlearmor" | "shellarmor"))
+            || disguise_intact
+            || ice_face_intact;
+        // Exact Showdown battle-actions.ts:1699-1705: ALWAYS rolls crit RNG first, then
+        // `onCriticalHit` (Battle Armor / Shell Armor / Disguise / Ice Face) cancels it!
+        let mut is_crit = if mv.will_crit {
+            true
+        } else if crit_ratio > 0 {
+            self.rng.chance(1, CRIT_DENOM[crit_ratio])
+        } else {
+            false
+        };
+        if crit_blocked {
+            is_crit = false;
+        }
+
+        // Base power (`basePowerCallback`) + Showdown-exact chained `onBasePower` 4096-scale modifiers!
+        let mut bp = mv.base_power as u32;
+        let mut bp_mod: u32 = 4096;
+        match mv.id.as_str() {
+            "facade" if atk_mon.status != Status::None => bp *= 2,
+            "acrobatics" if atk_mon.item_id(&self.dex).is_empty() => bp *= 2,
+            "hex" | "infernalparade" if def_mon.status != Status::None => bp *= 2,
+            "venoshock" if matches!(def_mon.status, Status::Psn | Status::Tox) => bp *= 2,
+            "risingvoltage"
+                if self.state.field.terrain == Terrain::Electric && self.is_grounded(&def_mon) =>
+            {
+                bp *= 2
+            }
+            "tripleaxel" => bp = 20 * (hit_i as u32 + 1),
+            "eruption" | "waterspout" | "dragonenergy" => {
+                bp = (150 * atk_mon.hp as u32 / atk_mon.max_hp.max(1) as u32).max(1);
+            }
+            "flail" | "reversal" => {
+                let ratio = ((atk_mon.hp as u32 * 48) / atk_mon.max_hp.max(1) as u32).max(1);
+                bp = if ratio < 2 {
+                    200
+                } else if ratio < 5 {
+                    150
+                } else if ratio < 10 {
+                    100
+                } else if ratio < 17 {
+                    80
+                } else if ratio < 33 {
+                    40
+                } else {
+                    20
+                };
+            }
+            "lowkick" | "grassknot" => {
+                let mut w = self.dex.species[def_mon.species_idx].weight_kg;
+                if !mold_breaker {
+                    if def_ab == "heavymetal" {
+                        w *= 2.0;
+                    } else if def_ab == "lightmetal" {
+                        w /= 2.0;
+                    }
+                }
+                bp = if w < 10.0 {
+                    20
+                } else if w < 25.0 {
+                    40
+                } else if w < 50.0 {
+                    60
+                } else if w < 100.0 {
+                    80
+                } else if w < 200.0 {
+                    100
+                } else {
+                    120
+                };
+            }
+            "heavyslam" | "heatcrash" => {
+                let mut aw = self.dex.species[atk_mon.species_idx].weight_kg;
+                if atk_ab == "heavymetal" {
+                    aw *= 2.0;
+                } else if atk_ab == "lightmetal" {
+                    aw /= 2.0;
+                }
+                let mut dw = self.dex.species[def_mon.species_idx].weight_kg;
+                if !mold_breaker {
+                    if def_ab == "heavymetal" {
+                        dw *= 2.0;
+                    } else if def_ab == "lightmetal" {
+                        dw /= 2.0;
+                    }
+                }
+                bp = if aw >= dw * 5.0 {
+                    120
+                } else if aw >= dw * 4.0 {
+                    100
+                } else if aw >= dw * 3.0 {
+                    80
+                } else if aw >= dw * 2.0 {
+                    60
+                } else {
+                    40
+                };
+            }
+            "gyroball" => {
+                let aspe = self.effective_speed_raw(side);
+                let dspe = self.effective_speed_raw(opp);
+                bp = (25 * dspe)
+                    .checked_div(aspe)
+                    .map_or(1, |v| (v + 1).min(150));
+            }
+            "electroball" => {
+                let aspe = self.effective_speed_raw(side);
+                let dspe = self.effective_speed_raw(opp);
+                let ratio = aspe.checked_div(dspe).map_or(0, |v| v.min(4) as usize);
+                bp = [40, 60, 80, 120, 150][ratio];
+            }
+            "storedpower" | "powertrip" => {
+                let pos: u32 = atk_mon
+                    .boosts
+                    .iter()
+                    .filter(|&&b| b > 0)
+                    .map(|&b| b as u32)
+                    .sum();
+                bp = 20 + 20 * pos;
+            }
+            "crushgrip" | "hardpress" => {
+                let coef: u64 = if mv.id == "crushgrip" { 120 } else { 100 };
+                let ratio = (def_mon.hp as u64 * 4096) / def_mon.max_hp.max(1) as u64;
+                let calc = (((coef * (100 * ratio) + 2047) / 4096) / 100) as u32;
+                bp = calc.max(1);
+            }
+            "lastrespects" => {
+                bp = 50 + 50 * self.state.sides[side].total_fainted as u32;
+            }
+            "ragefist" => {
+                bp = (50 + 50 * atk_mon.times_attacked as u32).min(350);
+            }
+            "avalanche" if atk_mon.damaged_by_foe_this_turn => bp *= 2,
+            "payback" if !def_mon.first_turn_active && !has_remaining_move => bp *= 2,
+            "assurance" if def_mon.hurt_this_turn => bp *= 2,
+            "stompingtantrum" | "temperflare" if atk_mon.move_last_turn_failed => bp *= 2,
+            _ => {}
+        }
+        // Chained `onBasePower` move callbacks
+        if mv.id == "expandingforce"
+            && self.state.field.terrain == Terrain::Psychic
+            && self.is_grounded(&atk_mon)
+        {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if mv.id == "barbbarrage" && matches!(def_mon.status, Status::Psn | Status::Tox) {
+            bp_mod = chain_mod(bp_mod, 8192);
+        }
+        if mv.id == "lashout" && atk_mon.stats_lowered_this_turn {
+            bp_mod = chain_mod(bp_mod, 8192);
+        }
+        if mv.id == "gravapple" && self.state.field.gravity > 0 {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if mv.id == "ficklebeam" && self.rng.chance(3, 10) {
+            bp_mod = chain_mod(bp_mod, 8192);
+        }
+        if mv.id == "mistyexplosion"
+            && self.state.field.terrain == Terrain::Misty
+            && self.is_grounded(&atk_mon)
+        {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if mv.id == "knockoff" && self.item_is_removable(&def_mon) {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if type_changer_boosted {
+            bp_mod = chain_mod(bp_mod, 4915);
+        }
+        if atk_ab == "technician" && bp <= 60 {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if atk_ab == "toughclaws" && mv.contact {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        if atk_ab == "ironfist" && mv.punching {
+            bp_mod = chain_mod(bp_mod, 4915);
+        }
+        if atk_ab == "strongjaw" && mv.biting {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if atk_ab == "sharpness" && mv.slicing {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if atk_ab == "megalauncher" && mv.pulse {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if atk_ab == "punkrock" && mv.sound {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        if atk_ab == "steelyspirit" && mv.move_type == TypeId::Steel {
+            bp_mod = chain_mod(bp_mod, 6144);
+        }
+        if atk_ab == "reckless"
+            && (mv.recoil.is_some()
+                || matches!(mv.id.as_str(), "highjumpkick" | "axekick" | "supercellslam"))
+        {
+            bp_mod = chain_mod(bp_mod, 4915);
+        }
+        if atk_ab == "sheerforce" && !mv.secondaries.is_empty() {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        if atk_ab == "analytic" && !has_remaining_move {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        let eff_weather = self.effective_weather();
+        if atk_ab == "sandforce"
+            && eff_weather == Weather::Sand
+            && matches!(mv.move_type, TypeId::Rock | TypeId::Ground | TypeId::Steel)
+        {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        // Champions Toxic Boost is 2x (`data/mods/champions/abilities.ts`)!
+        if atk_ab == "toxicboost" && is_phys && matches!(atk_mon.status, Status::Psn | Status::Tox)
+        {
+            bp_mod = chain_mod(bp_mod, 8192);
+        }
+        if atk_ab == "supremeoverlord" && self.state.sides[side].total_fainted > 0 {
+            const OVERLORD_MODS: [u32; 6] = [4096, 4506, 4915, 5325, 5734, 6144];
+            let f = self.state.sides[side].total_fainted.min(5) as usize;
+            bp_mod = chain_mod(bp_mod, OVERLORD_MODS[f]);
+        }
+        if atk_ab == "rivalry"
+            && atk_mon.gender != Gender::Genderless
+            && def_mon.gender != Gender::Genderless
+        {
+            if atk_mon.gender == def_mon.gender {
+                bp_mod = chain_mod(bp_mod, 5120);
+            } else {
+                bp_mod = chain_mod(bp_mod, 3072);
+            }
+        }
+        if mv.move_type == TypeId::Fairy && (atk_ab == "fairyaura" || def_ab == "fairyaura") {
+            bp_mod = chain_mod(bp_mod, 5448);
+        }
+        if atk_mon.charged && mv.move_type == TypeId::Electric {
+            bp_mod = chain_mod(bp_mod, 8192);
+        }
+        // Terrain power boost (1.3x = 5325/4096 in Gen 8+/Champions)
+        if self.is_grounded(&atk_mon) {
+            match (self.state.field.terrain, mv.move_type) {
+                (Terrain::Electric, TypeId::Electric)
+                | (Terrain::Grassy, TypeId::Grass)
+                | (Terrain::Psychic, TypeId::Psychic) => {
+                    bp_mod = chain_mod(bp_mod, 5325);
+                }
+                _ => {}
+            }
+        }
+        if self.state.field.terrain == Terrain::Grassy
+            && matches!(mv.id.as_str(), "earthquake" | "bulldoze" | "magnitude")
+            && self.is_grounded(&def_mon)
+        {
+            bp_mod = chain_mod(bp_mod, 2048);
+        }
+        if self.state.field.terrain == Terrain::Misty
+            && mv.move_type == TypeId::Dragon
+            && self.is_grounded(&def_mon)
+        {
+            bp_mod = chain_mod(bp_mod, 2048);
+        }
+        // Type-boosting items (1.2x = 4915/4096) & Muscle Band / Wise Glasses (1.1x = 4505/4096) & Normal Gem (1.3x = 5325/4096)
+        if Self::item_boosts_type(atk_mon.item_id(&self.dex), mv.move_type) {
+            bp_mod = chain_mod(bp_mod, 4915);
+        }
+        let atk_item = atk_mon.item_id(&self.dex);
+        if (mv.category == MoveCategory::Physical && atk_item == "muscleband")
+            || (mv.category == MoveCategory::Special && atk_item == "wiseglasses")
+        {
+            bp_mod = chain_mod(bp_mod, 4505);
+        }
+        if gem_active {
+            bp_mod = chain_mod(bp_mod, 5325);
+        }
+        bp = poke_round_4096(bp, bp_mod).max(1);
+
+        // Offensive & defensive stats
+        let atk_stat_idx = mv
+            .override_offensive_stat
+            .map(|x| x as usize)
+            .unwrap_or(if is_phys { 1 } else { 3 });
+        let def_stat_idx = mv
+            .override_defensive_stat
+            .map(|x| x as usize)
+            .unwrap_or(if is_phys { 2 } else { 4 });
+
+        let atk_source = if mv.id == "foulplay" {
+            &def_mon
+        } else {
+            &atk_mon
+        };
+        let mut atk_stage = atk_source.boosts[atk_stat_idx - 1];
+        let mut def_stage = def_mon.boosts[def_stat_idx - 1];
+        if is_crit {
+            if atk_stage < 0 {
+                atk_stage = 0;
+            }
+            if def_stage > 0 {
+                def_stage = 0;
+            }
+        }
+        if mv.ignore_defensive || atk_ab == "unaware" {
+            def_stage = 0;
+        }
+        if !mold_breaker && def_ab == "unaware" {
+            atk_stage = 0;
+        }
+
+        let mut attack = apply_boost(atk_source.stats[atk_stat_idx] as u32, atk_stage);
+        let mut defense = apply_boost(def_mon.stats[def_stat_idx] as u32, def_stage);
+
+        // Hustle uses `this.modify` directly (un-chained), all other Atk/SpA/Def/SpD use `chainModify`!
+        if is_phys && atk_ab == "hustle" {
+            attack = modify_frac(attack, 3, 2);
+        }
+        let mut atk_mod: u32 = 4096;
+        let mut def_mod: u32 = 4096;
+        if is_phys && matches!(atk_ab, "hugepower" | "purepower") {
+            atk_mod = chain_mod(atk_mod, 8192);
+        }
+        if is_phys && atk_ab == "guts" && atk_mon.status != Status::None {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if is_phys && atk_ab == "slowstart" && atk_mon.slow_start_turns > 0 {
+            atk_mod = chain_mod(atk_mod, 2048);
+        }
+        if !is_phys && atk_ab == "solarpower" && eff_weather == Weather::Sun {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if atk_ab == "transistor" && mv.move_type == TypeId::Electric {
+            atk_mod = chain_mod(atk_mod, 5325);
+        }
+        if atk_ab == "dragonsmaw" && mv.move_type == TypeId::Dragon {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if atk_ab == "firemane" && mv.move_type == TypeId::Fire {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if atk_ab == "waterbubble" && mv.move_type == TypeId::Water {
+            atk_mod = chain_mod(atk_mod, 8192);
+        }
+        if atk_ab == "stakeout" && def_mon.active_turns == 0 {
+            atk_mod = chain_mod(atk_mod, 8192);
+        }
+        if atk_mon.flash_fire_boost && mv.move_type == TypeId::Fire {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        // Pinch abilities: Overgrow / Blaze / Torrent / Swarm (1.5x Atk/SpA at <= 1/3 HP)
+        if atk_mon.hp <= atk_mon.max_hp / 3 {
+            let pinch = matches!(
+                (atk_ab, mv.move_type),
+                ("overgrow", TypeId::Grass)
+                    | ("blaze", TypeId::Fire)
+                    | ("torrent", TypeId::Water)
+                    | ("swarm", TypeId::Bug)
+            );
+            if pinch {
+                atk_mod = chain_mod(atk_mod, 6144);
+            }
+        }
+        if is_phys && atk_mon.item_id(&self.dex) == "choiceband" {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if !is_phys && atk_mon.item_id(&self.dex) == "choicespecs" {
+            atk_mod = chain_mod(atk_mod, 6144);
+        }
+        if atk_mon.item_id(&self.dex) == "lightball"
+            && self.dex.species[atk_mon.base_species_idx].base_species == "pikachu"
+        {
+            atk_mod = chain_mod(atk_mod, 8192);
+        }
+        // Defensive stat modifiers (`onModifyDef` vs `onModifySpD` — respects Psyshock/Psystrike/Secret Sword!)
+        let def_is_phys = def_stat_idx == 2;
+        if !def_is_phys && def_mon.item_id(&self.dex) == "assaultvest" {
+            def_mod = chain_mod(def_mod, 6144);
+        }
+        if !def_is_phys && eff_weather == Weather::Sand && def_mon.has_type(TypeId::Rock) {
+            def_mod = chain_mod(def_mod, 6144);
+        }
+        if def_is_phys && eff_weather == Weather::Snow && def_mon.has_type(TypeId::Ice) {
+            def_mod = chain_mod(def_mod, 6144);
+        }
+        if !mold_breaker {
+            if def_is_phys && def_ab == "furcoat" {
+                def_mod = chain_mod(def_mod, 8192);
+            }
+            if def_is_phys && def_ab == "marvelscale" && def_mon.status != Status::None {
+                def_mod = chain_mod(def_mod, 6144);
+            }
+            if def_is_phys && def_ab == "grasspelt" && self.state.field.terrain == Terrain::Grassy {
+                def_mod = chain_mod(def_mod, 6144);
+            }
+            if def_ab == "thickfat" && matches!(mv.move_type, TypeId::Fire | TypeId::Ice) {
+                atk_mod = chain_mod(atk_mod, 2048);
+            }
+            if def_ab == "purifyingsalt" && mv.move_type == TypeId::Ghost {
+                atk_mod = chain_mod(atk_mod, 2048);
+            }
+            if def_ab == "waterbubble" && mv.move_type == TypeId::Fire {
+                atk_mod = chain_mod(atk_mod, 2048);
+            }
+            if def_ab == "heatproof" && mv.move_type == TypeId::Fire {
+                atk_mod = chain_mod(atk_mod, 2048);
+            }
+        }
+
+        attack = poke_round_4096(attack, atk_mod).max(1);
+        defense = poke_round_4096(defense, def_mod).max(1);
+
+        // Core base damage: int(int(int(2 * L / 5 + 2) * P * A / D) / 50) + 2
+        let lv_term = (2 * atk_mon.level as u32) / 5 + 2;
+        let mut dmg = ((lv_term * bp * attack) / defense) / 50 + 2;
+
+        // Parental Bond second hit deals 0.25x (`modify(baseDamage, 0.25)`) BEFORE Weather/Crit/Randomizer!
+        if hit_i == 1 && atk_ab == "parentalbond" && mv.multihit == MultiHit::Single {
+            dmg = modify_frac(dmg, 1, 4);
+        }
+
+        // Weather damage modifier (+ Champions Mega Sol applies Sun modifier!)
+        let dmg_weather = if atk_ab == "megasol" {
+            Weather::Sun
+        } else {
+            eff_weather
+        };
+        match (dmg_weather, mv.move_type) {
+            (Weather::Sun, TypeId::Fire) | (Weather::Rain, TypeId::Water) => {
+                dmg = modify_frac(dmg, 3, 2);
+            }
+            (Weather::Sun, TypeId::Water) | (Weather::Rain, TypeId::Fire) => {
+                dmg = modify_frac(dmg, 1, 2);
+            }
+            _ => {}
+        }
+
+        // Critical hit (1.5x plain truncation, matching sim/battle-actions.ts:1809)
+        if is_crit {
+            dmg = (dmg * 3) / 2;
+        }
+
+        // Randomizer: trunc(dmg * (100 - random(16)) / 100)
+        let roll = 100 - self.rng.random(16);
+        dmg = (dmg * roll) / 100;
+
+        // STAB (pokeRound)
+        if !is_struggle && mv.move_type != TypeId::Typeless && atk_mon.has_type(mv.move_type) {
+            if atk_ab == "adaptability" {
+                dmg = modify_frac(dmg, 2, 1);
+            } else {
+                dmg = modify_frac(dmg, 3, 2);
+            }
+        }
+
+        // Type effectiveness (Disguise & Ice Face override effectiveness to 0 while intact!)
+        let eff = if disguise_intact || ice_face_intact {
+            0
+        } else {
+            self.move_effectiveness(mv, side, opp).unwrap_or(0)
+        };
+        if eff > 0 {
+            for _ in 0..eff {
+                dmg *= 2;
+            }
+        } else if eff < 0 {
+            for _ in 0..(-eff) {
+                dmg /= 2;
+            }
+        }
+
+        // Burn modifier (pokeRound 0.5x)
+        if atk_mon.status == Status::Brn && is_phys && atk_ab != "guts" && mv.id != "facade" {
+            dmg = modify_frac(dmg, 1, 2);
+        }
+
+        // Exact Showdown `runEvent('ModifyDamage')`: Reflect / Light Screen / Aurora Veil on BOTH
+        // sides register `onAnyModifyDamage` at `speed=0`, so ≥2 active screens trigger `speedSort`!
+        let n_screens = usize::from(self.state.sides[0].reflect > 0)
+            + usize::from(self.state.sides[0].light_screen > 0)
+            + usize::from(self.state.sides[0].aurora_veil > 0)
+            + usize::from(self.state.sides[1].reflect > 0)
+            + usize::from(self.state.sides[1].light_screen > 0)
+            + usize::from(self.state.sides[1].aurora_veil > 0);
+        if n_screens >= 2 {
+            let mut dummy = [0u8; 6];
+            self.rng.shuffle(&mut dummy, 0, n_screens);
+        }
+
+        // Final modifiers (Showdown-exact chained `ModifyDamage` 4096-scale!)
+        let mut final_mod: u32 = 4096;
+        let infiltrator = atk_ab == "infiltrator";
+        if !is_crit && !infiltrator {
+            let screen_mod = self.config.screen_modifier_4096();
+            let has_screen = if is_phys {
+                self.state.sides[opp].reflect > 0 || self.state.sides[opp].aurora_veil > 0
+            } else {
+                self.state.sides[opp].light_screen > 0 || self.state.sides[opp].aurora_veil > 0
+            };
+            if has_screen {
+                final_mod = chain_mod(final_mod, screen_mod);
+            }
+        }
+        if is_crit && atk_ab == "sniper" {
+            final_mod = chain_mod(final_mod, 6144);
+        }
+        if atk_mon.item_id(&self.dex) == "lifeorb" {
+            final_mod = chain_mod(final_mod, 5324);
+        }
+        if atk_mon.item_id(&self.dex) == "expertbelt" && eff > 0 {
+            final_mod = chain_mod(final_mod, 4915);
+        }
+        if atk_mon.item_id(&self.dex) == "metronome" && atk_mon.metronome_count > 0 {
+            const METRONOME_MODS: [u32; 6] = [4096, 4915, 5734, 6553, 7372, 8192];
+            let m = METRONOME_MODS[atk_mon.metronome_count.min(5) as usize];
+            final_mod = chain_mod(final_mod, m);
+        }
+        if !mold_breaker {
+            if matches!(def_ab, "multiscale" | "shadowshield") && def_mon.hp == def_mon.max_hp {
+                final_mod = chain_mod(final_mod, 2048);
+            }
+            if matches!(def_ab, "filter" | "solidrock" | "prismarmor") && eff > 0 {
+                final_mod = chain_mod(final_mod, 3072);
+            }
+            if def_ab == "icescales" && !is_phys {
+                final_mod = chain_mod(final_mod, 2048);
+            }
+            if def_ab == "punkrock" && mv.sound {
+                final_mod = chain_mod(final_mod, 2048);
+            }
+            if def_ab == "auraguard" && mv.contact {
+                final_mod = chain_mod(final_mod, 2048);
+            }
+            if def_ab == "fluffy" {
+                if mv.move_type == TypeId::Fire && !mv.contact {
+                    final_mod = chain_mod(final_mod, 8192);
+                } else if mv.contact && mv.move_type != TypeId::Fire {
+                    final_mod = chain_mod(final_mod, 2048);
+                }
+            }
+        }
+        if atk_ab == "tintedlens" && eff < 0 {
+            final_mod = chain_mod(final_mod, 8192);
+        }
+        if def_mon.glaive_rush {
+            final_mod = chain_mod(final_mod, 8192);
+        }
+        // 18 Type-Resist Berries (Chilan Berry on any Normal hit; 17 SE berries on eff > 0; skipped on Sub/Unnerve)
+        if !hits_sub && !self.foe_has_unnerve(opp) {
+            let def_item = def_mon.item_id(&self.dex).to_string();
+            if Self::resist_berry_matches(&def_item, mv.move_type, eff) {
+                if let Some(def_id) = self.state.sides[opp].active[0] {
+                    self.state.sides[opp].pokemon[def_id as usize].item_consumed = true;
+                    self.mark_unburden_if_needed(opp, def_id);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: def_item,
+                        state: ItemState::Consumed,
+                    });
+                    self.on_berry_eaten(opp);
+                }
+                final_mod = chain_mod(final_mod, 2048);
+            }
+        }
+        dmg = poke_round_4096(dmg, final_mod.clamp(1, 131_072));
+
+        let final_dmg = if dmg == 0 { 1 } else { (dmg & 0xFFFF) as u16 };
+        (final_dmg, is_crit, eff)
+    }
+
+    pub(super) fn resist_berry_matches(item: &str, move_type: TypeId, eff: i8) -> bool {
+        if item == "chilanberry" {
+            return move_type == TypeId::Normal;
+        }
+        if eff <= 0 {
+            return false;
+        }
+        matches!(
+            (item, move_type),
+            ("occaberry", TypeId::Fire)
+                | ("passhoberry", TypeId::Water)
+                | ("wacanberry", TypeId::Electric)
+                | ("rindoberry", TypeId::Grass)
+                | ("yacheberry", TypeId::Ice)
+                | ("chopleberry", TypeId::Fighting)
+                | ("kebiaberry", TypeId::Poison)
+                | ("shucaberry", TypeId::Ground)
+                | ("cobaberry", TypeId::Flying)
+                | ("payapaberry", TypeId::Psychic)
+                | ("tangaberry", TypeId::Bug)
+                | ("chartiberry", TypeId::Rock)
+                | ("kasibberry", TypeId::Ghost)
+                | ("habanberry", TypeId::Dragon)
+                | ("colburberry", TypeId::Dark)
+                | ("babiriberry", TypeId::Steel)
+                | ("roseliberry", TypeId::Fairy)
+        )
+    }
+
+    pub(super) fn item_boosts_type(item: &str, t: TypeId) -> bool {
+        matches!(
+            (item, t),
+            ("charcoal", TypeId::Fire)
+                | ("mysticwater", TypeId::Water)
+                | ("miracleseed", TypeId::Grass)
+                | ("magnet", TypeId::Electric)
+                | ("nevermeltice", TypeId::Ice)
+                | ("blackbelt", TypeId::Fighting)
+                | ("poisonbarb", TypeId::Poison)
+                | ("softsand", TypeId::Ground)
+                | ("sharpbeak", TypeId::Flying)
+                | ("twistedspoon", TypeId::Psychic)
+                | ("silverpowder", TypeId::Bug)
+                | ("hardstone", TypeId::Rock)
+                | ("spelltag", TypeId::Ghost)
+                | ("dragonfang", TypeId::Dragon)
+                | ("blackglasses", TypeId::Dark)
+                | ("metalcoat", TypeId::Steel)
+                | ("silkscarf", TypeId::Normal)
+                | ("fairyfeather", TypeId::Fairy)
+        )
+    }
+
+    pub(super) fn compute_confusion_damage(&mut self, side: usize) -> u16 {
+        let mon = self.state.sides[side].active_mon(0).unwrap();
+        let atk = apply_boost(mon.stats[1] as u32, mon.boosts[0]).max(1);
+        let def = apply_boost(mon.stats[2] as u32, mon.boosts[1]).max(1);
+        let lv_term = (2 * mon.level as u32) / 5 + 2;
+        let base = ((lv_term * 40 * atk) / def) / 50 + 2;
+        let roll = 100 - self.rng.random(16);
+        ((base * roll) / 100).max(1) as u16
+    }
+
+    pub(super) fn apply_hit_damage(
+        &mut self,
+        atk_side: usize,
+        def_side: usize,
+        mut dmg: u16,
+        mv: &MoveData,
+        is_crit: bool,
+        eff: i8,
+    ) -> (u16, bool) {
+        let Some(def_id) = self.state.sides[def_side].active[0] else {
+            return (0, false);
+        };
+        let Some(atk_id) = self.state.sides[atk_side].active[0] else {
+            return (0, false);
+        };
+
+        // Substitute absorption (bypassed by sound moves, Infiltrator, and Champions Stalwart!)
+        let bypass_sub = mv.sound
+            || matches!(
+                self.state.sides[atk_side].pokemon[atk_id as usize].ability_id(&self.dex),
+                "infiltrator" | "stalwart"
+            );
+        if !bypass_sub && self.state.sides[def_side].pokemon[def_id as usize].substitute_hp > 0 {
+            let sub = &mut self.state.sides[def_side].pokemon[def_id as usize].substitute_hp;
+            let absorbed = dmg.min(*sub);
+            *sub -= absorbed;
+            if *sub == 0 {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    volatile: "substitute".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+            // Air Balloon pops even when Substitute absorbs a Move hit (`onAfterSubDamage`)!
+            if absorbed > 0
+                && self.state.sides[def_side].pokemon[def_id as usize].item_id(&self.dex)
+                    == "airballoon"
+            {
+                self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    item: "airballoon".to_string(),
+                    state: ItemState::Removed,
+                });
+            }
+            return (absorbed, true);
+        }
+
+        // Disguise & Ice Face block the hit (0 move damage, bust form, Disguise takes 1/8 max HP)
+        let mold_breaker = matches!(
+            self.state.sides[atk_side].pokemon[atk_id as usize].ability_id(&self.dex),
+            "moldbreaker" | "teravolt" | "turboblaze"
+        );
+        if !mold_breaker {
+            let def_ab_now = self.state.sides[def_side].pokemon[def_id as usize]
+                .ability_id(&self.dex)
+                .to_string();
+            let def_sp_id = self.dex.species
+                [self.state.sides[def_side].pokemon[def_id as usize].species_idx]
+                .id
+                .clone();
+            if def_ab_now == "disguise" && matches!(def_sp_id.as_str(), "mimikyu" | "mimikyutotem")
+            {
+                let busted_id = if def_sp_id == "mimikyutotem" {
+                    "mimikyubustedtotem"
+                } else {
+                    "mimikyubusted"
+                };
+                if let Some(b_idx) = self.dex.species_idx(busted_id) {
+                    let m = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                    m.species_idx = b_idx;
+                    m.base_species_idx = b_idx;
+                    m.disguise_busted = true;
+                }
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: "disguise".to_string(),
+                });
+                self.emit_public(PkAIEvent::FormeChange {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    new_species: busted_id.to_string(),
+                    permanent: true,
+                });
+                let chip = (self.state.sides[def_side].pokemon[def_id as usize].max_hp / 8).max(1);
+                self.apply_direct_damage(def_side, chip, "disguise", false, 0);
+                return (0, false);
+            }
+            if def_ab_now == "iceface"
+                && mv.category == MoveCategory::Physical
+                && def_sp_id == "eiscue"
+            {
+                if let Some(noice_idx) = self.dex.species_idx("eiscuenoice") {
+                    let sp = &self.dex.species[noice_idx];
+                    let mon_copy = self.state.sides[def_side].pokemon[def_id as usize];
+                    let new_stats = self.config.compute_stats(
+                        sp.base_stats,
+                        mon_copy.sp,
+                        mon_copy.ivs,
+                        mon_copy.nature,
+                        mon_copy.level,
+                    );
+                    let m = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                    m.species_idx = noice_idx;
+                    m.base_species_idx = noice_idx;
+                    m.ice_face_busted = true;
+                    m.stats[1..6].copy_from_slice(&new_stats[1..6]);
+                }
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: "iceface".to_string(),
+                });
+                self.emit_public(PkAIEvent::FormeChange {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    new_species: "eiscuenoice".to_string(),
+                    permanent: true,
+                });
+                return (0, false);
+            }
+        }
+
+        // Focus Sash, Sturdy, and Endure
+        {
+            let hp_now = self.state.sides[def_side].pokemon[def_id as usize].hp;
+            let max_hp_now = self.state.sides[def_side].pokemon[def_id as usize].max_hp;
+            let def_ab_now = self.state.sides[def_side].pokemon[def_id as usize]
+                .ability_id(&self.dex)
+                .to_string();
+            let def_item_now = self.state.sides[def_side].pokemon[def_id as usize]
+                .item_id(&self.dex)
+                .to_string();
+            let def_enduring = self.state.sides[def_side].pokemon[def_id as usize].enduring;
+            if dmg >= hp_now {
+                if def_enduring {
+                    dmg = hp_now - 1;
+                } else if !mold_breaker && hp_now == max_hp_now && def_ab_now == "sturdy" {
+                    dmg = hp_now - 1;
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: "sturdy".to_string(),
+                    });
+                } else if hp_now == max_hp_now && def_item_now == "focussash" {
+                    dmg = hp_now - 1;
+                    self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
+                    self.mark_unburden_if_needed(def_side, def_id);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: "focussash".to_string(),
+                        state: ItemState::Consumed,
+                    });
+                }
+            }
+        }
+
+        let def_dbond = self.state.sides[def_side].pokemon[def_id as usize].destiny_bond;
+        let actual = self.apply_direct_damage(def_side, dmg, "move", is_crit, eff);
+        if actual > 0 {
+            let dm = &mut self.state.sides[def_side].pokemon[def_id as usize];
+            dm.times_attacked = dm.times_attacked.saturating_add(1);
+            dm.damaged_by_foe_this_turn = true;
+            // Destiny Bond triggers when defender faints from opponent's direct move!
+            if dm.fainted
+                && def_dbond
+                && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+            {
+                let a_hp = self.state.sides[atk_side].pokemon[atk_id as usize].hp;
+                self.apply_direct_damage(atk_side, a_hp, "destinybond", false, 0);
+            }
+        }
+
+        // Fire-type damaging moves and defrost moves thaw a frozen target on hit
+        if actual > 0
+            && !self.state.sides[def_side].pokemon[def_id as usize].fainted
+            && self.state.sides[def_side].pokemon[def_id as usize].status == Status::Frz
+            && (mv.move_type == TypeId::Fire || mv.defrost)
+        {
+            self.state.sides[def_side].pokemon[def_id as usize].status = Status::None;
+            self.state.sides[def_side].pokemon[def_id as usize].status_turns = 0;
+            self.emit_public(PkAIEvent::CureStatus {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                status: pk_status("frz"),
+                source: mv.id.clone(),
+            });
+        }
+
+        (actual, false)
+    }
+
+    /// Exact Showdown `DamagingHit` triggers (runs AFTER `selfDrops` and `secondaries`,
+    /// matching `sim/battle-actions.ts:1182`!).
+    pub(super) fn apply_damaging_hit_triggers(
+        &mut self,
+        atk_side: usize,
+        def_side: usize,
+        mv: &MoveData,
+        eff: i8,
+        actual_damage: u16,
+        is_crit: bool,
+    ) {
+        let Some(def_id) = self.state.sides[def_side].active[0] else {
+            return;
+        };
+        let Some(atk_id) = self.state.sides[atk_side].active[0] else {
+            return;
+        };
+
+        let def_fainted = self.state.sides[def_side].pokemon[def_id as usize].fainted;
+        let def_ab = self.state.sides[def_side].pokemon[def_id as usize]
+            .ability_id(&self.dex)
+            .to_string();
+        let def_item = self.state.sides[def_side].pokemon[def_id as usize]
+            .item_id(&self.dex)
+            .to_string();
+
+        // Post-hit triggers on surviving defender
+        if !def_fainted {
+            // Air Balloon pops on any damaging hit (`onDamagingHit`)
+            if def_item == "airballoon" {
+                self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
+                self.mark_unburden_if_needed(def_side, def_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    item: "airballoon".to_string(),
+                    state: ItemState::Removed,
+                });
+            }
+            // Anger Point on crit
+            if is_crit && def_ab == "angerpoint" {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: def_ab.clone(),
+                });
+                self.apply_stat_boost(def_side, 0, 12, false);
+            }
+            // Reactive defender stat/field abilities on damaging hit
+            match def_ab.as_str() {
+                "watercompaction" if mv.move_type == TypeId::Water => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 1, 2, false);
+                }
+                "justified" if mv.move_type == TypeId::Dark => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 0, 1, false);
+                }
+                "rattled" if matches!(mv.move_type, TypeId::Dark | TypeId::Bug | TypeId::Ghost) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 4, 1, false);
+                }
+                "stamina" => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 1, 1, false);
+                }
+                "weakarmor" if mv.category == MoveCategory::Physical => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 1, -1, false);
+                    self.apply_stat_boost(def_side, 4, 2, false);
+                }
+                "thermalexchange" if mv.move_type == TypeId::Fire => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(def_side, 0, 1, false);
+                }
+                "electromorphosis" => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.state.sides[def_side].pokemon[def_id as usize].charged = true;
+                }
+                _ => {}
+            }
+            // Weakness Policy
+            if def_item == "weaknesspolicy" && eff > 0 {
+                self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
+                self.mark_unburden_if_needed(def_side, def_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    item: "weaknesspolicy".to_string(),
+                    state: ItemState::Consumed,
+                });
+                self.apply_stat_boost(def_side, 0, 2, false);
+                self.apply_stat_boost(def_side, 2, 2, false);
+            }
+        }
+
+        // Triggers that fire even if defender fainted (Seed Sower, Sand Spit, Toxic Debris, Spicy Spray, Innards Out, Aftermath)
+        if def_ab == "seedsower" {
+            self.emit_public(PkAIEvent::RevealAbility {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                ability: def_ab.clone(),
+            });
+            let dur = if def_item == "terrainextender" { 8 } else { 5 };
+            self.set_terrain(Terrain::Grassy, dur, "seedsower");
+        }
+        if def_ab == "sandspit" {
+            self.emit_public(PkAIEvent::RevealAbility {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                ability: def_ab.clone(),
+            });
+            let dur = if def_item == "smoothrock" { 8 } else { 5 };
+            self.set_weather(Weather::Sand, dur, "sandspit");
+        }
+        if def_ab == "toxicdebris"
+            && mv.category == MoveCategory::Physical
+            && self.state.sides[atk_side].toxic_spikes < 2
+        {
+            self.emit_public(PkAIEvent::RevealAbility {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                ability: def_ab.clone(),
+            });
+            self.state.sides[atk_side].toxic_spikes += 1;
+            let l = self.state.sides[atk_side].toxic_spikes;
+            self.emit_public(PkAIEvent::SideCondition {
+                side: pk_side(atk_side),
+                condition: "toxicspikes".to_string(),
+                layers: l,
+                duration: None,
+            });
+        }
+        if def_ab == "spicyspray"
+            && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+            && self.try_inflict_status(atk_side, Status::Brn, "spicyspray")
+        {
+            self.emit_public(PkAIEvent::RevealAbility {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                ability: def_ab.clone(),
+            });
+        }
+        if def_fainted && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
+            let atk_mg = self.state.sides[atk_side].pokemon[atk_id as usize].ability_id(&self.dex)
+                == "magicguard";
+            if def_ab == "innardsout" && !atk_mg && actual_damage > 0 {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: def_ab.clone(),
+                });
+                self.apply_direct_damage(atk_side, actual_damage, "innardsout", false, 0);
+            }
+        }
+
+        // Contact triggers (Rocky Helmet, Rough Skin / Iron Barbs, Aftermath, Flame Body, Static, Poison Point, Gooey, Poison Touch)
+        if mv.contact && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
+            let atk_max = self.state.sides[atk_side].pokemon[atk_id as usize].max_hp;
+            let atk_ab = self.state.sides[atk_side].pokemon[atk_id as usize]
+                .ability_id(&self.dex)
+                .to_string();
+            let atk_mg = atk_ab == "magicguard";
+            if !atk_mg && matches!(def_ab.as_str(), "roughskin" | "ironbarbs") {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: def_ab.clone(),
+                });
+                self.apply_direct_damage(atk_side, (atk_max / 8).max(1), &def_ab, false, 0);
+            }
+            if def_fainted && def_ab == "aftermath" && !atk_mg && atk_ab != "damp" {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: def_ab.clone(),
+                });
+                self.apply_direct_damage(atk_side, (atk_max / 4).max(1), "aftermath", false, 0);
+            }
+            if !atk_mg
+                && def_item == "rockyhelmet"
+                && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+            {
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    item: "rockyhelmet".to_string(),
+                    state: ItemState::Held,
+                });
+                self.apply_direct_damage(atk_side, (atk_max / 6).max(1), "rockyhelmet", false, 0);
+            }
+            if !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
+                match def_ab.as_str() {
+                    "flamebody" if self.rng.chance(3, 10) => {
+                        if self.try_inflict_status(atk_side, Status::Brn, "flamebody") {
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
+                                ability: def_ab.clone(),
+                            });
+                        }
+                    }
+                    "static" if self.rng.chance(3, 10) => {
+                        if self.try_inflict_status(atk_side, Status::Par, "static") {
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
+                                ability: def_ab.clone(),
+                            });
+                        }
+                    }
+                    "poisonpoint" if self.rng.chance(3, 10) => {
+                        if self.try_inflict_status(atk_side, Status::Psn, "poisonpoint") {
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
+                                ability: def_ab.clone(),
+                            });
+                        }
+                    }
+                    "gooey" => {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(def_side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(def_id),
+                            ability: def_ab.clone(),
+                        });
+                        self.apply_stat_boost(atk_side, 4, -1, true);
+                    }
+                    _ => {}
+                }
+            }
+            // Attacker Poison Touch (`onSourceDamagingHit`, blocked by Shield Dust / Covert Cloak;
+            // rolls 30% BEFORE `resolveFaints` marks 0-HP targets fainted!)
+            if atk_ab == "poisontouch"
+                && def_ab != "shielddust"
+                && def_item != "covertcloak"
+                && self.rng.chance(3, 10)
+                && self.try_inflict_status(def_side, Status::Psn, "poisontouch")
+            {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(atk_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    ability: atk_ab,
+                });
+            }
+        }
+    }
+
+    pub(super) fn apply_secondary(
+        &mut self,
+        atk_side: usize,
+        def_side: usize,
+        mv: &MoveData,
+        hit_sub: bool,
+    ) {
+        let Some(atk_id) = self.state.sides[atk_side].active[0] else {
+            return;
+        };
+        let Some(def_id) = self.state.sides[def_side].active[0] else {
+            return;
+        };
+        let atk_ab = self.state.sides[atk_side].pokemon[atk_id as usize].ability_id(&self.dex);
+        let atk_item = self.state.sides[atk_side].pokemon[atk_id as usize].item_id(&self.dex);
+        let def_ab = self.state.sides[def_side].pokemon[def_id as usize].ability_id(&self.dex);
+        let def_item = self.state.sides[def_side].pokemon[def_id as usize].item_id(&self.dex);
+        let mold_breaker = matches!(atk_ab, "moldbreaker" | "teravolt" | "turboblaze");
+        let shield_dust = !mold_breaker && def_ab == "shielddust";
+        let covert_cloak = def_item == "covertcloak";
+        let serene_grace = atk_ab == "serenegrace";
+        let sheer_force = atk_ab == "sheerforce";
+        let atk_infiltrator = atk_ab == "infiltrator";
+        let has_native_flinch = mv
+            .secondaries
+            .iter()
+            .any(|s| s.volatile_status.as_deref() == Some("flinch"));
+        let flinch_item_or_ab =
+            (atk_item == "kingsrock" || atk_ab == "stench") && mv.category != MoveCategory::Status;
+
+        // Native move secondaries (suppressed by Sheer Force; Shield Dust & Covert Cloak block foe effects;
+        // hitting a Substitute STILL rolls `random(100)` per Showdown `champions/scripts.js:454`, blocking foe effects only!)
+        if !sheer_force {
+            for sec in &mv.secondaries {
+                let is_self_only = sec.status.is_none()
+                    && sec.volatile_status.is_none()
+                    && sec.boosts.is_empty()
+                    && !sec.self_boosts.is_empty();
+                if !hit_sub && (shield_dust || covert_cloak) && !is_self_only {
+                    continue;
+                }
+                let mut chance = sec.chance as u32;
+                if serene_grace {
+                    chance = (chance * 2).min(100);
+                }
+                // Matches Showdown battle-actions.ts:1403: ALWAYS draws random(100) for each secondary!
+                let roll = self.rng.random(100);
+                if roll >= chance {
+                    continue;
+                }
+                let def_fainted = self.state.sides[def_side].pokemon[def_id as usize].fainted;
+                if !hit_sub && !def_fainted && !shield_dust && !covert_cloak {
+                    // Custom secondary `onHit` moves (`triattack`, `direclaw`, `alluringvoice`,
+                    // `burningjealousy`, `eeriespell`, `spiritshackle`, `throatchop`)
+                    match mv.id.as_str() {
+                        "triattack" => {
+                            let st = self.rng.sample(&[Status::Brn, Status::Par, Status::Frz]);
+                            self.try_inflict_status(def_side, st, "triattack");
+                        }
+                        "direclaw" => {
+                            let st = self.rng.sample(&[Status::Psn, Status::Par, Status::Slp]);
+                            self.try_inflict_status(def_side, st, "direclaw");
+                        }
+                        "alluringvoice" => {
+                            let raised = self.state.sides[def_side].pokemon[def_id as usize]
+                                .stats_raised_this_turn;
+                            let safe = self.state.sides[def_side].safeguard > 0 && !atk_infiltrator;
+                            let cur_def_ab = self.state.sides[def_side].pokemon[def_id as usize]
+                                .ability_id(&self.dex);
+                            if raised
+                                && !safe
+                                && cur_def_ab != "owntempo"
+                                && self.state.sides[def_side].pokemon[def_id as usize]
+                                    .confusion_turns
+                                    == 0
+                            {
+                                self.state.sides[def_side].pokemon[def_id as usize]
+                                    .confusion_turns = self.rng.random_range(2, 6) as u8;
+                                self.emit_public(PkAIEvent::Volatile {
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
+                                    volatile: "confusion".to_string(),
+                                    active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
+                                });
+                                self.check_confusion_berries(def_side);
+                            }
+                        }
+                        "burningjealousy" => {
+                            if self.state.sides[def_side].pokemon[def_id as usize]
+                                .stats_raised_this_turn
+                            {
+                                self.try_inflict_status(def_side, Status::Brn, "burningjealousy");
+                            }
+                        }
+                        "eeriespell" => {
+                            let pp_ev = {
+                                let dm = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                                if let Some(lm) = dm.last_move_idx {
+                                    if let Some(ms) =
+                                        dm.moves_slice_mut().iter_mut().find(|ms| ms.move_idx == lm)
+                                    {
+                                        let old = ms.pp;
+                                        ms.pp = ms.pp.saturating_sub(3);
+                                        let ded = old - ms.pp;
+                                        if ded > 0 {
+                                            Some((self.dex.moves[lm].id.clone(), -(ded as i8)))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            };
+                            if let Some((mid_str, delta)) = pp_ev {
+                                self.emit_public(PkAIEvent::PpChange {
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
+                                    move_id: mid_str,
+                                    delta,
+                                });
+                            }
+                        }
+                        "spiritshackle" => {
+                            if !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+                                && !self.state.sides[def_side].pokemon[def_id as usize]
+                                    .has_type(TypeId::Ghost)
+                            {
+                                self.state.sides[def_side].pokemon[def_id as usize]
+                                    .trapped_by_move = true;
+                            }
+                        }
+                        "throatchop" => {
+                            // Exact Showdown `throatchop.condition`: does NOT refresh if already active!
+                            let added = {
+                                let dm = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                                if dm.throat_chop_turns == 0 {
+                                    dm.throat_chop_turns = 2;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if added {
+                                self.emit_public(PkAIEvent::Volatile {
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
+                                    volatile: "throatchop".to_string(),
+                                    active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
+                                });
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(st) = &sec.status {
+                        self.try_inflict_status(def_side, Status::from_id(st), &mv.id);
+                    }
+                    if let Some(vs) = &sec.volatile_status {
+                        let cur_def_ab = self.state.sides[def_side].pokemon[def_id as usize]
+                            .ability_id(&self.dex);
+                        let safe = self.state.sides[def_side].safeguard > 0 && !atk_infiltrator;
+                        if vs == "flinch" && cur_def_ab != "innerfocus" {
+                            self.state.sides[def_side].pokemon[def_id as usize].flinched = true;
+                        } else if vs == "healblock" && cur_def_ab != "aromaveil" {
+                            let added = {
+                                let dm = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                                if dm.heal_block_turns == 0 {
+                                    dm.heal_block_turns = 2;
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if added {
+                                self.emit_public(PkAIEvent::Volatile {
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
+                                    volatile: "healblock".to_string(),
+                                    active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
+                                });
+                            }
+                        } else if vs == "confusion"
+                            && !safe
+                            && cur_def_ab != "owntempo"
+                            && self.state.sides[def_side].pokemon[def_id as usize].confusion_turns
+                                == 0
+                        {
+                            let min_c = if mv.id == "axekick" { 3 } else { 2 };
+                            self.state.sides[def_side].pokemon[def_id as usize].confusion_turns =
+                                self.rng.random_range(min_c, 6) as u8;
+                            self.emit_public(PkAIEvent::Volatile {
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
+                                volatile: "confusion".to_string(),
+                                active: true,
+                                detail: None,
+                                duration: None,
+                                sub_hp: None,
+                            });
+                            self.check_confusion_berries(def_side);
+                        }
+                    }
+                    if !sec.boosts.is_empty() {
+                        for (i, &d) in sec.boosts.values.iter().enumerate() {
+                            if d != 0 {
+                                self.apply_stat_boost(def_side, i, d, true);
+                            }
+                        }
+                    }
+                }
+                if !sec.self_boosts.is_empty()
+                    && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+                {
+                    for (i, &d) in sec.self_boosts.values.iter().enumerate() {
+                        if d != 0 {
+                            self.apply_stat_boost(atk_side, i, d, false);
+                        }
+                    }
+                }
+            }
+        }
+
+        // King's Rock / Stench (`onModifyMovePriority: -1` — adds 10% flinch secondary unless move already has flinch)
+        if flinch_item_or_ab && !shield_dust && !covert_cloak && (sheer_force || !has_native_flinch)
+        {
+            let mut chance = 10u32;
+            if serene_grace {
+                chance = 20;
+            }
+            let roll = self.rng.random(100);
+            if !hit_sub
+                && roll < chance
+                && !self.state.sides[def_side].pokemon[def_id as usize].fainted
+                && self.state.sides[def_side].pokemon[def_id as usize].ability_id(&self.dex)
+                    != "innerfocus"
+            {
+                self.state.sides[def_side].pokemon[def_id as usize].flinched = true;
+            }
+        }
+    }
+
+    pub(super) fn apply_direct_damage(
+        &mut self,
+        side: usize,
+        mut dmg: u16,
+        source: &str,
+        crit: bool,
+        effectiveness: i8,
+    ) -> u16 {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return 0;
+        };
+        // Exact Showdown `focusband.onDamage`: evaluates `randomChance(1, 10)` FIRST (before
+        // checking `damage >= target.hp && effect?.effectType === "Move"`) on every damage event!
+        if dmg > 0 && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+            let is_fband =
+                self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex) == "focusband";
+            if is_fband {
+                let proc_band = self.rng.chance(1, 10);
+                let hp_now = self.state.sides[side].pokemon[mon_id as usize].hp;
+                if proc_band && dmg >= hp_now && source == "move" {
+                    dmg = hp_now.saturating_sub(1);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        item: "focusband".to_string(),
+                        state: ItemState::Held,
+                    });
+                }
+            }
+        }
+        let (actual, hp, max_hp, died) = {
+            let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if mon.fainted {
+                return 0;
+            }
+            let actual = dmg.min(mon.hp);
+            mon.hp -= actual;
+            if actual > 0 {
+                mon.hurt_this_turn = true;
+            }
+            let died = mon.hp == 0;
+            if died {
+                mon.fainted = true;
+                mon.is_active = false;
+                // Keep boosts/status intact during `selfdestruct` so `compute_damage` reads pre-faint stats!
+                if source != "selfdestruct" {
+                    mon.boosts = [0; 7];
+                    mon.status = Status::None;
+                    mon.status_turns = 0;
+                }
+            }
+            (actual, mon.hp, mon.max_hp, died)
+        };
+        self.emit_public(PkAIEvent::Damage {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            hp_num: hp,
+            hp_den: max_hp,
+            source: source.to_string(),
+            source_ref: None,
+            crit,
+            effectiveness,
+        });
+        if died {
+            self.state.sides[side].total_fainted =
+                self.state.sides[side].total_fainted.saturating_add(1);
+            // Trapper fainting releases trapped foe (Mean Look / Block / Spirit Shackle / Jaw Lock / partiallytrapped)
+            if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
+                opp_mon.trapped_by_move = false;
+                opp_mon.partially_trapped_turns = 0;
+                opp_mon.partially_trapped_band = false;
+            }
+            self.emit_public(PkAIEvent::Faint {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+            });
+        }
+        actual
+    }
+
+    pub(super) fn heal_mon(&mut self, side: usize, amt: u16, source: &str) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        let (hp, max_hp, healed) = {
+            let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if mon.fainted || mon.hp >= mon.max_hp || mon.heal_block_turns > 0 {
+                return;
+            }
+            let before = mon.hp;
+            mon.hp = (mon.hp + amt).min(mon.max_hp);
+            (mon.hp, mon.max_hp, mon.hp > before)
+        };
+        if healed {
+            self.emit_public(PkAIEvent::Heal {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                hp_num: hp,
+                hp_den: max_hp,
+                source: source.to_string(),
+            });
+        }
+    }
+
+    pub(super) fn try_inflict_status(&mut self, side: usize, st: Status, source: &str) -> bool {
+        if st == Status::None {
+            return false;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return false;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.status != Status::None {
+            return false;
+        }
+        if self.state.field.terrain == Terrain::Misty && self.is_grounded(mon) {
+            return false;
+        }
+        if st == Status::Slp
+            && self.state.field.terrain == Terrain::Electric
+            && self.is_grounded(mon)
+        {
+            return false;
+        }
+        // Safeguard blocks foe-inflicted statuses (not self orbs, not Yawn expiration, bypassed by Infiltrator)
+        if self.state.sides[side].safeguard > 0
+            && !matches!(
+                source,
+                "flameorb" | "toxicorb" | "rest" | "yawn" | "toxicspikes"
+            )
+        {
+            let opp_infiltrator = self.state.sides[1 - side]
+                .active_mon(0)
+                .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "infiltrator");
+            if !opp_infiltrator {
+                return false;
+            }
+        }
+        let ab = mon.ability_id(&self.dex).to_string();
+        if ab == "purifyingsalt" {
+            return false;
+        }
+        let eff_weather = self.effective_weather();
+        if ab == "leafguard" && eff_weather == Weather::Sun {
+            return false;
+        }
+        let opp_corrosion = self.state.sides[1 - side]
+            .active_mon(0)
+            .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "corrosion")
+            && source != "toxicspikes"
+            && source != "toxicorb";
+        match st {
+            Status::Brn
+                if mon.has_type(TypeId::Fire)
+                    || matches!(ab.as_str(), "waterveil" | "thermalexchange" | "waterbubble") =>
+            {
+                return false
+            }
+            Status::Par if mon.has_type(TypeId::Electric) || ab == "limber" => return false,
+            Status::Psn | Status::Tox
+                if ((!opp_corrosion
+                    && (mon.has_type(TypeId::Poison) || mon.has_type(TypeId::Steel)))
+                    || ab == "immunity") =>
+            {
+                return false
+            }
+            Status::Frz
+                if mon.has_type(TypeId::Ice)
+                    || ab == "magmaarmor"
+                    || eff_weather == Weather::Sun =>
+            {
+                return false
+            }
+            Status::Slp if matches!(ab.as_str(), "insomnia" | "vitalspirit" | "sweetveil") => {
+                return false
+            }
+            _ => {}
+        }
+
+        let turns = match st {
+            Status::Slp => self.config.roll_sleep_turns(&mut self.rng),
+            Status::Frz => self.config.initial_freeze_turns(),
+            _ => 0,
+        };
+
+        {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.status = st;
+            m.status_turns = turns;
+            m.toxic_counter = 0;
+        }
+        self.emit_public(PkAIEvent::Status {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            status: pk_status(st.as_str()),
+            source: source.to_string(),
+            duration: None,
+        });
+        // Synchronize reflects foe-inflicted Brn / Par / Psn / Tox back to foe!
+        if ab == "synchronize"
+            && matches!(st, Status::Brn | Status::Par | Status::Psn | Status::Tox)
+            && !matches!(
+                source,
+                "toxicspikes" | "toxicorb" | "flameorb" | "synchronize"
+            )
+        {
+            self.try_inflict_status(1 - side, st, "synchronize");
+        }
+        self.check_status_berries(side);
+        true
+    }
+
+    pub(super) fn item_is_removable(&self, mon: &PokemonState) -> bool {
+        if mon.item_consumed {
+            return false;
+        }
+        let Some(item_idx) = mon.item_idx else {
+            return false;
+        };
+        let item = &self.dex.items[item_idx];
+        if item.is_mega_stone && self.dex.is_own_mega_stone(mon.base_species_idx, item_idx) {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn apply_stat_boost(
+        &mut self,
+        side: usize,
+        stat_idx: usize,
+        mut delta: i8,
+        from_foe: bool,
+    ) -> bool {
+        if delta == 0 || stat_idx >= 7 {
+            return false;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return false;
+        };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted {
+            return false;
+        }
+        let ab = mon.ability_id(&self.dex).to_string();
+        if ab == "simple" {
+            delta = delta.saturating_mul(2);
+        }
+        if ab == "contrary" {
+            delta = -delta;
+        }
+        if from_foe && delta < 0 {
+            if matches!(ab.as_str(), "clearbody" | "whitesmoke" | "fullmetalbody")
+                || (ab == "hypercutter" && stat_idx == 0)
+                || (ab == "bigpecks" && stat_idx == 1)
+                || (matches!(ab.as_str(), "keeneye" | "illuminate") && stat_idx == 5)
+                || mon.item_id(&self.dex) == "clearamulet"
+            {
+                return false;
+            }
+            if ab == "mirrorarmor" && mon.boosts[stat_idx] > -6 {
+                // Reflect negative stat drop back to foe (cannot re-trigger Mirror Armor)
+                let opp = 1 - side;
+                if let Some(oid) = self.state.sides[opp].active[0] {
+                    if !self.state.sides[opp].pokemon[oid as usize].fainted
+                        && self.state.sides[opp].pokemon[oid as usize].ability_id(&self.dex)
+                            != "mirrorarmor"
+                    {
+                        self.apply_stat_boost(opp, stat_idx, delta, true);
+                    }
+                }
+                return false;
+            }
+        }
+        let actual = {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            let old = m.boosts[stat_idx];
+            let new_val = (old + delta).clamp(-6, 6);
+            m.boosts[stat_idx] = new_val;
+            let diff = new_val - old;
+            if diff > 0 {
+                m.stats_raised_this_turn = true;
+            } else if diff < 0 {
+                m.stats_lowered_this_turn = true;
+            }
+            diff
+        };
+        if actual != 0 {
+            self.emit_public(PkAIEvent::Boost {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                stat: pk_stat(stat_idx),
+                delta: BoostStage::clamped(actual),
+                source: None,
+            });
+            if from_foe && actual < 0 {
+                if ab == "defiant" {
+                    self.apply_stat_boost(side, 0, 2, false);
+                } else if ab == "competitive" {
+                    self.apply_stat_boost(side, 2, 2, false);
+                }
+            }
+            // Mirror Herb & Opportunist (`onFoeAfterBoost` — records foe's positive boosts)
+            if actual > 0 {
+                let opp = 1 - side;
+                if let Some(oid) = self.state.sides[opp].active[0] {
+                    let omon = &self.state.sides[opp].pokemon[oid as usize];
+                    if !omon.fainted {
+                        let has_mherb = omon.item_id(&self.dex) == "mirrorherb";
+                        let has_opp = omon.ability_id(&self.dex) == "opportunist";
+                        let om = &mut self.state.sides[opp].pokemon[oid as usize];
+                        if has_mherb {
+                            om.mirror_herb_boosts[stat_idx] =
+                                om.mirror_herb_boosts[stat_idx].saturating_add(actual);
+                            om.mirror_herb_ready = true;
+                        }
+                        if has_opp {
+                            om.opportunist_boosts[stat_idx] =
+                                om.opportunist_boosts[stat_idx].saturating_add(actual);
+                            om.opportunist_ready = true;
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+        false
+    }
+}

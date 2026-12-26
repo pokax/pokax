@@ -294,7 +294,17 @@ pub struct Dex {
     pub type_chart: [[u8; NUM_TYPES]; NUM_TYPES],
     /// Mega lookup: `(base_species_id, item_id) -> mega_species_idx`
     pub mega_table: HashMap<(String, String), usize>,
+    /// Zero-allocation mega lookup: `(species_idx, item_idx) -> mega_species_idx`
+    pub mega_by_idx: HashMap<(usize, usize), usize>,
+    /// Cached index of `struggle` move for zero-hash hot-path access.
+    pub struggle_move_idx: usize,
     pub learnsets: HashMap<String, Vec<String>>,
+}
+
+#[inline]
+fn is_canonical_id(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
 }
 
 pub fn to_id(s: &str) -> String {
@@ -1298,6 +1308,16 @@ impl Dex {
                 }
             }
         }
+        // Build zero-allocation `(species_idx, item_idx) -> mega_species_idx` map
+        let mut mega_by_idx = HashMap::with_capacity(mega_table.len());
+        for ((base_sp_id, item_id), &mega_idx) in &mega_table {
+            if let (Some(&sp_i), Some(&it_i)) =
+                (species_by_id.get(base_sp_id), items_by_id.get(item_id))
+            {
+                mega_by_idx.insert((sp_i, it_i), mega_idx);
+            }
+        }
+        let struggle_move_idx = moves_by_id.get("struggle").copied().unwrap_or(0);
 
         // Abilities
         let mut abilities = Vec::new();
@@ -1366,32 +1386,84 @@ impl Dex {
             natures,
             type_chart,
             mega_table,
+            mega_by_idx,
+            struggle_move_idx,
             learnsets,
         })
     }
 
+    #[inline]
     pub fn species_idx(&self, id: &str) -> Option<usize> {
-        self.species_by_id.get(&to_id(id)).copied()
+        if id.is_empty() {
+            return None;
+        }
+        if is_canonical_id(id) {
+            self.species_by_id.get(id).copied()
+        } else {
+            self.species_by_id.get(&to_id(id)).copied()
+        }
     }
 
+    #[inline]
     pub fn move_idx(&self, id: &str) -> Option<usize> {
-        self.moves_by_id.get(&to_id(id)).copied()
+        if id.is_empty() {
+            return None;
+        }
+        if is_canonical_id(id) {
+            self.moves_by_id.get(id).copied()
+        } else {
+            self.moves_by_id.get(&to_id(id)).copied()
+        }
     }
 
+    #[inline]
     pub fn item_idx(&self, id: &str) -> Option<usize> {
-        let key = to_id(id);
-        if key.is_empty() {
+        if id.is_empty() {
             return None;
         }
-        self.items_by_id.get(&key).copied()
+        if is_canonical_id(id) {
+            self.items_by_id.get(id).copied()
+        } else {
+            let key = to_id(id);
+            if key.is_empty() {
+                return None;
+            }
+            self.items_by_id.get(&key).copied()
+        }
     }
 
+    #[inline]
     pub fn ability_idx(&self, id: &str) -> Option<usize> {
-        let key = to_id(id);
-        if key.is_empty() {
+        if id.is_empty() {
             return None;
         }
-        self.abilities_by_id.get(&key).copied()
+        if is_canonical_id(id) {
+            self.abilities_by_id.get(id).copied()
+        } else {
+            let key = to_id(id);
+            if key.is_empty() {
+                return None;
+            }
+            self.abilities_by_id.get(&key).copied()
+        }
+    }
+
+    /// Zero-allocation mega evolution target lookup by `(species_idx, item_idx)`.
+    #[inline]
+    pub fn mega_target(&self, species_idx: usize, item_idx: usize) -> Option<usize> {
+        self.mega_by_idx.get(&(species_idx, item_idx)).copied()
+    }
+
+    /// Zero-allocation check whether `item_idx` is a Mega Stone belonging to `base_species_idx`.
+    #[inline]
+    pub fn is_own_mega_stone(&self, base_species_idx: usize, item_idx: usize) -> bool {
+        if self.mega_by_idx.contains_key(&(base_species_idx, item_idx)) {
+            return true;
+        }
+        let base_sp = &self.species[base_species_idx].base_species;
+        self.species_by_id
+            .get(base_sp)
+            .is_some_and(|&bi| self.mega_by_idx.contains_key(&(bi, item_idx)))
     }
 
     /// Type effectiveness exponent in log2 units (None = immune, Some(-2..=+2)).

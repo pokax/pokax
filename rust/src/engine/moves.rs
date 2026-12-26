@@ -1,0 +1,1950 @@
+//! Move execution pipeline: status checks, accuracy, immunities, hits, recoil, and pivots.
+
+use crate::dex::{MoveCategory, MoveData, MultiHit, TypeId};
+use crate::pkai::{ItemState, PkAIEvent, Slot, TargetRef};
+use crate::state::{ProtectKind, Status, Terrain, Weather};
+
+use super::{
+    chain_mod, pk_boosts, pk_mon, pk_side, pk_status, pk_type, poke_round_4096, BattleEngine,
+};
+
+impl BattleEngine {
+    pub(super) fn execute_move(
+        &mut self,
+        side: usize,
+        move_slot: Option<u8>,
+        is_struggle: bool,
+        opp_pending_move: Option<(MoveCategory, i16)>,
+    ) -> [bool; 2] {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return [false; 2];
+        };
+        let opp = 1 - side;
+        let has_remaining_move = opp_pending_move.is_some();
+
+        // Recharge turn (`mustrecharge` volatile: skip turn without deducting PP!)
+        if self.state.sides[side].pokemon[mon_id as usize].must_recharge {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.must_recharge = false;
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = false;
+            m.active_move_actions = m.active_move_actions.saturating_add(1);
+            self.emit_public(PkAIEvent::Cant {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                reason: "recharge".to_string(),
+            });
+            return [false; 2];
+        }
+
+        // Exact Showdown `runMove`: `pokemon.activeMoveActions++` happens BEFORE `onBeforeMove` checks
+        // so `Fake Out` / `First Impression` are disabled next turn even if blocked by slp/frz/flinch/par!
+        if !is_struggle {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.active_move_actions = m.active_move_actions.saturating_add(1);
+        }
+
+        let move_idx = if is_struggle {
+            self.dex.struggle_move_idx
+        } else {
+            let slot = move_slot.unwrap_or(0) as usize;
+            let Some(ms) = self.state.sides[side].pokemon[mon_id as usize]
+                .moves_slice()
+                .get(slot)
+            else {
+                return [false; 2];
+            };
+            ms.move_idx
+        };
+        let mut mv: MoveData = self.dex.moves[move_idx].clone();
+
+        // Pre-move dynamic move modifications (`onModifyType` & `onModifyMove`)
+        let eff_weather = self.effective_weather();
+        if !is_struggle {
+            match mv.id.as_str() {
+                "weatherball" => match eff_weather {
+                    Weather::Sun => {
+                        mv.move_type = TypeId::Fire;
+                        mv.base_power *= 2;
+                    }
+                    Weather::Rain => {
+                        mv.move_type = TypeId::Water;
+                        mv.base_power *= 2;
+                    }
+                    Weather::Sand => {
+                        mv.move_type = TypeId::Rock;
+                        mv.base_power *= 2;
+                    }
+                    Weather::Snow => {
+                        mv.move_type = TypeId::Ice;
+                        mv.base_power *= 2;
+                    }
+                    Weather::None => {}
+                },
+                "terrainpulse" => {
+                    if self.is_grounded(&self.state.sides[side].pokemon[mon_id as usize]) {
+                        match self.state.field.terrain {
+                            Terrain::Electric => {
+                                mv.move_type = TypeId::Electric;
+                                mv.base_power *= 2;
+                            }
+                            Terrain::Grassy => {
+                                mv.move_type = TypeId::Grass;
+                                mv.base_power *= 2;
+                            }
+                            Terrain::Misty => {
+                                mv.move_type = TypeId::Fairy;
+                                mv.base_power *= 2;
+                            }
+                            Terrain::Psychic => {
+                                mv.move_type = TypeId::Psychic;
+                                mv.base_power *= 2;
+                            }
+                            Terrain::None => {}
+                        }
+                    }
+                }
+                "ragingbull" => {
+                    let sp_id = self.dex.species
+                        [self.state.sides[side].pokemon[mon_id as usize].species_idx]
+                        .id
+                        .as_str();
+                    match sp_id {
+                        "taurospaldeacombat" => mv.move_type = TypeId::Fighting,
+                        "taurospaldeablaze" => mv.move_type = TypeId::Fire,
+                        "taurospaldeaaqua" => mv.move_type = TypeId::Water,
+                        _ => {}
+                    }
+                }
+                "blizzard" if eff_weather == Weather::Snow => {
+                    mv.accuracy = 0;
+                }
+                "thunder" | "hurricane" => match eff_weather {
+                    Weather::Rain => mv.accuracy = 0,
+                    Weather::Sun => mv.accuracy = 50,
+                    _ => {}
+                },
+                "growth" if eff_weather == Weather::Sun => {
+                    mv.boosts.values[0] = 2;
+                    mv.boosts.values[2] = 2;
+                }
+                "curse"
+                    if !self.state.sides[side].pokemon[mon_id as usize].has_type(TypeId::Ghost) =>
+                {
+                    mv.target = "self".to_string();
+                }
+                _ => {}
+            }
+        }
+        let mut type_changer_boosted = false;
+        {
+            let atk_ab_pre = self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex);
+            // Type-changing abilities (`onModifyType`)
+            if !is_struggle {
+                let no_modify = matches!(mv.id.as_str(), "weatherball" | "terrainpulse");
+                if mv.move_type == TypeId::Normal && !no_modify {
+                    match atk_ab_pre {
+                        "aerilate" => {
+                            mv.move_type = TypeId::Flying;
+                            type_changer_boosted = true;
+                        }
+                        "pixilate" => {
+                            mv.move_type = TypeId::Fairy;
+                            type_changer_boosted = true;
+                        }
+                        "refrigerate" => {
+                            mv.move_type = TypeId::Ice;
+                            type_changer_boosted = true;
+                        }
+                        "dragonize" => {
+                            mv.move_type = TypeId::Dragon;
+                            type_changer_boosted = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if atk_ab_pre == "liquidvoice" && mv.sound {
+                    mv.move_type = TypeId::Water;
+                }
+                if atk_ab_pre == "longreach" {
+                    mv.contact = false;
+                }
+            }
+        }
+
+        // Remove Glaive Rush vulnerability & Destiny Bond on next move attempt (`onBeforeMove`)
+        {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.glaive_rush = false;
+            if mv.id != "destinybond" {
+                m.destiny_bond = false;
+            }
+        }
+
+        // 1. Pre-move immobility checks in EXACT Showdown `onBeforeMovePriority` order:
+        //    10: slp/frz -> 8: flinch -> 7: disable -> 6: throatchop/gravity -> 5: taunt -> 3: confusion -> 1: par
+        let cur_status = self.state.sides[side].pokemon[mon_id as usize].status;
+        match cur_status {
+            Status::Slp => {
+                let rem = {
+                    let ab_slp = self.state.sides[side].pokemon[mon_id as usize]
+                        .ability_id(&self.dex)
+                        .to_string();
+                    let dec = if ab_slp == "earlybird" { 2 } else { 1 };
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.status_turns = m.status_turns.saturating_sub(dec);
+                    m.status_turns
+                };
+                if rem == 0 {
+                    self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
+                    self.emit_public(PkAIEvent::CureStatus {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status("slp"),
+                        source: "wake".to_string(),
+                    });
+                } else {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.move_last_turn_result = false;
+                    m.move_last_turn_failed = true;
+                    m.locked_move_turns = 0;
+                    m.locked_move_slot = None;
+                    self.emit_public(PkAIEvent::Cant {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        reason: "slp".to_string(),
+                    });
+                    return [false; 2];
+                }
+            }
+            Status::Frz => {
+                if mv.defrost {
+                    self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
+                    self.state.sides[side].pokemon[mon_id as usize].status_turns = 0;
+                    self.emit_public(PkAIEvent::CureStatus {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status("frz"),
+                        source: "defrost".to_string(),
+                    });
+                } else {
+                    let cur_turns = self.state.sides[side].pokemon[mon_id as usize].status_turns;
+                    let (thawed, next_turns) =
+                        self.config.roll_freeze_thaw(&mut self.rng, cur_turns);
+                    self.state.sides[side].pokemon[mon_id as usize].status_turns = next_turns;
+                    if thawed {
+                        self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
+                        self.state.sides[side].pokemon[mon_id as usize].status_turns = 0;
+                        self.emit_public(PkAIEvent::CureStatus {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            status: pk_status("frz"),
+                            source: "thaw".to_string(),
+                        });
+                    } else {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.move_last_turn_result = false;
+                        m.move_last_turn_failed = true;
+                        m.locked_move_turns = 0;
+                        m.locked_move_slot = None;
+                        self.emit_public(PkAIEvent::Cant {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            reason: "frz".to_string(),
+                        });
+                        return [false; 2];
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        // Priority 8: flinch
+        if self.state.sides[side].pokemon[mon_id as usize].flinched {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            m.locked_move_turns = 0;
+            m.locked_move_slot = None;
+            self.emit_public(PkAIEvent::Cant {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                reason: "flinch".to_string(),
+            });
+            if self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "steadfast"
+            {
+                self.apply_stat_boost(side, 4, 1, false);
+            }
+            return [false; 2];
+        }
+
+        // Priority 7 (disable) -> 6 (throatchop / gravity) -> 5 (taunt)
+        if !is_struggle {
+            let blocked_reason: Option<&str> = {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                if m.disable_turns > 0 && m.disable_move_idx == Some(move_idx) {
+                    Some("disable")
+                } else if m.throat_chop_turns > 0 && mv.sound {
+                    Some("throatchop")
+                } else if m.heal_block_turns > 0 && mv.heal_flag {
+                    Some("healblock")
+                } else if self.state.field.gravity > 0 && mv.gravity_blocked {
+                    Some("gravity")
+                } else if m.taunt_turns > 0 && mv.category == MoveCategory::Status {
+                    Some("taunt")
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = blocked_reason {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                m.destiny_bond = false;
+                m.locked_move_turns = 0;
+                m.locked_move_slot = None;
+                self.emit_public(PkAIEvent::Cant {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    reason: reason.to_string(),
+                });
+                return [false; 2];
+            }
+        }
+
+        // Priority 3: Confusion check
+        if self.state.sides[side].pokemon[mon_id as usize].confusion_turns > 0 {
+            let rem = {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.confusion_turns -= 1;
+                m.confusion_turns
+            };
+            if rem == 0 {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "confusion".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            } else if self.rng.chance(33, 100) {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                m.locked_move_turns = 0;
+                m.locked_move_slot = None;
+                let dmg = self.compute_confusion_damage(side);
+                self.apply_direct_damage(side, dmg, "confusion", false, 0);
+                self.check_hp_berries(side);
+                return [false; 2];
+            }
+        }
+
+        // Priority 1: Paralysis check
+        if self.state.sides[side].pokemon[mon_id as usize].status == Status::Par {
+            let den = self.config.paralysis_chance_denom();
+            if self.rng.chance(1, den) {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                m.locked_move_turns = 0;
+                m.locked_move_slot = None;
+                self.emit_public(PkAIEvent::Cant {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    reason: "par".to_string(),
+                });
+                return [false; 2];
+            }
+        }
+
+        // Metronome item consecutive-move tracker (`onTryMove`)
+        {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if m.item_id(&self.dex) == "metronome" {
+                if m.metronome_last_move == Some(move_idx) && m.move_last_turn_result {
+                    m.metronome_count = m.metronome_count.saturating_add(1).min(5);
+                } else {
+                    m.metronome_count = 0;
+                }
+                m.metronome_last_move = Some(move_idx);
+            } else {
+                m.metronome_count = 0;
+                m.metronome_last_move = None;
+            }
+        }
+
+        // 2. Deduct PP & record Choice lock (+ check Leppa Berry)
+        // Locked multi-turn moves (`Outrage`, `Thrash`, `Petal Dance`, `Raging Fury`) do NOT deduct PP on turns 2-3!
+        let is_continuing_lock =
+            self.state.sides[side].pokemon[mon_id as usize].locked_move_turns > 0 && mv.locked_move;
+        if let Some(slot) = move_slot {
+            let opp_pressure = self.state.sides[opp]
+                .active_mon(0)
+                .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "pressure")
+                && mv.target != "self"
+                && mv.target != "allySide"
+                && mv.target != "foeSide";
+            let pp_cost = if is_continuing_lock {
+                0
+            } else if opp_pressure {
+                2
+            } else {
+                1
+            };
+            let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if let Some(ms) = mon.moves_slice_mut().get_mut(slot as usize) {
+                ms.pp = ms.pp.saturating_sub(pp_cost);
+            }
+            let item = mon.item_id(&self.dex);
+            if matches!(item, "choiceband" | "choicespecs" | "choicescarf") {
+                mon.choice_locked_slot = Some(slot);
+            }
+            mon.moved_this_turn = true;
+            mon.last_move_idx = Some(move_idx);
+            if is_continuing_lock {
+                // Continuing turns of Outrage/Thrash/Petal Dance/Raging Fury spend 0 PP;
+                // offset `Tracker::Move`'s -1 PP privately for own side (matches Showdown `|request|`).
+                let delta = if opp_pressure { 2i8 } else { 1i8 };
+                let ev = PkAIEvent::PpChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    move_id: mv.id.clone(),
+                    delta,
+                };
+                self.emit_to(side, ev.clone());
+                self.emit_to(3, ev);
+            }
+        }
+        self.check_leppa_berry(side);
+
+        // 3. Protect / Detect / Spiky Shield / King's Shield / Baneful Bunker / Endure stall check
+        if matches!(
+            mv.id.as_str(),
+            "protect" | "detect" | "spikyshield" | "kingsshield" | "banefulbunker" | "endure"
+        ) {
+            let counter = self.state.sides[side].pokemon[mon_id as usize].protect_counter;
+            let succeeded = if !has_remaining_move {
+                false
+            } else if counter == 0 {
+                true
+            } else {
+                let den = 3u32.saturating_pow(counter as u32).min(729);
+                self.rng.chance(1, den)
+            };
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: !succeeded,
+            });
+            let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+            mon.move_last_turn_result = succeeded;
+            mon.move_last_turn_failed = !succeeded;
+            if succeeded {
+                match mv.id.as_str() {
+                    "endure" => mon.enduring = true,
+                    "spikyshield" => {
+                        mon.protected = true;
+                        mon.protect_kind = ProtectKind::SpikyShield;
+                    }
+                    "kingsshield" => {
+                        mon.protected = true;
+                        mon.protect_kind = ProtectKind::KingsShield;
+                    }
+                    "banefulbunker" => {
+                        mon.protected = true;
+                        mon.protect_kind = ProtectKind::BanefulBunker;
+                    }
+                    _ => {
+                        mon.protected = true;
+                        mon.protect_kind = ProtectKind::Protect;
+                    }
+                }
+                mon.protect_counter = mon.protect_counter.saturating_add(1);
+                mon.stall_turns = 2;
+                self.each_event_update_pre_faint();
+                self.each_event_update();
+            } else {
+                mon.protect_counter = 0;
+                mon.stall_turns = 0;
+            }
+            return [false; 2];
+        }
+
+        // Fake Out / First Impression / Sucker Punch / Upper Hand / Steel Roller / Clangorous Soul / Destiny Bond `onTry`
+        let try_fail = match mv.id.as_str() {
+            "fakeout" | "firstimpression" => {
+                self.state.sides[side].pokemon[mon_id as usize].active_move_actions > 1
+            }
+            "suckerpunch" => {
+                !matches!(opp_pending_move, Some((cat, _)) if cat != MoveCategory::Status)
+            }
+            "upperhand" => {
+                !matches!(opp_pending_move, Some((cat, prio)) if cat != MoveCategory::Status && prio > 0)
+            }
+            "steelroller" => self.state.field.terrain == Terrain::None,
+            "clangoroussoul" => {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                m.max_hp == 1 || m.hp <= (m.max_hp as u32 * 33 / 100) as u16
+            }
+            "destinybond" => {
+                let was = self.state.sides[side].pokemon[mon_id as usize].destiny_bond;
+                self.state.sides[side].pokemon[mon_id as usize].destiny_bond = false;
+                was
+            }
+            "poltergeist" => self.state.sides[opp]
+                .active_mon(0)
+                .is_none_or(|om| om.fainted || om.item_id(&self.dex).is_empty()),
+            _ => false,
+        };
+        if try_fail {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: true,
+            });
+            return [false; 2];
+        }
+
+        // Damp blocks self-destructing moves (`onAnyTryMove`, before Protect)
+        if matches!(
+            mv.id.as_str(),
+            "explosion" | "selfdestruct" | "mistyexplosion" | "mindblown"
+        ) {
+            let damp_active = (0..2).any(|s| {
+                self.state.sides[s]
+                    .active_mon(0)
+                    .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "damp")
+            });
+            if damp_active {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                self.emit_public(PkAIEvent::Cant {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    reason: "damp".to_string(),
+                });
+                return [false; 2];
+            }
+        }
+
+        // Self-destruct (`explosion`, `selfdestruct`, `mistyexplosion`): user faints BEFORE target hit/Protect/Immunity!
+        let is_selfdestruct_always = matches!(
+            mv.id.as_str(),
+            "explosion" | "selfdestruct" | "mistyexplosion"
+        );
+        if is_selfdestruct_always {
+            let cur_hp = self.state.sides[side].pokemon[mon_id as usize].hp;
+            if cur_hp > 0 {
+                self.apply_direct_damage(side, cur_hp, "selfdestruct", false, 0);
+            }
+        }
+
+        // `onTry` failure check for `Rest` (runs BEFORE `onPrepareHit` / Protean / Libero!)
+        if mv.id == "rest" {
+            let (hp, max_hp, cur_st, ab) = {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                (m.hp, m.max_hp, m.status, m.ability_id(&self.dex))
+            };
+            if hp >= max_hp
+                || cur_st == Status::Slp
+                || matches!(ab, "insomnia" | "vitalspirit" | "comatose")
+            {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                self.emit_public(PkAIEvent::Move {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    move_id: mv.id.clone(),
+                    targets: vec![TargetRef {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                    }],
+                    spread: false,
+                    failed: true,
+                });
+                return [false; 2];
+            }
+        }
+
+        // Protean / Libero (Gen 9 / Champions: once per switch-in, `onPrepareHit`)
+        if !is_struggle && mv.move_type != TypeId::Typeless {
+            let (is_protean, used, same_single) = {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                let ab = m.ability_id(&self.dex);
+                (
+                    matches!(ab, "protean" | "libero"),
+                    m.protean_used,
+                    !m.has_second_type && m.types[0] == mv.move_type,
+                )
+            };
+            if is_protean && !used && !same_single {
+                let ab_name = self.state.sides[side].pokemon[mon_id as usize]
+                    .ability_id(&self.dex)
+                    .to_string();
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.types = [mv.move_type, mv.move_type];
+                m.has_second_type = false;
+                m.protean_used = true;
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    ability: ab_name,
+                });
+                self.emit_public(PkAIEvent::TypeChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    types: vec![pk_type(mv.move_type)],
+                    added: false,
+                });
+            }
+        }
+
+        // 4. Ally-only moves (`Coaching`, `Aromatic Mist`, `Decorate`) always fail in Singles (no ally!)
+        if mv.target == "adjacentAlly" {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: Vec::new(),
+                spread: false,
+                failed: true,
+            });
+            return [false; 2];
+        }
+
+        // 4b. Field / Side / Self-targeted status moves (including Singles `allies` & `adjacentAllyOrSelf`: `Howl`, `Life Dew`, `Milk Drink`)
+        if mv.category == MoveCategory::Status
+            && matches!(
+                mv.target.as_str(),
+                "self"
+                    | "allySide"
+                    | "all"
+                    | "foeSide"
+                    | "allyTeam"
+                    | "allies"
+                    | "adjacentAllyOrSelf"
+            )
+        {
+            let (succeeded, switched) = self.execute_non_targeted_status(side, mon_id, &mv);
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = succeeded;
+            m.move_last_turn_failed = !succeeded;
+            // Exact Showdown `trySpreadMoveHit`: only Pokémon-targeted status moves (`self`, `allies`,
+            // `adjacentAllyOrSelf`) run `hitStepMoveHitLoop` (2x `eachEvent('Update')`); field/side
+            // moves (`all`, `allySide`, `foeSide`, `allyTeam` like Haze/Sunny Day/Reflect) do NOT!
+            if succeeded && matches!(mv.target.as_str(), "self" | "allies" | "adjacentAllyOrSelf") {
+                self.each_event_update_pre_faint();
+                self.each_event_update();
+            }
+            let mut flags = [false; 2];
+            flags[side] = switched;
+            return flags;
+        }
+
+        // 5. Target exists check
+        let Some(opp_id) = self.state.sides[opp].active[0] else {
+            self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: Vec::new(),
+                spread: false,
+                failed: true,
+            });
+            return [false; 2];
+        };
+        if self.state.sides[opp].pokemon[opp_id as usize].fainted {
+            self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: Vec::new(),
+                spread: false,
+                failed: true,
+            });
+            return [false; 2];
+        }
+
+        // Psychic Terrain & Armor Tail / Queenly Majesty block priority moves
+        let def_ab_pre = self.state.sides[opp].pokemon[opp_id as usize]
+            .ability_id(&self.dex)
+            .to_string();
+        let mold_breaker = matches!(
+            self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex),
+            "moldbreaker" | "teravolt" | "turboblaze"
+        );
+        let eff_prio = self.move_priority(side, move_slot);
+        if eff_prio > 0
+            && !mold_breaker
+            && matches!(def_ab_pre.as_str(), "armortail" | "queenlymajesty")
+        {
+            self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: true,
+            });
+            self.emit_public(PkAIEvent::Activate {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                effect: def_ab_pre,
+            });
+            return [false; 2];
+        }
+        if self.state.field.terrain == Terrain::Psychic
+            && eff_prio > 0
+            && self.is_grounded(&self.state.sides[opp].pokemon[opp_id as usize])
+        {
+            self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: true,
+            });
+            self.emit_public(PkAIEvent::Activate {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                effect: "psychicterrain".to_string(),
+            });
+            return [false; 2];
+        }
+
+        // Feint lifts Protect / Spiky Shield / King's Shield / Baneful Bunker
+        if mv.id == "feint" {
+            let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+            om.protected = false;
+            om.protect_kind = ProtectKind::None;
+        }
+        // Protect block (bypassed by Unseen Fist & Champions Piercing Drill on contact moves;
+        // King's Shield does not block Status moves!)
+        let bypass_protect = mv.contact
+            && matches!(
+                self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex),
+                "unseenfist" | "piercingdrill"
+            );
+        let opp_pkind = self.state.sides[opp].pokemon[opp_id as usize].protect_kind;
+        let blocked_by_protect = mv.protectable
+            && !bypass_protect
+            && match opp_pkind {
+                ProtectKind::None => false,
+                ProtectKind::KingsShield => mv.category != MoveCategory::Status,
+                _ => true,
+            };
+        if blocked_by_protect {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.finish_locked_move_on_abort(side, mon_id, &mv);
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+            self.emit_public(PkAIEvent::Activate {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                effect: "protect".to_string(),
+            });
+            // Contact retaliation from Spiky Shield / King's Shield / Baneful Bunker
+            if mv.contact && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+                match opp_pkind {
+                    ProtectKind::SpikyShield => {
+                        let atk_m = &self.state.sides[side].pokemon[mon_id as usize];
+                        if atk_m.ability_id(&self.dex) != "magicguard" {
+                            let dmg = (atk_m.max_hp / 8).max(1);
+                            self.apply_direct_damage(side, dmg, "spikyshield", false, 0);
+                        }
+                    }
+                    ProtectKind::KingsShield => {
+                        self.apply_stat_boost(side, 0, -1, true);
+                    }
+                    ProtectKind::BanefulBunker => {
+                        self.try_inflict_status(side, Status::Psn, "banefulbunker");
+                    }
+                    _ => {}
+                }
+            }
+            self.apply_move_fail_recoil(side, mon_id, &mv);
+            return [false; 2];
+        }
+
+        // Ability & type-flag immunities (Good as Gold, Soundproof, Bulletproof, Overcoat, Grass vs Powder,
+        // Dark vs Prankster, Oblivious/Aroma Veil vs Taunt, Motor Drive, Flash Fire, Levitate, Water/Volt Absorb,
+        // Earth Eater, Storm Drain, Lightning Rod, Sap Sipper, Well-Baked Body).
+        // NOTE: In Pokémon Showdown, ability & type immunities run BEFORE hitStepAccuracy (so immune hits consume 0 RNG!).
+        let def_ab = def_ab_pre;
+        let prankster_dark_blocked =
+            self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "prankster"
+                && mv.category == MoveCategory::Status
+                && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Dark);
+        let powder_grass_blocked =
+            mv.powder && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Grass);
+        let ability_flag_blocked = !mold_breaker
+            && ((mv.category == MoveCategory::Status && def_ab == "goodasgold")
+                || (mv.sound && def_ab == "soundproof")
+                || (mv.bullet && def_ab == "bulletproof")
+                || (mv.powder && def_ab == "overcoat")
+                || (mv.id == "taunt" && matches!(def_ab.as_str(), "oblivious" | "aromaveil")));
+        if prankster_dark_blocked || powder_grass_blocked || ability_flag_blocked {
+            let reason = if prankster_dark_blocked {
+                "prankster".to_string()
+            } else if powder_grass_blocked {
+                "powder".to_string()
+            } else {
+                def_ab.clone()
+            };
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.finish_locked_move_on_abort(side, mon_id, &mv);
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+            if ability_flag_blocked {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    ability: def_ab.clone(),
+                });
+            }
+            self.emit_public(PkAIEvent::Immune {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                reason,
+                move_id: None,
+                attacker: None,
+            });
+            self.apply_move_fail_recoil(side, mon_id, &mv);
+            return [false; 2];
+        }
+        // Type-absorbing / type-immunity abilities (apply to BOTH damaging AND status moves like Will-O-Wisp / Sleep Powder / Thunder Wave!)
+        if !mold_breaker {
+            let blocked = match (def_ab.as_str(), mv.move_type) {
+                ("levitate", TypeId::Ground)
+                    if mv.category != MoveCategory::Status && self.state.field.gravity == 0 =>
+                {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    true
+                }
+                ("motordrive", TypeId::Electric) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(opp, 4, 1, false);
+                    true
+                }
+                ("flashfire", TypeId::Fire) => {
+                    self.state.sides[opp].pokemon[opp_id as usize].flash_fire_boost = true;
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.emit_public(PkAIEvent::Volatile {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        volatile: "flashfire".to_string(),
+                        active: true,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
+                    });
+                    true
+                }
+                ("waterabsorb" | "dryskin", TypeId::Water)
+                | ("voltabsorb", TypeId::Electric)
+                | ("eartheater", TypeId::Ground) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    let max_hp = self.state.sides[opp].pokemon[opp_id as usize].max_hp;
+                    self.heal_mon(opp, (max_hp / 4).max(1), &def_ab);
+                    true
+                }
+                ("stormdrain", TypeId::Water) | ("lightningrod", TypeId::Electric) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(opp, 2, 1, false);
+                    true
+                }
+                ("sapsipper", TypeId::Grass) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(opp, 0, 1, false);
+                    true
+                }
+                ("wellbakedbody", TypeId::Fire) => {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: def_ab.clone(),
+                    });
+                    self.apply_stat_boost(opp, 1, 2, false);
+                    true
+                }
+                _ => false,
+            };
+            if blocked {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                self.finish_locked_move_on_abort(side, mon_id, &mv);
+                self.emit_public(PkAIEvent::Move {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    move_id: mv.id.clone(),
+                    targets: vec![TargetRef {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                    }],
+                    spread: false,
+                    failed: false,
+                });
+                self.emit_public(PkAIEvent::Immune {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    reason: def_ab,
+                    move_id: None,
+                    attacker: None,
+                });
+                self.apply_move_fail_recoil(side, mon_id, &mv);
+                return [false; 2];
+            }
+        }
+
+        // Type immunity check (also BEFORE accuracy!; includes Air Balloon Ground immunity, Endeavor HP check, and OHKO immunities)
+        let eff_opt = self.move_effectiveness(&mv, side, opp);
+        let endeavor_immune = mv.id == "endeavor"
+            && self.state.sides[side].pokemon[mon_id as usize].hp
+                >= self.state.sides[opp].pokemon[opp_id as usize].hp;
+        let ohko_immune = mv.ohko.as_deref().is_some_and(|tag| {
+            let am = &self.state.sides[side].pokemon[mon_id as usize];
+            let dm = &self.state.sides[opp].pokemon[opp_id as usize];
+            am.level < dm.level
+                || (!mold_breaker && dm.ability_id(&self.dex) == "sturdy")
+                || (tag == "ice" && dm.has_type(TypeId::Ice))
+        });
+        if (eff_opt.is_none() && (mv.category != MoveCategory::Status || mv.ignore_immunity_false))
+            || endeavor_immune
+            || ohko_immune
+        {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.finish_locked_move_on_abort(side, mon_id, &mv);
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+            self.emit_public(PkAIEvent::Immune {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                reason: "type".to_string(),
+                move_id: None,
+                attacker: None,
+            });
+            self.apply_move_fail_recoil(side, mon_id, &mv);
+            return [false; 2];
+        }
+
+        // Accuracy check (EXACT Showdown behavior: calls randomChance(acc, 100) whenever accuracy != true;
+        // OHKO moves use `(20 or 30) + (atk.level - def.level)` ignoring stages/items/Gravity!)
+        let always_hit = mv.accuracy == 0
+            || (mv.id == "toxic"
+                && self.state.sides[side].pokemon[mon_id as usize].has_type(TypeId::Poison))
+            || self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "noguard"
+            || self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex) == "noguard"
+            || self.state.sides[opp].pokemon[opp_id as usize].glaive_rush;
+        let computed_acc: u32 = if !always_hit {
+            if let Some(tag) = mv.ohko.as_deref() {
+                let atk_mon = &self.state.sides[side].pokemon[mon_id as usize];
+                let def_mon = &self.state.sides[opp].pokemon[opp_id as usize];
+                let base = if tag == "ice" && !atk_mon.has_type(TypeId::Ice) {
+                    20
+                } else {
+                    30
+                };
+                base + (atk_mon.level.saturating_sub(def_mon.level)) as u32
+            } else {
+                let mut acc = mv.accuracy as u32;
+                let atk_mon = &self.state.sides[side].pokemon[mon_id as usize];
+                let def_mon = &self.state.sides[opp].pokemon[opp_id as usize];
+                let atk_ab_acc = atk_mon.ability_id(&self.dex);
+                let def_ab_acc = def_mon.ability_id(&self.dex);
+                let ignore_eva = matches!(atk_ab_acc, "keeneye" | "illuminate" | "mindseye")
+                    || mv.id == "darkestlariat";
+                let eva_stage = if ignore_eva && def_mon.boosts[6] > 0 {
+                    0
+                } else {
+                    def_mon.boosts[6]
+                };
+                let stage = (atk_mon.boosts[5] - eva_stage).clamp(-6, 6);
+                if stage > 0 {
+                    acc = acc * (3 + stage as u32) / 3;
+                } else if stage < 0 {
+                    acc = acc * 3 / (3 + (-stage) as u32);
+                }
+                // Exact Showdown `runEvent('Accuracy')`: chain all 4096-scale modifiers before single `poke_round_4096`!
+                let mut acc_mod: u32 = 4096;
+                if self.state.field.gravity > 0 {
+                    acc_mod = chain_mod(acc_mod, 6840);
+                }
+                if atk_ab_acc == "compoundeyes" {
+                    acc_mod = chain_mod(acc_mod, 5325);
+                }
+                if atk_ab_acc == "hustle" && mv.category == MoveCategory::Physical {
+                    acc_mod = chain_mod(acc_mod, 3277);
+                }
+                if atk_mon.item_id(&self.dex) == "widelens" {
+                    acc_mod = chain_mod(acc_mod, 4505);
+                }
+                if atk_mon.item_id(&self.dex) == "zoomlens" && !has_remaining_move {
+                    acc_mod = chain_mod(acc_mod, 4915);
+                }
+                if def_mon.item_id(&self.dex) == "brightpowder" {
+                    acc_mod = chain_mod(acc_mod, 3686);
+                }
+                if !mold_breaker {
+                    let eff_w = self.effective_weather();
+                    if (def_ab_acc == "sandveil" && eff_w == Weather::Sand)
+                        || (def_ab_acc == "snowcloak" && eff_w == Weather::Snow)
+                    {
+                        acc_mod = chain_mod(acc_mod, 3277);
+                    }
+                    if def_ab_acc == "tangledfeet" && def_mon.confusion_turns > 0 {
+                        acc_mod = chain_mod(acc_mod, 2048);
+                    }
+                }
+                if acc_mod != 4096 {
+                    acc = poke_round_4096(acc, acc_mod);
+                }
+                acc
+            }
+        } else {
+            100
+        };
+        if !always_hit && !self.rng.chance(computed_acc, 100) {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.finish_locked_move_on_abort(side, mon_id, &mv);
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+            self.emit_public(PkAIEvent::Miss {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                target_side: pk_side(opp),
+                target_slot: Slot::A,
+                move_id: mv.id.clone(),
+            });
+            self.apply_move_fail_recoil(side, mon_id, &mv);
+            return [false; 2];
+        }
+
+        self.emit_public(PkAIEvent::Move {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            move_id: mv.id.clone(),
+            targets: vec![TargetRef {
+                side: pk_side(opp),
+                slot: Slot::A,
+            }],
+            spread: false,
+            failed: false,
+        });
+
+        // Targeted status moves (Will-O-Wisp, Thunder Wave, Toxic, Spore, Taunt, Leech Seed, Parting Shot, Screech, etc.)
+        if mv.category == MoveCategory::Status {
+            let (succeeded, switched) =
+                self.execute_targeted_status(side, opp, &mv, has_remaining_move);
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = succeeded;
+            m.move_last_turn_failed = !succeeded;
+            // Note: `force_switch` status moves (Roar/Whirlwind) already ran `hitStepMoveHitLoop`'s
+            // two `eachEvent('Update')` calls BEFORE `dragIn` inside `execute_targeted_status`.
+            if succeeded && !mv.force_switch {
+                self.each_event_update_pre_faint();
+                self.each_event_update();
+            }
+            self.check_mental_herb(opp);
+            let mut flags = [false; 2];
+            flags[side] = switched;
+            return flags;
+        }
+
+        // Pre-damage `onTryHit` screen breakers (`Brick Break`, `Psychic Fangs`, `Raging Bull`)
+        if matches!(mv.id.as_str(), "brickbreak" | "psychicfangs" | "ragingbull") {
+            let sd = &mut self.state.sides[opp];
+            if sd.reflect > 0 {
+                sd.reflect = 0;
+                self.emit_public(PkAIEvent::SideCondition {
+                    side: pk_side(opp),
+                    condition: "reflect".to_string(),
+                    layers: 0,
+                    duration: None,
+                });
+            }
+            if self.state.sides[opp].light_screen > 0 {
+                self.state.sides[opp].light_screen = 0;
+                self.emit_public(PkAIEvent::SideCondition {
+                    side: pk_side(opp),
+                    condition: "lightscreen".to_string(),
+                    layers: 0,
+                    duration: None,
+                });
+            }
+            if self.state.sides[opp].aurora_veil > 0 {
+                self.state.sides[opp].aurora_veil = 0;
+                self.emit_public(PkAIEvent::SideCondition {
+                    side: pk_side(opp),
+                    condition: "auroraveil".to_string(),
+                    layers: 0,
+                    duration: None,
+                });
+            }
+        }
+
+        // Normal Gem consumption (`onSourceTryPrimaryHit` — after Protect/Immunity/Accuracy, before damage!)
+        let mut gem_active = false;
+        if !is_struggle
+            && mv.move_type == TypeId::Normal
+            && self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex) == "normalgem"
+        {
+            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
+            self.state.sides[side].pokemon[mon_id as usize].gem_volatile = true;
+            self.mark_unburden_if_needed(side, mon_id);
+            gem_active = true;
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                item: "normalgem".to_string(),
+                state: ItemState::Consumed,
+            });
+        }
+
+        // Damaging move (single or multi-hit, including Parental Bond)
+        let is_parental_bond =
+            self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "parentalbond"
+                && mv.multihit == MultiHit::Single
+                && mv.ohko.is_none()
+                && !is_selfdestruct_always
+                && !is_struggle
+                && mv.id != "finalgambit";
+        let hits = if is_parental_bond {
+            2u8
+        } else {
+            match mv.multihit {
+                MultiHit::Single => 1u8,
+                MultiHit::Fixed(n) => n,
+                MultiHit::Range(lo, hi) => {
+                    let atk = &self.state.sides[side].pokemon[mon_id as usize];
+                    if atk.ability_id(&self.dex) == "skilllink" {
+                        hi
+                    } else if atk.item_id(&self.dex) == "loadeddice" && lo == 2 && hi == 5 {
+                        self.rng.random_range(4, 6) as u8
+                    } else if lo == 2 && hi == 5 {
+                        const DIST: [u8; 20] =
+                            [2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 4, 4, 4, 5, 5, 5];
+                        self.rng.sample(&DIST)
+                    } else {
+                        self.rng.random_range(lo as u32, hi as u32 + 1) as u8
+                    }
+                }
+            }
+        };
+
+        let mut total_damage: u32 = 0;
+        let mut hit_landed = false;
+        let mut last_hit_sub = false;
+        let mut self_dropped = false;
+        let mut started_lock_this_turn = false;
+        let opp_hp_before_move = self.state.sides[opp].pokemon[opp_id as usize].hp;
+        let skill_link =
+            self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "skilllink";
+        for hit_i in 0..hits {
+            if self.state.sides[opp].pokemon[opp_id as usize].fainted
+                || (!is_selfdestruct_always
+                    && self.state.sides[side].pokemon[mon_id as usize].fainted)
+            {
+                break;
+            }
+            // Triple Axel (`multiaccuracy`): rolls accuracy before each subsequent hit unless Skill Link / No Guard
+            if hit_i > 0
+                && mv.multi_accuracy
+                && !always_hit
+                && !skill_link
+                && !self.rng.chance(computed_acc, 100)
+            {
+                break;
+            }
+            let (dmg, is_crit, eff) = self.compute_damage(
+                side,
+                opp,
+                &mv,
+                is_struggle,
+                gem_active,
+                type_changer_boosted,
+                has_remaining_move,
+                hit_i,
+            );
+            // Final Gambit faints user right when damage is calculated (`damageCallback`)
+            if mv.id == "finalgambit" && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+                let u_hp = self.state.sides[side].pokemon[mon_id as usize].hp;
+                self.apply_direct_damage(side, u_hp, "finalgambit", false, 0);
+            }
+            let (actual, hit_sub) = self.apply_hit_damage(side, opp, dmg, &mv, is_crit, eff);
+            total_damage += actual as u32;
+            hit_landed = true;
+            last_hit_sub = hit_sub;
+
+            // Exact Showdown spreadMoveHit order (sim/battle-actions.ts:1145-1182):
+            // 3. Drain (Giga Drain, Drain Punch, Horn Leech) runs BEFORE Rocky Helmet / Rough Skin!
+            if let Some((num, den)) = mv.drain {
+                if actual > 0 && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+                    let mut heal =
+                        ((actual as u32 * num as u32 + den as u32 / 2) / den as u32).max(1);
+                    if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
+                        == "bigroot"
+                    {
+                        heal = poke_round_4096(heal, 5324).max(1);
+                    }
+                    let opp_ooze = self.state.sides[opp].pokemon[opp_id as usize]
+                        .ability_id(&self.dex)
+                        == "liquidooze";
+                    if opp_ooze {
+                        if self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex)
+                            != "magicguard"
+                        {
+                            self.apply_direct_damage(side, heal as u16, "liquidooze", false, 0);
+                        }
+                    } else {
+                        self.heal_mon(side, heal as u16, "drain");
+                    }
+                }
+            }
+
+            // 4. selfDrops (`self.boosts` AND `self.volatileStatus: "lockedmove"` — runs on Hit 1 BEFORE Hit 2 of Parental Bond!)
+            if !self_dropped && !mv.self_boosts.is_empty() {
+                self_dropped = true;
+                let _ = self.rng.random(100);
+                if !self.state.sides[side].pokemon[mon_id as usize].fainted {
+                    for (st_i, &delta) in mv.self_boosts.values.iter().enumerate() {
+                        if delta != 0 {
+                            self.apply_stat_boost(side, st_i, delta, false);
+                        }
+                    }
+                }
+            }
+            if hit_i == 0
+                && mv.locked_move
+                && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            {
+                let cur_lock = self.state.sides[side].pokemon[mon_id as usize].locked_move_turns;
+                if cur_lock == 0 {
+                    let dur = self.rng.random_range(2, 4) as u8;
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.locked_move_turns = dur - 1;
+                    m.locked_move_slot = move_slot;
+                    started_lock_this_turn = true;
+                }
+            }
+            // Exact Showdown `spreadMoveHit` (`champions/scripts.js:454`): `secondaries()` ALWAYS
+            // rolls `random(100)` even when hitting a Substitute (suppressing only foe effects on sub)!
+            self.apply_secondary(side, opp, &mv, hit_sub);
+            if !hit_sub && actual > 0 {
+                self.apply_damaging_hit_triggers(side, opp, &mv, eff, actual, is_crit);
+            }
+            // `hitStepMoveHitLoop` line 581 runs BEFORE `resolveFaints()` (line 589), so a mon
+            // that just dropped to 0 HP is still in `getAllActive()` for `eachEvent('Update')`!
+            self.each_event_update_pre_faint();
+            // Between hits of a multi-hit move, Sitrus/Oran Berry can trigger before the next hit
+            if hit_i + 1 < hits {
+                self.check_hp_berries(opp);
+            }
+        }
+        // Consume Electromorphosis/Charge after Electric damaging move executes
+        if mv.move_type == TypeId::Electric
+            && self.state.sides[side].pokemon[mon_id as usize].charged
+        {
+            self.state.sides[side].pokemon[mon_id as usize].charged = false;
+        }
+        // Glaive Rush self-volatile (incoming attacks deal 2x & always hit until user's next move)
+        if hit_landed
+            && mv.id == "glaiverush"
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            self.state.sides[side].pokemon[mon_id as usize].glaive_rush = true;
+            self.emit_public(PkAIEvent::Volatile {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                volatile: "glaiverush".to_string(),
+                active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
+            });
+        }
+        // Recharge volatile (`Hyper Beam`, `Giga Impact`, `Blast Burn`, `Frenzy Plant`, `Hydro Cannon`, `Rock Wrecker`, `Meteor Assault`)
+        if hit_landed && mv.recharge && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+            self.state.sides[side].pokemon[mon_id as usize].must_recharge = true;
+        }
+        // Locked multi-turn move (`Outrage`, `Thrash`, `Petal Dance`, `Raging Fury` — `onAfterMove` end/fatigue)
+        if mv.locked_move
+            && !started_lock_this_turn
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            if !hit_landed {
+                self.finish_locked_move_on_abort(side, mon_id, &mv);
+            } else {
+                let cur_lock = self.state.sides[side].pokemon[mon_id as usize].locked_move_turns;
+                if cur_lock == 1 {
+                    let confuse_ok = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.locked_move_turns = 0;
+                        m.locked_move_slot = None;
+                        m.ability_id(&self.dex) != "owntempo" && m.confusion_turns == 0
+                    };
+                    if confuse_ok {
+                        self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
+                            self.rng.random_range(2, 6) as u8;
+                        self.emit_public(PkAIEvent::Volatile {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            volatile: "confusion".to_string(),
+                            active: true,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
+                        });
+                        self.check_confusion_berries(side);
+                    }
+                } else if cur_lock > 1 {
+                    self.state.sides[side].pokemon[mon_id as usize].locked_move_turns =
+                        cur_lock - 1;
+                }
+            }
+        }
+        // Always-applied `selfBoost` (`Clanging Scales`, `Scale Shot` — 0 RNG draw!)
+        if hit_landed
+            && !mv.self_boost_always.is_empty()
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            for (st_i, &delta) in mv.self_boost_always.values.iter().enumerate() {
+                if delta != 0 {
+                    self.apply_stat_boost(side, st_i, delta, false);
+                }
+            }
+        }
+        // Partial trapping (`Wrap`, `Bind`, `Fire Spin`, `Whirlpool`, `Sand Tomb`, `Infestation`, `Magma Storm`, `Snap Trap`, `Thunder Cage`)
+        if hit_landed
+            && !last_hit_sub
+            && mv.volatile_status.as_deref() == Some("partiallytrapped")
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && self.state.sides[opp].pokemon[opp_id as usize].partially_trapped_turns == 0
+        {
+            let atk_item = self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex);
+            let dur = if atk_item == "gripclaw" {
+                8
+            } else {
+                self.rng.random_range(5, 7) as u8
+            };
+            let band = atk_item == "bindingband";
+            let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+            om.partially_trapped_turns = dur;
+            om.partially_trapped_band = band;
+            self.emit_public(PkAIEvent::Volatile {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                volatile: "partiallytrapped".to_string(),
+                active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
+            });
+        }
+        {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = hit_landed;
+            m.move_last_turn_failed = !hit_landed;
+        }
+
+        // Recoil & Struggle recoil
+        if !self.state.sides[side].pokemon[mon_id as usize].fainted {
+            let atk_ab = self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex);
+            if is_struggle {
+                let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
+                let rec = ((max_hp as u32 + 2) / 4).max(1) as u16;
+                self.apply_direct_damage(side, rec, "strugglerecoil", false, 0);
+            } else if mv.id == "steelbeam" && atk_ab != "magicguard" {
+                let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
+                let rec = (max_hp as u32).div_ceil(2).max(1) as u16;
+                self.apply_direct_damage(side, rec, "steelbeam", false, 0);
+            } else if let Some((num, den)) = mv.recoil {
+                if total_damage > 0 && atk_ab != "rockhead" && atk_ab != "magicguard" {
+                    let rec =
+                        ((total_damage * num as u32 + den as u32 / 2) / den as u32).max(1) as u16;
+                    self.apply_direct_damage(side, rec, "recoil", false, 0);
+                }
+            }
+        }
+
+        let atk_sheer_suppressed =
+            self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "sheerforce"
+                && !mv.secondaries.is_empty();
+
+        // Life Orb recoil (`onAfterMoveSecondarySelf`: triggers on any landed damaging move,
+        // including Disguise/Ice Face/Substitute hits; suppressed by Magic Guard or Sheer Force w/ secondaries)
+        if hit_landed && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+            let mon = &self.state.sides[side].pokemon[mon_id as usize];
+            let ab = mon.ability_id(&self.dex);
+            if mon.item_id(&self.dex) == "lifeorb" && ab != "magicguard" && !atk_sheer_suppressed {
+                let dmg = (mon.max_hp / 10).max(1);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: "lifeorb".to_string(),
+                    state: ItemState::Held,
+                });
+                self.apply_direct_damage(side, dmg, "lifeorb", false, 0);
+            }
+        }
+
+        // Rapid Spin / Mortal Spin clear own hazards, Leech Seed, and partial trapping
+        // (Note: Rapid Spin's +1 Spe boost is already in `mv.secondaries` and applied by `apply_secondary`!)
+        if hit_landed
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && matches!(mv.id.as_str(), "rapidspin" | "mortalspin")
+            && !atk_sheer_suppressed
+        {
+            self.clear_hazards(side);
+            let (had_ls, had_pt) = {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                let ls = m.leech_seed;
+                let pt = m.partially_trapped_turns > 0;
+                m.leech_seed = false;
+                m.partially_trapped_turns = 0;
+                m.partially_trapped_band = false;
+                (ls, pt)
+            };
+            if had_ls {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "leechseed".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+            if had_pt {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "partiallytrapped".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
+        }
+
+        // Ice Spinner / Steel Roller clear Terrain after hitting
+        if hit_landed
+            && matches!(mv.id.as_str(), "icespinner" | "steelroller")
+            && (mv.id == "steelroller" || !self.state.sides[side].pokemon[mon_id as usize].fainted)
+            && self.state.field.terrain != Terrain::None
+        {
+            self.set_terrain(Terrain::None, 0, &mv.id);
+        }
+
+        // Ceaseless Edge (Spikes) & Stone Axe (Stealth Rock) — suppressed by Sheer Force
+        if hit_landed
+            && !atk_sheer_suppressed
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            if mv.id == "ceaselessedge" && self.state.sides[opp].spikes < 3 {
+                self.state.sides[opp].spikes += 1;
+                let l = self.state.sides[opp].spikes;
+                self.emit_public(PkAIEvent::SideCondition {
+                    side: pk_side(opp),
+                    condition: "spikes".to_string(),
+                    layers: l,
+                    duration: None,
+                });
+            } else if mv.id == "stoneaxe" && !self.state.sides[opp].stealth_rock {
+                self.state.sides[opp].stealth_rock = true;
+                self.emit_public(PkAIEvent::SideCondition {
+                    side: pk_side(opp),
+                    condition: "stealthrock".to_string(),
+                    layers: 1,
+                    duration: None,
+                });
+            }
+        }
+
+        // Clear Smog resets target boosts (not through Substitute)
+        if hit_landed
+            && !last_hit_sub
+            && mv.id == "clearsmog"
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            self.state.sides[opp].pokemon[opp_id as usize].boosts = [0; 7];
+            self.emit_public(PkAIEvent::SetBoosts {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                boosts: pk_boosts([0; 7]),
+                source: "clearsmog".to_string(),
+            });
+        }
+
+        // Sparkling Aria cures target's burn (unless Sheer Force suppressed)
+        if hit_landed
+            && !last_hit_sub
+            && !atk_sheer_suppressed
+            && mv.id == "sparklingaria"
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && self.state.sides[opp].pokemon[opp_id as usize].status == Status::Brn
+        {
+            self.state.sides[opp].pokemon[opp_id as usize].status = Status::None;
+            self.state.sides[opp].pokemon[opp_id as usize].status_turns = 0;
+            self.emit_public(PkAIEvent::CureStatus {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                status: pk_status("brn"),
+                source: "sparklingaria".to_string(),
+            });
+        }
+
+        // Jaw Lock traps both user and target (when neither is Ghost or already trapped)
+        if hit_landed
+            && !last_hit_sub
+            && mv.id == "jawlock"
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            let can_trap = !self.state.sides[side].pokemon[mon_id as usize].has_type(TypeId::Ghost)
+                && !self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Ghost)
+                && !self.state.sides[side].pokemon[mon_id as usize].trapped_by_move
+                && !self.state.sides[opp].pokemon[opp_id as usize].trapped_by_move;
+            if can_trap {
+                self.state.sides[side].pokemon[mon_id as usize].trapped_by_move = true;
+                self.state.sides[opp].pokemon[opp_id as usize].trapped_by_move = true;
+            }
+        }
+
+        // Thief / Covet steal target's removable item if user has no item (and didn't consume Gem this move)
+        if hit_landed
+            && !last_hit_sub
+            && matches!(mv.id.as_str(), "thief" | "covet")
+            && !gem_active
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            let atk_no_item = self.state.sides[side].pokemon[mon_id as usize]
+                .item_id(&self.dex)
+                .is_empty();
+            let can_steal = atk_no_item && {
+                let t = &self.state.sides[opp].pokemon[opp_id as usize];
+                self.item_is_removable(t) && t.ability_id(&self.dex) != "stickyhold"
+            };
+            if can_steal {
+                let stolen_idx = self.state.sides[opp].pokemon[opp_id as usize].item_idx;
+                let stolen_id = self.state.sides[opp].pokemon[opp_id as usize]
+                    .item_id(&self.dex)
+                    .to_string();
+                {
+                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                    om.item_consumed = true;
+                    om.choice_locked_slot = None;
+                }
+                self.mark_unburden_if_needed(opp, opp_id);
+                let atk_m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                atk_m.item_idx = stolen_idx;
+                atk_m.item_consumed = false;
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: stolen_id.clone(),
+                    state: ItemState::Removed,
+                });
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: stolen_id,
+                    state: ItemState::Held,
+                });
+                self.check_hp_berries(side);
+                self.check_status_berries(side);
+                self.check_confusion_berries(side);
+                self.check_mental_herb(side);
+            }
+        }
+
+        // Fell Stinger (+3 Atk on KO)
+        if hit_landed
+            && mv.id == "fellstinger"
+            && self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            self.apply_stat_boost(side, 0, 3, false);
+        }
+
+        // Knock Off removes target item (Showdown `onAfterHit`: fires if attacker alive and didn't hit Substitute, even on KO!)
+        if hit_landed
+            && !last_hit_sub
+            && mv.id == "knockoff"
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            let target = &self.state.sides[opp].pokemon[opp_id as usize];
+            let can_remove =
+                self.item_is_removable(target) && target.ability_id(&self.dex) != "stickyhold";
+            if can_remove {
+                let removed = target.item_id(&self.dex).to_string();
+                let target_fainted = target.fainted;
+                {
+                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                    om.item_consumed = true;
+                    om.choice_locked_slot = None;
+                }
+                if !target_fainted {
+                    self.mark_unburden_if_needed(opp, opp_id);
+                }
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: removed,
+                    state: ItemState::Removed,
+                });
+            }
+        }
+
+        // Salt Cure volatile
+        if hit_landed
+            && !last_hit_sub
+            && mv.id == "saltcure"
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].salt_cure
+        {
+            self.state.sides[opp].pokemon[opp_id as usize].salt_cure = true;
+            self.emit_public(PkAIEvent::Volatile {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                volatile: "saltcure".to_string(),
+                active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
+            });
+        }
+
+        // Berserk (`onAfterMoveSecondary`: Champions Sheer Force does NOT suppress AfterMoveSecondary!)
+        if hit_landed
+            && total_damage > 0
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex) == "berserk"
+        {
+            let m = &self.state.sides[opp].pokemon[opp_id as usize];
+            if m.hp * 2 <= m.max_hp && opp_hp_before_move * 2 > m.max_hp {
+                self.apply_stat_boost(opp, 2, 1, false);
+            }
+        }
+
+        // KO abilities (Moxie, Champions Eelevate, Battle Bond — do NOT fire if KO ended the battle!)
+        if self.state.sides[opp].pokemon[opp_id as usize].fainted
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && self.state.sides[opp].alive_brought_count() > 0
+        {
+            let atk_ab_ko = self.state.sides[side].pokemon[mon_id as usize]
+                .ability_id(&self.dex)
+                .to_string();
+            match atk_ab_ko.as_str() {
+                "moxie" => {
+                    self.apply_stat_boost(side, 0, 1, false);
+                }
+                "eelevate" => {
+                    // Best raw stat among atk(1), def(2), spa(3), spd(4), spe(5) (ties broken in that exact order)
+                    let stats = self.state.sides[side].pokemon[mon_id as usize].stats;
+                    let mut best_i = 0usize;
+                    let mut best_v = stats[1];
+                    for st_i in 1..5 {
+                        if stats[st_i + 1] > best_v {
+                            best_v = stats[st_i + 1];
+                            best_i = st_i;
+                        }
+                    }
+                    self.apply_stat_boost(side, best_i, 1, false);
+                }
+                "battlebond" => {
+                    let can_bond = {
+                        let m = &self.state.sides[side].pokemon[mon_id as usize];
+                        !m.bond_triggered
+                            && self.dex.species[m.species_idx].id == "greninjabond"
+                            && self.state.sides[opp].alive_brought_count() > 0
+                    };
+                    if can_bond {
+                        self.state.sides[side].pokemon[mon_id as usize].bond_triggered = true;
+                        self.apply_stat_boost(side, 0, 1, false);
+                        self.apply_stat_boost(side, 2, 1, false);
+                        self.apply_stat_boost(side, 4, 1, false);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Post-move `eachEvent('Update')` (`champions/scripts.js:609`, before afterMoveSecondary!)
+        if hit_landed {
+            self.each_event_update();
+        }
+        // Post-move HP berry triggers (Sitrus / Oran Berry after Knock Off / recoil / Life Orb / Rough Skin)
+        self.check_hp_berries(opp);
+        self.check_hp_berries(side);
+
+        // Defender reactive switch items (`Eject Button` / `Red Card`) — Champions Sheer Force does NOT suppress AfterMoveSecondary!
+        let mut forced_pivot_side: Option<usize> = None;
+        let mut red_card_dragged = false;
+        if hit_landed && total_damage > 0 && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            let def_item = self.state.sides[opp].pokemon[opp_id as usize]
+                .item_id(&self.dex)
+                .to_string();
+            if def_item == "ejectbutton" && !self.state.sides[opp].bench_alive_mon_ids().is_empty()
+            {
+                self.state.sides[opp].pokemon[opp_id as usize].item_consumed = true;
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: "ejectbutton".to_string(),
+                    state: ItemState::Consumed,
+                });
+                forced_pivot_side = Some(opp);
+            } else if def_item == "redcard"
+                && !self.state.sides[side].pokemon[mon_id as usize].fainted
+                && !self.state.sides[side].bench_alive_mon_ids().is_empty()
+            {
+                self.state.sides[opp].pokemon[opp_id as usize].item_consumed = true;
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: "redcard".to_string(),
+                    state: ItemState::Consumed,
+                });
+                red_card_dragged = true;
+            }
+        }
+
+        // Shell Bell (`onAfterMoveSecondarySelf`, runs BEFORE Dragon Tail / Circle Throw drag-in!)
+        if hit_landed
+            && total_damage > 0
+            && !atk_sheer_suppressed
+            && !red_card_dragged
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex) == "shellbell"
+        {
+            let needs_heal = {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                m.hp < m.max_hp && m.heal_block_turns == 0
+            };
+            if needs_heal {
+                let heal = (total_damage / 8).max(1) as u16;
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: "shellbell".to_string(),
+                    state: ItemState::Held,
+                });
+                self.heal_mon(side, heal, "shellbell");
+            }
+        }
+
+        // Damaging phazing (`Dragon Tail`, `Circle Throw`): drags in random opponent bench mon (blocked by Substitute / Suction Cups / Guard Dog)
+        if hit_landed
+            && !last_hit_sub
+            && mv.force_switch
+            && !red_card_dragged
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            let def_ab_ph = self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex);
+            let blocked_ph = !mold_breaker && matches!(def_ab_ph, "suctioncups" | "guarddog");
+            if !blocked_ph && !self.state.sides[opp].bench_alive_mon_ids().is_empty() {
+                self.drag_in_random(opp);
+                return [false; 2];
+            }
+        }
+
+        if red_card_dragged {
+            self.drag_in_random(side);
+            return [false; 2];
+        }
+        let mut switch_flags = [false; 2];
+        if let Some(es) = forced_pivot_side {
+            switch_flags[es] = true;
+        }
+        if hit_landed && mv.self_switch && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
+            switch_flags[side] = true;
+        }
+        switch_flags
+    }
+
+    pub(super) fn apply_move_fail_recoil(&mut self, side: usize, mon_id: u8, mv: &MoveData) {
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.ability_id(&self.dex) == "magicguard" {
+            return;
+        }
+        let max_hp = mon.max_hp;
+        if matches!(mv.id.as_str(), "highjumpkick" | "axekick" | "supercellslam") {
+            let crash = (max_hp / 2).max(1);
+            self.apply_direct_damage(side, crash, &mv.id, false, 0);
+        } else if mv.id == "steelbeam" {
+            let rec = (max_hp as u32).div_ceil(2).max(1) as u16;
+            self.apply_direct_damage(side, rec, "steelbeam", false, 0);
+        }
+    }
+}

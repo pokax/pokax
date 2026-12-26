@@ -1,17 +1,31 @@
 //! Rayon-parallelized static-shape batched simulator (`VecEngine`) for JAX RL training.
-//! Eliminates ragged variable-length action buffers and secondary copies.
+//!
+//! - Uses `BattleEngine::new_headless_from_sets` (`EmitMode::Headless`) so rollouts keep bounded
+//!   memory (zero accumulated `event_bufs`, zero spectator/omniscient event filtering).
+//! - Parallelizes both stepping and auto-resets across Rayon threads with zero `TeamSet` cloning.
+//! - Writes observations in parallel directly into pre-allocated flat `BatchObsBuffers` (zero
+//!   intermediate `Vec<EncodedObs>` allocations and zero serial flattening copy).
 
 use rayon::prelude::*;
 use std::sync::Arc;
 
 use crate::dex::{Dex, TeamSet};
-use crate::encode::{encode_privileged, encode_tracker, GLOBAL_DIM, MON_FEAT_DIM, MOVE_FEAT_DIM};
+use crate::encode::{
+    encode_privileged_into, encode_tracker_into, FlatObsMut, EVENT_HISTORY_FLAT, GLOBAL_DIM,
+    MON_ENTITIES_FLAT, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT,
+};
 use crate::engine::BattleEngine;
-use crate::physics::MOVE_PHYSICS_DIM;
 use crate::pkai::{Phase, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
 use crate::rng::Rng;
 use crate::ruleset::RulesetConfig;
-use crate::tracker::{EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
+
+#[inline]
+fn mix_seed(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    x ^ (x >> 31)
+}
 
 pub struct BatchObsBuffers {
     pub batch_size: usize,
@@ -31,13 +45,59 @@ pub struct BatchObsBuffers {
     pub terminated: Vec<u8>,        // (B,)
 }
 
+impl BatchObsBuffers {
+    pub fn new(b: usize) -> Self {
+        Self {
+            batch_size: b,
+            global: vec![0.0; b * 2 * GLOBAL_DIM],
+            pokemon_entities: vec![0.0; b * 2 * MON_ENTITIES_FLAT],
+            pokemon_ids: vec![0; b * 2 * MON_IDS_FLAT],
+            move_entities: vec![0.0; b * 2 * MOVE_ENTITIES_FLAT],
+            move_ids: vec![0; b * 2 * MOVE_IDS_FLAT],
+            move_physics: vec![0.0; b * 2 * MOVE_PHYSICS_FLAT],
+            event_history: vec![0.0; b * 2 * EVENT_HISTORY_FLAT],
+            preview_mask: vec![0; b * 2 * PREVIEW_ACTION_DIM],
+            battle_mask: vec![0; b * 2 * BATTLE_ACTION_DIM],
+            phase: vec![0; b],
+            needs_action: vec![0; b * 2],
+            rewards: vec![0.0; b * 2],
+            terminated: vec![0; b],
+        }
+    }
+
+    pub fn ensure_size(&mut self, b: usize) {
+        if self.batch_size != b {
+            *self = Self::new(b);
+        }
+    }
+}
+
 pub struct VecEngine {
     pub dex: Arc<Dex>,
     pub config: RulesetConfig,
     pub team_pool: Vec<Vec<TeamSet>>,
     pub engines: Vec<BattleEngine>,
     pub auto_reset: bool,
-    seed_counter: u64,
+    env_seeds: Vec<u64>,
+}
+
+fn spawn_headless_battle(
+    dex: &Arc<Dex>,
+    config: &RulesetConfig,
+    team_pool: &[Vec<TeamSet>],
+    seed_state: &mut u64,
+) -> Result<BattleEngine, String> {
+    *seed_state = mix_seed(*seed_state);
+    let mut r = Rng::from_u64(*seed_state);
+    let n = team_pool.len() as u32;
+    let i0 = r.random(n) as usize;
+    let i1 = r.random(n) as usize;
+    BattleEngine::new_headless_from_sets(
+        Arc::clone(dex),
+        config.clone(),
+        [team_pool[i0].as_slice(), team_pool[i1].as_slice()],
+        r,
+    )
 }
 
 impl VecEngine {
@@ -56,59 +116,69 @@ impl VecEngine {
         for t in team_pool_texts {
             team_pool.push(dex.parse_team(t, config.level_cap)?);
         }
-        let mut vec_eng = Self {
+
+        let mut env_seeds: Vec<u64> = (0..num_envs)
+            .map(|i| mix_seed(seed ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))))
+            .collect();
+
+        let engines: Result<Vec<BattleEngine>, String> = env_seeds
+            .par_iter_mut()
+            .map(|s| spawn_headless_battle(&dex, &config, &team_pool, s))
+            .collect();
+
+        Ok(Self {
             dex,
             config,
             team_pool,
-            engines: Vec::with_capacity(num_envs),
+            engines: engines?,
             auto_reset,
-            seed_counter: seed,
-        };
-        for i in 0..num_envs {
-            let eng = vec_eng.spawn_battle(i as u64)?;
-            vec_eng.engines.push(eng);
-        }
-        Ok(vec_eng)
+            env_seeds,
+        })
     }
 
-    fn spawn_battle(&mut self, salt: u64) -> Result<BattleEngine, String> {
-        self.seed_counter = self.seed_counter.wrapping_add(1);
-        let s = self.seed_counter.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ salt;
-        let mut r = Rng::from_u64(s);
-        let n = self.team_pool.len() as u32;
-        let i0 = r.random(n) as usize;
-        let i1 = r.random(n) as usize;
-        BattleEngine::new_from_sets(
-            Arc::clone(&self.dex),
-            self.config.clone(),
-            [self.team_pool[i0].clone(), self.team_pool[i1].clone()],
-            r,
-            false,
-        )
-    }
-
-    /// Parallel step of all `B` battles with joint actions `(B, 2)`.
+    /// Parallel step (and parallel auto-reset) of all `B` battles with joint actions `(B, 2)`.
     pub fn step(&mut self, actions: &[[usize; 2]]) -> Result<Vec<[f32; 2]>, String> {
-        if actions.len() != self.engines.len() {
+        let mut rewards = vec![[0.0f32; 2]; self.engines.len()];
+        self.step_into(actions, &mut rewards)?;
+        Ok(rewards)
+    }
+
+    /// Zero-allocation parallel step writing rewards directly into `rewards_out`.
+    pub fn step_into(
+        &mut self,
+        actions: &[[usize; 2]],
+        rewards_out: &mut [[f32; 2]],
+    ) -> Result<(), String> {
+        let n = self.engines.len();
+        if actions.len() != n {
+            return Err(format!("actions len {} != num_envs {}", actions.len(), n));
+        }
+        if rewards_out.len() != n {
             return Err(format!(
-                "actions len {} != num_envs {}",
-                actions.len(),
-                self.engines.len()
+                "rewards_out len {} != num_envs {}",
+                rewards_out.len(),
+                n
             ));
         }
 
-        let results: Vec<Result<([f32; 2], bool), String>> = self
-            .engines
+        let dex = &self.dex;
+        let config = &self.config;
+        let team_pool = &self.team_pool;
+        let auto_reset = self.auto_reset;
+
+        self.engines
             .par_iter_mut()
+            .zip(self.env_seeds.par_iter_mut())
             .zip(actions.par_iter())
-            .map(|(eng, &act)| {
-                let was_term = eng.state.phase == Phase::Terminal;
-                if was_term {
-                    return Ok(([0.0, 0.0], true));
+            .zip(rewards_out.par_iter_mut())
+            .try_for_each(|(((eng, seed_st), &act), rew_slot)| -> Result<(), String> {
+                if eng.state.phase == Phase::Terminal {
+                    *rew_slot = [0.0, 0.0];
+                    return Ok(());
                 }
                 eng.step_indices(act)?;
                 let now_term = eng.state.phase == Phase::Terminal;
-                let reward = if now_term {
+                *rew_slot = if now_term {
                     match eng.state.winner {
                         Some(0) => [1.0, -1.0],
                         Some(1) => [-1.0, 1.0],
@@ -117,105 +187,134 @@ impl VecEngine {
                 } else {
                     [0.0, 0.0]
                 };
-                Ok((reward, now_term))
+                if now_term && auto_reset {
+                    *eng = spawn_headless_battle(dex, config, team_pool, seed_st)?;
+                }
+                Ok(())
             })
-            .collect();
-
-        let mut rewards = Vec::with_capacity(self.engines.len());
-        let mut to_reset = Vec::new();
-        for (i, res) in results.into_iter().enumerate() {
-            let (rew, done) = res?;
-            rewards.push(rew);
-            if done && self.auto_reset {
-                to_reset.push(i);
-            }
-        }
-        for idx in to_reset {
-            self.engines[idx] = self.spawn_battle(idx as u64)?;
-        }
-        Ok(rewards)
     }
 
-    /// Encode all `B` battles (both viewers `[0, 1]`) in parallel into flat static-shape arrays.
+    /// Encode all `B` battles (both viewers `[0, 1]`) in parallel directly into reusable `out`.
+    pub fn observe_batch_into(
+        &self,
+        privileged: bool,
+        last_rewards: Option<&[[f32; 2]]>,
+        out: &mut BatchObsBuffers,
+    ) {
+        let b = self.engines.len();
+        out.ensure_size(b);
+        let dex = &self.dex;
+
+        let glb_stride = 2 * GLOBAL_DIM;
+        let mon_e_stride = 2 * MON_ENTITIES_FLAT;
+        let mon_i_stride = 2 * MON_IDS_FLAT;
+        let mov_e_stride = 2 * MOVE_ENTITIES_FLAT;
+        let mov_i_stride = 2 * MOVE_IDS_FLAT;
+        let phys_stride = 2 * MOVE_PHYSICS_FLAT;
+        let hist_stride = 2 * EVENT_HISTORY_FLAT;
+        let pmask_stride = 2 * PREVIEW_ACTION_DIM;
+        let bmask_stride = 2 * BATTLE_ACTION_DIM;
+
+        self.engines
+            .par_iter()
+            .enumerate()
+            .zip(out.global.par_chunks_exact_mut(glb_stride))
+            .zip(out.pokemon_entities.par_chunks_exact_mut(mon_e_stride))
+            .zip(out.pokemon_ids.par_chunks_exact_mut(mon_i_stride))
+            .zip(out.move_entities.par_chunks_exact_mut(mov_e_stride))
+            .zip(out.move_ids.par_chunks_exact_mut(mov_i_stride))
+            .zip(out.move_physics.par_chunks_exact_mut(phys_stride))
+            .zip(out.event_history.par_chunks_exact_mut(hist_stride))
+            .zip(out.preview_mask.par_chunks_exact_mut(pmask_stride))
+            .zip(out.battle_mask.par_chunks_exact_mut(bmask_stride))
+            .zip(out.phase.par_iter_mut())
+            .zip(out.needs_action.par_chunks_exact_mut(2))
+            .zip(out.rewards.par_chunks_exact_mut(2))
+            .zip(out.terminated.par_iter_mut())
+            .for_each(
+                |(
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                ((((((i, eng), glb), mon_e), mon_i), mov_e), mov_i),
+                                                phys,
+                                            ),
+                                            hist,
+                                        ),
+                                        pmask,
+                                    ),
+                                    bmask,
+                                ),
+                                ph,
+                            ),
+                            needs,
+                        ),
+                        rew,
+                    ),
+                    term,
+                )| {
+                    *ph = eng.state.phase as i32;
+                    *term = u8::from(eng.state.phase == Phase::Terminal);
+                    let r = last_rewards.map(|rr| rr[i]).unwrap_or([0.0, 0.0]);
+                    rew[0] = r[0];
+                    rew[1] = r[1];
+
+                    let (g0, g1) = glb.split_at_mut(GLOBAL_DIM);
+                    let (me0, me1) = mon_e.split_at_mut(MON_ENTITIES_FLAT);
+                    let (mi0, mi1) = mon_i.split_at_mut(MON_IDS_FLAT);
+                    let (ve0, ve1) = mov_e.split_at_mut(MOVE_ENTITIES_FLAT);
+                    let (vi0, vi1) = mov_i.split_at_mut(MOVE_IDS_FLAT);
+                    let (p0, p1) = phys.split_at_mut(MOVE_PHYSICS_FLAT);
+                    let (h0, h1) = hist.split_at_mut(EVENT_HISTORY_FLAT);
+                    let (pm0, pm1) = pmask.split_at_mut(PREVIEW_ACTION_DIM);
+                    let (bm0, bm1) = bmask.split_at_mut(BATTLE_ACTION_DIM);
+
+                    let flat0 = FlatObsMut {
+                        global: g0,
+                        pokemon_entities: me0,
+                        pokemon_ids: mi0,
+                        move_entities: ve0,
+                        move_ids: vi0,
+                        move_physics: p0,
+                        event_history: h0,
+                        preview_mask: pm0,
+                        battle_mask: bm0,
+                    };
+                    let flat1 = FlatObsMut {
+                        global: g1,
+                        pokemon_entities: me1,
+                        pokemon_ids: mi1,
+                        move_entities: ve1,
+                        move_ids: vi1,
+                        move_physics: p1,
+                        event_history: h1,
+                        preview_mask: pm1,
+                        battle_mask: bm1,
+                    };
+
+                    if privileged {
+                        needs[0] = u8::from(encode_privileged_into(eng, 0, flat0));
+                        needs[1] = u8::from(encode_privileged_into(eng, 1, flat1));
+                    } else {
+                        needs[0] = u8::from(encode_tracker_into(&eng.trackers[0], dex, flat0));
+                        needs[1] = u8::from(encode_tracker_into(&eng.trackers[1], dex, flat1));
+                    }
+                },
+            );
+    }
+
+    /// Allocate a fresh `BatchObsBuffers` and fill it in parallel.
     pub fn observe_batch(
         &self,
         privileged: bool,
         last_rewards: Option<&[[f32; 2]]>,
     ) -> BatchObsBuffers {
-        let b = self.engines.len();
-        let dex = &self.dex;
-        let encoded: Vec<_> = self
-            .engines
-            .par_iter()
-            .map(|eng| {
-                let o0 = if privileged {
-                    encode_privileged(eng, 0)
-                } else {
-                    encode_tracker(&eng.trackers[0], dex)
-                };
-                let o1 = if privileged {
-                    encode_privileged(eng, 1)
-                } else {
-                    encode_tracker(&eng.trackers[1], dex)
-                };
-                (
-                    o0,
-                    o1,
-                    eng.state.phase as i32,
-                    eng.state.phase == Phase::Terminal,
-                )
-            })
-            .collect();
-
-        let mut out = BatchObsBuffers {
-            batch_size: b,
-            global: Vec::with_capacity(b * 2 * GLOBAL_DIM),
-            pokemon_entities: Vec::with_capacity(b * 2 * 2 * 6 * MON_FEAT_DIM),
-            pokemon_ids: Vec::with_capacity(b * 2 * 2 * 6 * 3),
-            move_entities: Vec::with_capacity(b * 2 * 2 * 6 * 4 * MOVE_FEAT_DIM),
-            move_ids: Vec::with_capacity(b * 2 * 2 * 6 * 4),
-            move_physics: Vec::with_capacity(b * 2 * 4 * MOVE_PHYSICS_DIM),
-            event_history: Vec::with_capacity(b * 2 * EVENT_HISTORY_LEN * EVENT_FEAT_DIM),
-            preview_mask: Vec::with_capacity(b * 2 * PREVIEW_ACTION_DIM),
-            battle_mask: Vec::with_capacity(b * 2 * BATTLE_ACTION_DIM),
-            phase: Vec::with_capacity(b),
-            needs_action: Vec::with_capacity(b * 2),
-            rewards: Vec::with_capacity(b * 2),
-            terminated: Vec::with_capacity(b),
-        };
-
-        for (i, (o0, o1, ph, term)) in encoded.into_iter().enumerate() {
-            out.phase.push(ph);
-            out.terminated.push(u8::from(term));
-            let rew = last_rewards.map(|r| r[i]).unwrap_or([0.0, 0.0]);
-            out.rewards.extend_from_slice(&rew);
-            for obs in [&o0, &o1] {
-                out.global.extend_from_slice(&obs.global);
-                for s in 0..2 {
-                    for m in 0..6 {
-                        out.pokemon_entities
-                            .extend_from_slice(&obs.pokemon_entities[s][m]);
-                        out.pokemon_ids.extend_from_slice(&obs.pokemon_ids[s][m]);
-                        for mv in &obs.move_entities[s][m] {
-                            out.move_entities.extend_from_slice(mv);
-                        }
-                        out.move_ids.extend_from_slice(&obs.move_ids[s][m]);
-                    }
-                }
-                for phys in &obs.move_physics {
-                    out.move_physics.extend_from_slice(phys);
-                }
-                for ev in &obs.event_history {
-                    out.event_history.extend_from_slice(ev);
-                }
-                out.preview_mask
-                    .extend(obs.preview_mask.iter().map(|&v| u8::from(v)));
-                out.battle_mask
-                    .extend(obs.battle_mask.iter().map(|&v| u8::from(v)));
-                out.needs_action.push(u8::from(obs.needs_action));
-            }
-        }
-
+        let mut out = BatchObsBuffers::new(self.engines.len());
+        self.observe_batch_into(privileged, last_rewards, &mut out);
         out
     }
 }

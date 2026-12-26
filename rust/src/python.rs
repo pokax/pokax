@@ -473,7 +473,7 @@ impl PyBattleEngine {
                                 "atk": p.boosts[0], "def": p.boosts[1], "spa": p.boosts[2],
                                 "spd": p.boosts[3], "spe": p.boosts[4], "accuracy": p.boosts[5], "evasion": p.boosts[6],
                             },
-                            "moves": p.moves.iter().map(|m| serde_json::json!({
+                            "moves": p.moves_slice().iter().map(|m| serde_json::json!({
                                 "id": self.inner.dex.moves[m.move_idx].id,
                                 "pp": m.pp,
                                 "maxpp": m.max_pp,
@@ -572,6 +572,8 @@ impl PyTracker {
 pub struct PyVecEngine {
     inner: VecEngine,
     last_rewards: Vec<[f32; 2]>,
+    obs_buf: BatchObsBuffers,
+    action_scratch: Vec<[usize; 2]>,
 }
 
 #[pymethods]
@@ -600,6 +602,8 @@ impl PyVecEngine {
         Ok(Self {
             inner,
             last_rewards: vec![[0.0, 0.0]; num_envs],
+            obs_buf: BatchObsBuffers::new(num_envs),
+            action_scratch: vec![[0, 0]; num_envs],
         })
     }
 
@@ -609,24 +613,53 @@ impl PyVecEngine {
     }
 
     fn step_indices(&mut self, py: Python<'_>, actions: Vec<[usize; 2]>) -> PyResult<()> {
-        let rew = py
-            .detach(|| self.inner.step(&actions))
-            .map_err(PyValueError::new_err)?;
-        self.last_rewards = rew;
-        Ok(())
+        let inner = &mut self.inner;
+        let last_rewards = &mut self.last_rewards;
+        py.detach(|| inner.step_into(&actions, last_rewards))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Zero-Python-list step: accepts raw native-endian contiguous `int64` bytes of shape `(B, 2)`.
+    fn step_bytes(&mut self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
+        let n = self.inner.engines.len();
+        let expected = n * 2 * std::mem::size_of::<i64>();
+        if data.len() != expected {
+            return Err(PyValueError::new_err(format!(
+                "expected {} bytes for ({}, 2) int64 actions, got {}",
+                expected,
+                n,
+                data.len()
+            )));
+        }
+        self.action_scratch.resize(n, [0, 0]);
+        for (slot, pair) in self.action_scratch.iter_mut().zip(data.chunks_exact(16)) {
+            let a0 = i64::from_ne_bytes(pair[0..8].try_into().unwrap());
+            let a1 = i64::from_ne_bytes(pair[8..16].try_into().unwrap());
+            if a0 < 0 || a1 < 0 {
+                return Err(PyValueError::new_err(format!(
+                    "negative action index ({a0}, {a1})"
+                )));
+            }
+            *slot = [a0 as usize, a1 as usize];
+        }
+        let inner = &mut self.inner;
+        let actions = &self.action_scratch;
+        let last_rewards = &mut self.last_rewards;
+        py.detach(|| inner.step_into(actions, last_rewards))
+            .map_err(PyValueError::new_err)
     }
 
     #[pyo3(signature = (privileged=false))]
     fn observe_batch_raw<'py>(
-        &self,
+        &mut self,
         py: Python<'py>,
         privileged: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let buf = py.detach(|| {
-            self.inner
-                .observe_batch(privileged, Some(&self.last_rewards))
-        });
-        batch_obs_to_pydict(py, &buf)
+        let inner = &self.inner;
+        let last_rewards = &self.last_rewards;
+        let obs_buf = &mut self.obs_buf;
+        py.detach(|| inner.observe_batch_into(privileged, Some(last_rewards), obs_buf));
+        batch_obs_to_pydict(py, &self.obs_buf)
     }
 }
 

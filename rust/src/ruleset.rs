@@ -1,8 +1,15 @@
-//! Static ruleset and format-shape configuration.
-//! Re-exports pure protocol ruleset descriptors from the standalone `pkai` crate
-//! (`crates/pkai`) and adds `pokax`'s simulator-side `RulesetConfig`.
+//! Static ruleset and format-shape policy layer.
+//!
+//! Centralizes EVERY ruleset-dependent formula and branch (`StatSystem`, `StatusRuleset`,
+//! `PpRuleset`, `GimmickRule`, `FormatShape`) so `state.rs` holds pure battle-entity state
+//! and `engine/` delegates all format/generation rules through `RulesetConfig`.
 
 use serde::{Deserialize, Serialize};
+
+use crate::dex::{Dex, MoveData, NatureData, TeamSet};
+use crate::pkai::Gender;
+use crate::rng::Rng;
+use crate::state::{canonical_nature_id, MoveSlot, PokemonInit, PokemonState};
 
 pub use pkai::ruleset::{
     FormatShape, GimmickRule, HpRounding, PpRuleset, PrngAlgorithm, RulesetSpec, StatSystem,
@@ -65,9 +72,15 @@ impl RulesetConfig {
         }
     }
 
+    /// Public HP rounding policy for this ruleset.
+    #[inline]
+    pub fn hp_rounding(&self) -> HpRounding {
+        HpRounding::for_status_ruleset(self.status_ruleset)
+    }
+
     /// Extract self-describing `RulesetSpec` for embedding in `PkAIEvent::StartBattle`.
     pub fn to_spec(&self) -> RulesetSpec {
-        let hp_rounding = HpRounding::for_status_ruleset(self.status_ruleset);
+        let hp_rounding = self.hp_rounding();
         let prng = match self.status_ruleset {
             StatusRuleset::Champions => PrngAlgorithm::ChampionsSodium,
             _ => PrngAlgorithm::ShowdownLcrng,
@@ -100,5 +113,287 @@ impl RulesetConfig {
         } else {
             2732
         }
+    }
+
+    /// Compute battle stats under this ruleset's `StatSystem`.
+    #[inline]
+    pub fn compute_stats(
+        &self,
+        base: [u16; 6],
+        evs_or_sp: [u8; 6],
+        ivs: [u8; 6],
+        nature: NatureData,
+        level: u8,
+    ) -> [u16; 6] {
+        compute_stats(base, evs_or_sp, ivs, nature, level, self.stat_system)
+    }
+
+    /// Compute effective maximum PP under this ruleset's `PpRuleset`.
+    #[inline]
+    pub fn compute_max_pp(&self, m: &MoveData) -> u8 {
+        compute_max_pp(m, self.pp_ruleset)
+    }
+
+    /// Build a battle-ready `PokemonState` from a `TeamSet`, applying level cap, stat system,
+    /// PP ruleset, and Showdown-exact gender sampling.
+    pub fn build_pokemon(
+        &self,
+        mon_id: u8,
+        set: &TeamSet,
+        dex: &Dex,
+        rng: &mut Rng,
+    ) -> Result<PokemonState, String> {
+        let species_idx = dex.species_idx(&set.species).ok_or_else(|| {
+            format!(
+                "unknown species '{}' in format {}",
+                set.species, dex.format_id
+            )
+        })?;
+        let sp_data = &dex.species[species_idx];
+        let nature = dex.natures.get(&set.nature).copied().unwrap_or(NatureData {
+            plus: None,
+            minus: None,
+        });
+        let level = self.level_cap.min(set.level.max(1));
+        let stats = self.compute_stats(sp_data.base_stats, set.evs, set.ivs, nature, level);
+
+        let mut moves = [MoveSlot::default(); 4];
+        let mut num_moves = 0u8;
+        for m_id in set.moves.iter().take(4) {
+            let m_idx = dex
+                .move_idx(m_id)
+                .ok_or_else(|| format!("unknown move '{m_id}' in format {}", dex.format_id))?;
+            let max_pp = self.compute_max_pp(&dex.moves[m_idx]);
+            moves[num_moves as usize] = MoveSlot {
+                move_idx: m_idx,
+                pp: max_pp,
+                max_pp,
+                disabled: false,
+            };
+            num_moves += 1;
+        }
+        if num_moves == 0 {
+            return Err(format!("species '{}' has no moves", set.species));
+        }
+
+        let gender = if !set.gender.is_empty() {
+            Gender::parse(&set.gender).unwrap_or(Gender::Genderless)
+        } else if !sp_data.gender.is_empty() {
+            Gender::parse(&sp_data.gender).unwrap_or(Gender::Genderless)
+        } else {
+            // Exact Showdown sim/pokemon.ts: `this.battle.sample(['M', 'F'])`
+            if rng.random(2) == 0 {
+                Gender::Male
+            } else {
+                Gender::Female
+            }
+        };
+
+        Ok(PokemonState::from_init(PokemonInit {
+            mon_id,
+            species_idx,
+            types: sp_data.types,
+            has_second_type: sp_data.has_second_type,
+            level,
+            gender,
+            sp: set.evs,
+            ivs: set.ivs,
+            nature_id: canonical_nature_id(&set.nature),
+            nature,
+            stats,
+            ability_idx: dex.ability_idx(&set.ability),
+            item_idx: dex.item_idx(&set.item),
+            moves,
+            num_moves,
+        }))
+    }
+
+    /// Check Mega Evolution legality for a Pokémon under this ruleset's gimmick policy.
+    #[inline]
+    pub fn can_mega_evolve(
+        &self,
+        dex: &Dex,
+        mon: &PokemonState,
+        side_mega_used: bool,
+    ) -> Option<usize> {
+        if side_mega_used || mon.is_mega || mon.fainted || !self.gimmick.allows_mega() {
+            return None;
+        }
+        let item_idx = mon.active_item_idx()?;
+        dex.mega_target(mon.species_idx, item_idx)
+    }
+
+    /// Sample initial sleep duration turns (exact Showdown RNG draw).
+    #[inline]
+    pub fn roll_sleep_turns(&self, rng: &mut Rng) -> u8 {
+        match self.status_ruleset {
+            StatusRuleset::Champions => rng.sample(&[2u8, 3, 3]),
+            StatusRuleset::Gen9Mainline
+            | StatusRuleset::Gen7Mainline
+            | StatusRuleset::Gen5Mainline => rng.random_range(2, 5) as u8,
+        }
+    }
+
+    /// Initial freeze counter when Freeze is inflicted (3 in Champions guaranteed thaw, 0 in mainline).
+    #[inline]
+    pub fn initial_freeze_turns(&self) -> u8 {
+        match self.status_ruleset {
+            StatusRuleset::Champions => 3,
+            StatusRuleset::Gen9Mainline
+            | StatusRuleset::Gen7Mainline
+            | StatusRuleset::Gen5Mainline => 0,
+        }
+    }
+
+    /// Perform per-turn freeze thaw check. Returns `(thawed, next_status_turns)`.
+    /// Preserves exact Showdown Champions short-circuit (`rem == 0 || randomChance(1, 4)`).
+    #[inline]
+    pub fn roll_freeze_thaw(&self, rng: &mut Rng, cur_turns: u8) -> (bool, u8) {
+        match self.status_ruleset {
+            StatusRuleset::Champions => {
+                let rem = cur_turns.saturating_sub(1);
+                let thawed = rem == 0 || rng.chance(1, 4);
+                (thawed, if thawed { 0 } else { rem })
+            }
+            StatusRuleset::Gen9Mainline
+            | StatusRuleset::Gen7Mainline
+            | StatusRuleset::Gen5Mainline => (rng.chance(1, 5), 0),
+        }
+    }
+
+    /// Full-paralysis denominator (`1 / denom`: 8 in Champions, 4 in mainline).
+    #[inline]
+    pub fn paralysis_chance_denom(&self) -> u32 {
+        match self.status_ruleset {
+            StatusRuleset::Champions => 8,
+            StatusRuleset::Gen9Mainline
+            | StatusRuleset::Gen7Mainline
+            | StatusRuleset::Gen5Mainline => 4,
+        }
+    }
+
+    /// Salt Cure residual HP denominator (`max_hp / denom`: Champions halves damage to 8/16).
+    #[inline]
+    pub fn salt_cure_denom(&self, is_water_or_steel: bool) -> u16 {
+        match self.status_ruleset {
+            StatusRuleset::Champions => {
+                if is_water_or_steel {
+                    8
+                } else {
+                    16
+                }
+            }
+            StatusRuleset::Gen9Mainline
+            | StatusRuleset::Gen7Mainline
+            | StatusRuleset::Gen5Mainline => {
+                if is_water_or_steel {
+                    4
+                } else {
+                    8
+                }
+            }
+        }
+    }
+}
+
+/// Exact stat calculation matching Pokémon Showdown `data/mods/champions/scripts.ts`
+/// and `sim/battle.ts`.
+pub fn compute_stats(
+    base: [u16; 6],
+    evs_or_sp: [u8; 6],
+    ivs: [u8; 6],
+    nature: NatureData,
+    level: u8,
+    system: StatSystem,
+) -> [u16; 6] {
+    let mut out = [0u16; 6];
+    let lv = level as u32;
+    for (i, slot) in out.iter_mut().enumerate() {
+        let b = base[i] as u32;
+        let ev = evs_or_sp[i] as u32;
+        let iv = ivs[i] as u32;
+        if i == 0 {
+            if b == 1 {
+                *slot = 1; // Shedinja
+            } else {
+                *slot = match system {
+                    StatSystem::ChampionsSp => (b + ev + 75) as u16,
+                    StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
+                        (((2 * b + iv + (ev / 4) + 100) * lv) / 100 + 10) as u16
+                    }
+                };
+            }
+        } else {
+            let mut st = match system {
+                StatSystem::ChampionsSp => b + ev + 20,
+                StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
+                    ((2 * b + iv + (ev / 4)) * lv) / 100 + 5
+                }
+            };
+            if nature.plus == Some(i) {
+                st = ((st * 110) & 0xFFFF) / 100;
+            } else if nature.minus == Some(i) {
+                st = ((st * 90) & 0xFFFF) / 100;
+            }
+            *slot = st as u16;
+        }
+    }
+    out
+}
+
+/// Exact PP calculation matching `data/mods/champions/scripts.ts`.
+pub fn compute_max_pp(m: &MoveData, ruleset: PpRuleset) -> u8 {
+    if m.no_pp_boosts {
+        return m.pp;
+    }
+    match ruleset {
+        PpRuleset::ChampionsCap20 => {
+            let base = m.pp.min(20);
+            (base / 5 + 1) * 4
+        }
+        PpRuleset::Standard => ((m.pp as u16 * 8) / 5) as u8,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn champions_sp_stat_formula_matches_showdown() {
+        // Charizard base: 78 / 84 / 78 / 109 / 85 / 100, Timid (+spe, -atk), SP: [0,0,0,32,2,32]
+        let timid = NatureData {
+            plus: Some(5),
+            minus: Some(1),
+        };
+        let stats = compute_stats(
+            [78, 84, 78, 109, 85, 100],
+            [0, 0, 0, 32, 2, 32],
+            [31; 6],
+            timid,
+            50,
+            StatSystem::ChampionsSp,
+        );
+        // HP = 78 + 0 + 75 = 153
+        // Atk = floor((84 + 0 + 20) * 90 / 100) = floor(9360 / 100) = 93
+        // Def = 78 + 0 + 20 = 98
+        // SpA = 109 + 32 + 20 = 161
+        // SpD = 85 + 2 + 20 = 107
+        // Spe = floor((100 + 32 + 20) * 110 / 100) = floor(16720 / 100) = 167
+        assert_eq!(stats, [153, 93, 98, 161, 107, 167]);
+    }
+
+    #[test]
+    fn champions_ruleset_policies() {
+        let cfg = RulesetConfig::champions_singles_reg_md(false);
+        assert_eq!(cfg.paralysis_chance_denom(), 8);
+        assert_eq!(cfg.initial_freeze_turns(), 3);
+        assert_eq!(cfg.salt_cure_denom(true), 8);
+        assert_eq!(cfg.salt_cure_denom(false), 16);
+        assert_eq!(cfg.screen_modifier_4096(), 2048);
+        let mut rng = Rng::from_u64(1);
+        let (thawed, next) = cfg.roll_freeze_thaw(&mut rng, 1);
+        assert!(thawed);
+        assert_eq!(next, 0);
     }
 }

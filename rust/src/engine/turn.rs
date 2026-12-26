@@ -1,0 +1,879 @@
+//! Turn sequencing, phase resolution, speed/priority sorting, and event-loop updates.
+
+use crate::dex::{MoveCategory, MoveData, TypeId};
+use crate::pkai::{EndReason, GimmickChoice, ItemState, Phase, PkAIAction, PkAIEvent, Slot};
+use crate::state::{PokemonState, ProtectKind, Status, Terrain, Weather};
+
+use super::{apply_boost, modify_frac, pk_mon, pk_side, BattleEngine, QueuedAction, QueuedKind};
+
+impl BattleEngine {
+    pub(super) fn resolve_team_preview(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+        let bring = self.config.shape.bring_size as usize;
+        for (side, action) in actions.iter().enumerate() {
+            let order: Vec<u8> = match action {
+                PkAIAction::TeamSelect { order } => order.iter().map(|m| m.as_u8()).collect(),
+                other => {
+                    return Err(format!(
+                        "expected TeamSelect for side {side}, got {other:?}"
+                    ))
+                }
+            };
+            if order.len() != bring {
+                return Err(format!(
+                    "side {side} team_select length {} != {bring}",
+                    order.len()
+                ));
+            }
+            let team_len = self.state.sides[side].pokemon.len();
+            let mut seen = [false; 6];
+            for &mid in &order {
+                if (mid as usize) >= team_len || seen[mid as usize] {
+                    return Err(format!(
+                        "invalid or duplicate mon_id {mid} in side {side} order"
+                    ));
+                }
+                seen[mid as usize] = true;
+            }
+            for p in &mut self.state.sides[side].pokemon {
+                p.brought = false;
+                p.is_active = false;
+            }
+            self.state.sides[side].party_order = order.clone();
+            for &mid in &order {
+                self.state.sides[side].pokemon[mid as usize].brought = true;
+            }
+        }
+
+        // Exact Showdown `BattleQueue.sort` during Team Preview commit: each brought slot `pos`
+        // creates a `team` action with `(order=1, priority=-pos, speed=mon.stats[5])`.
+        // Whenever both sides' mon at the same picked slot `pos` tie in raw Speed, `speedSort`
+        // performs a 2-element `PRNG.shuffle` (`rng.random(2)`).
+        let bring = self.config.shape.bring_size as usize;
+        for pos in 0..bring {
+            let s0 =
+                self.state.sides[0].pokemon[self.state.sides[0].party_order[pos] as usize].stats[5];
+            let s1 =
+                self.state.sides[1].pokemon[self.state.sides[1].party_order[pos] as usize].stats[5];
+            if s0 == s1 {
+                let _ = self.rng.random(2);
+            }
+        }
+
+        // Send leads onto the field simultaneously, then trigger `runSwitch` in exact Showdown order
+        let leads = [
+            self.state.sides[0].party_order[0],
+            self.state.sides[1].party_order[0],
+        ];
+        for (side, &lead) in leads.iter().enumerate() {
+            self.switch_in_mon(side, lead, "lead", false);
+        }
+        // `switchIn` inserts two `runSwitch` actions into BattleQueue; if leads tie in speed,
+        // `BattleQueue.insertChoice` draws 1 `rng.random(2)` to break the tie.
+        if self.cached_speed[0] == self.cached_speed[1] {
+            let _ = self.rng.random(2);
+        }
+        self.trigger_simultaneous_switch_in_abilities(&[0, 1]);
+        for side in 0..2 {
+            self.check_switch_in_items(side);
+        }
+        self.flush_reactive_herbs();
+        self.each_event_update(); // end of `runSwitch` action (`runAction:2399`)
+                                  // Exact Showdown `start() -> endTurn()` transition into Turn 1: leads enter Turn 1 with `activeTurns = 1`!
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
+                mon.active_turns = 1;
+            }
+        }
+
+        self.state.field.turn = 1;
+        self.state.phase = Phase::Turn;
+        self.emit_public(PkAIEvent::Turn { turn: 1 });
+        self.emit_requests();
+        Ok(())
+    }
+
+    pub(super) fn resolve_force_switch(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+        let both_forcing =
+            self.state.sides[0].pending_force_switch && self.state.sides[1].pending_force_switch;
+        if both_forcing && self.cached_speed[0] == self.cached_speed[1] {
+            // `BattleQueue.sort` tie-break for simultaneous `instaswitch` actions
+            let _ = self.rng.random(2);
+        }
+        let mut switched_sides = Vec::new();
+        for (side, action) in actions.iter().enumerate() {
+            if !self.state.sides[side].pending_force_switch {
+                continue;
+            }
+            let to_mon = match action {
+                PkAIAction::Switch { to_mon, .. } => to_mon.as_u8(),
+                other => return Err(format!("expected Switch for side {side}, got {other:?}")),
+            };
+            let valid = self.state.sides[side]
+                .bench_alive_mon_ids()
+                .contains(&to_mon);
+            if !valid {
+                return Err(format!(
+                    "mon_id {to_mon} is not a legal switch target for side {side}"
+                ));
+            }
+            self.state.sides[side].pending_force_switch = false;
+            if self.mid_turn_pivot {
+                self.trigger_switch_out_abilities(side);
+            }
+            let reason = if self.mid_turn_pivot {
+                "pivot"
+            } else {
+                "switch"
+            };
+            self.switch_in_mon(side, to_mon, reason, true);
+            switched_sides.push(side);
+        }
+
+        if !switched_sides.is_empty() {
+            if switched_sides.len() == 2 && self.cached_speed[0] == self.cached_speed[1] {
+                // `BattleQueue.insertChoice` tie-break for the two queued `runSwitch` actions
+                let _ = self.rng.random(2);
+            }
+            // End of last `instaswitch` action (`battle.js:2399`)
+            self.each_event_update();
+            // `BattleActions.runSwitch` (`speedSort(getAllActive(true))` + `fieldEvent('SwitchIn')`)
+            self.trigger_simultaneous_switch_in_abilities(&switched_sides);
+            for &s in &switched_sides {
+                self.check_switch_in_items(s);
+            }
+            self.flush_reactive_herbs();
+            // End of `runSwitch` action (`battle.js:2399`)
+            self.each_event_update();
+        }
+
+        // If we paused mid-turn for a pivot (`U-turn`/`Volt Switch`/`Flip Turn`/`Parting Shot`),
+        // resume the remaining queued actions (e.g. slower opponent's move) before Residual!
+        if self.mid_turn_pivot {
+            if self.check_winner().is_some() {
+                self.mid_turn_pivot = false;
+                self.pending_queue.clear();
+                self.finish_battle("ko");
+                self.emit_requests();
+                return Ok(());
+            }
+            // If entry hazards fainted the pivot replacement, ask for another ForceSwitch first!
+            let mut need_another = false;
+            for &side in &switched_sides {
+                let dead = self.state.sides[side]
+                    .active_mon(0)
+                    .is_none_or(|p| p.fainted);
+                if dead && !self.state.sides[side].bench_alive_mon_ids().is_empty() {
+                    self.state.sides[side].pending_force_switch = true;
+                    need_another = true;
+                }
+            }
+            if need_another {
+                self.state.phase = Phase::ForceSwitch;
+                self.emit_requests();
+                return Ok(());
+            }
+            self.mid_turn_pivot = false;
+            let mut rem = std::mem::take(&mut self.pending_queue);
+            if matches!(rem.first().map(|q| &q.kind), Some(QueuedKind::Move { .. })) {
+                self.update_cached_speeds();
+                for item in &mut rem {
+                    item.speed = self.cached_speed[item.side];
+                }
+                self.sort_queue(&mut rem);
+            }
+            return self.execute_action_queue(rem);
+        }
+
+        // Check if entry hazards caused a faint
+        if self.check_terminal_or_force_switch() {
+            self.emit_requests();
+            return Ok(());
+        }
+
+        self.advance_to_next_turn();
+        Ok(())
+    }
+
+    pub(super) fn resolve_turn(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+        // Reset per-turn flags
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
+                mon.protected = false;
+                mon.protect_kind = ProtectKind::None;
+                mon.enduring = false;
+                mon.flinched = false;
+                mon.chilly_reception_vol = false;
+                mon.moved_this_turn = false;
+                mon.roost_grounded = false;
+                mon.damaged_by_foe_this_turn = false;
+                mon.hurt_this_turn = false;
+                mon.stats_raised_this_turn = false;
+                mon.stats_lowered_this_turn = false;
+            }
+        }
+
+        // Build ActionQueue (`commitChoices` refreshes cached speeds first)
+        self.update_cached_speeds();
+        let mut queue: Vec<QueuedAction> = Vec::with_capacity(4);
+        for (side, action) in actions.iter().enumerate() {
+            let speed = self.cached_speed[side];
+            match action {
+                PkAIAction::Switch { to_mon, .. } => {
+                    queue.push(QueuedAction {
+                        side,
+                        order: 103,
+                        priority: 0,
+                        fractional_priority: 0,
+                        speed,
+                        kind: QueuedKind::Switch {
+                            to_mon: to_mon.as_u8(),
+                        },
+                    });
+                }
+                PkAIAction::Move {
+                    move_slot, gimmick, ..
+                } => {
+                    let move_slot = move_slot.as_u8();
+                    if *gimmick == GimmickChoice::Mega {
+                        if let Some(mon) = self.state.sides[side].active_mon(0) {
+                            if let Some(mega_sp) = self.config.can_mega_evolve(
+                                &self.dex,
+                                mon,
+                                self.state.sides[side].mega_used,
+                            ) {
+                                queue.push(QueuedAction {
+                                    side,
+                                    order: 104,
+                                    priority: 0,
+                                    fractional_priority: 0,
+                                    speed,
+                                    kind: QueuedKind::MegaEvo {
+                                        mon_id: mon.mon_id,
+                                        target_species_idx: mega_sp,
+                                    },
+                                });
+                            }
+                        }
+                    }
+                    let prio = self.move_priority(side, Some(move_slot));
+                    let mut frac_prio = 0i8;
+                    // Exact Showdown battle-queue.ts:249: Quick Claw / Quick Draw / Stall `onFractionalPriority`
+                    // Quick Draw runs on non-Status moves (30%), Quick Claw runs on all moves (20%), Stall returns -0.1
+                    let (ab_id, item_id, is_status_mv) = self.state.sides[side]
+                        .active_mon(0)
+                        .map(|p| {
+                            let is_st = p.moves_slice().get(move_slot as usize).is_some_and(|ms| {
+                                self.dex.moves[ms.move_idx].category == MoveCategory::Status
+                            });
+                            (
+                                p.ability_id(&self.dex).to_string(),
+                                p.item_id(&self.dex).to_string(),
+                                is_st,
+                            )
+                        })
+                        .unwrap_or_default();
+                    if ab_id == "quickdraw" && !is_status_mv && self.rng.chance(3, 10) {
+                        frac_prio = 1;
+                    } else if ab_id == "stall" {
+                        frac_prio = -1;
+                    }
+                    if frac_prio <= 0 && item_id == "quickclaw" && self.rng.chance(1, 5) {
+                        frac_prio = 1;
+                        if let Some(mid) = self.state.sides[side].active[0] {
+                            self.emit_public(PkAIEvent::RevealItem {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
+                                item: "quickclaw".to_string(),
+                                state: ItemState::Held,
+                            });
+                        }
+                    }
+                    let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
+                    queue.push(QueuedAction {
+                        side,
+                        order: 200,
+                        priority: prio,
+                        fractional_priority: frac_prio,
+                        speed,
+                        kind: QueuedKind::Move {
+                            mon_id: queued_mid,
+                            move_slot: Some(move_slot),
+                            is_struggle: false,
+                        },
+                    });
+                    // `Chilly Reception` `priorityChargeCallback` adds `chillyreception` volatile (`duration=1`) in `beforeTurn`
+                    if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
+                        if mon
+                            .moves_slice()
+                            .get(move_slot as usize)
+                            .is_some_and(|ms| self.dex.moves[ms.move_idx].id == "chillyreception")
+                        {
+                            mon.chilly_reception_vol = true;
+                        }
+                    }
+                }
+                PkAIAction::Struggle { .. } => {
+                    let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
+                    queue.push(QueuedAction {
+                        side,
+                        order: 200,
+                        priority: 0,
+                        fractional_priority: 0,
+                        speed,
+                        kind: QueuedKind::Move {
+                            mon_id: queued_mid,
+                            move_slot: None,
+                            is_struggle: true,
+                        },
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        self.sort_queue(&mut queue);
+        // Exact Showdown `beforeTurn` action (order=100, runs before switches/moves):
+        // calls `eachEvent('BeforeTurn')` + end-of-action `eachEvent('Update')`,
+        // then `battle.js:2443` re-sorts the queue if the next action is a `move`.
+        self.each_event_update();
+        self.each_event_update();
+        if matches!(
+            queue.first().map(|q| &q.kind),
+            Some(QueuedKind::Move { .. })
+        ) {
+            self.update_cached_speeds();
+            for rem in &mut queue {
+                rem.speed = self.cached_speed[rem.side];
+            }
+            self.sort_queue(&mut queue);
+        }
+        self.execute_action_queue(queue)
+    }
+
+    pub(super) fn execute_action_queue(
+        &mut self,
+        mut queue: Vec<QueuedAction>,
+    ) -> Result<(), String> {
+        // Execute queue dynamically (re-evaluating speed after Mega / paralysis / Tailwind / Trick Room)
+        let mut idx = 0;
+        while idx < queue.len() {
+            let item = queue[idx].clone();
+            idx += 1;
+
+            match item.kind {
+                QueuedKind::Switch { to_mon } => {
+                    self.each_event_update(); // `runPursuitActivation` `eachEvent('Update')` before switch-out
+                    self.trigger_switch_out_abilities(item.side);
+                    self.switch_in_mon(item.side, to_mon, "switch", true);
+                    self.each_event_update(); // end of `switch` action
+                    self.each_event_update_pre_faint(); // `runSwitch` speedSort(getAllActive(true))
+                    self.check_healing_wish(item.side);
+                    self.trigger_switch_in_ability(item.side);
+                    self.check_switch_in_items(item.side);
+                    self.flush_reactive_herbs();
+                    self.each_event_update(); // end of `runSwitch` action
+                    if matches!(
+                        queue.get(idx).map(|q| &q.kind),
+                        Some(QueuedKind::Move { .. })
+                    ) {
+                        self.update_cached_speeds();
+                        for rem in &mut queue[idx..] {
+                            rem.speed = self.cached_speed[rem.side];
+                        }
+                        self.sort_queue(&mut queue[idx..]);
+                    }
+                }
+                QueuedKind::MegaEvo {
+                    mon_id,
+                    target_species_idx,
+                } => {
+                    self.perform_mega_evolution(item.side, mon_id, target_species_idx);
+                    self.flush_reactive_herbs();
+                    self.each_event_update(); // end of `megaEvo` action
+                                              // Recompute speeds of remaining actions (Gen 8+/Champions uses post-Mega speed)
+                    if matches!(
+                        queue.get(idx).map(|q| &q.kind),
+                        Some(QueuedKind::Move { .. })
+                    ) {
+                        self.update_cached_speeds();
+                        for rem in &mut queue[idx..] {
+                            rem.speed = self.cached_speed[rem.side];
+                        }
+                        self.sort_queue(&mut queue[idx..]);
+                    }
+                }
+                QueuedKind::Move {
+                    mon_id: queued_mon_id,
+                    move_slot,
+                    is_struggle,
+                } => {
+                    // Cancel queued move if mon fainted or was dragged/switched out mid-turn (Roar / Dragon Tail / Red Card)
+                    let active_alive = self.state.sides[item.side].active[0].is_some_and(|aid| {
+                        aid == queued_mon_id
+                            && !self.state.sides[item.side].pokemon[aid as usize].fainted
+                    });
+                    if !active_alive {
+                        continue;
+                    }
+                    let mut eff_slot = move_slot;
+                    let mut eff_struggle = is_struggle;
+                    // If Encore landed earlier this turn (and wasn't cured by Mental Herb), redirect move!
+                    if !eff_struggle {
+                        if let Some(mon) = self.state.sides[item.side].active_mon(0) {
+                            if mon.encore_turns > 0 {
+                                if let Some(em_idx) = mon.encore_move_idx {
+                                    if let Some(eslot) = mon
+                                        .moves_slice()
+                                        .iter()
+                                        .position(|ms| ms.move_idx == em_idx && ms.pp > 0)
+                                    {
+                                        eff_slot = Some(eslot as u8);
+                                    } else {
+                                        eff_slot = None;
+                                        eff_struggle = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let opp_pending_move: Option<(MoveCategory, i16)> =
+                        queue[idx..].iter().find_map(|q| {
+                            if q.side == 1 - item.side {
+                                if let QueuedKind::Move {
+                                    mon_id: omid,
+                                    move_slot: oslot,
+                                    is_struggle: ostrug,
+                                } = q.kind
+                                {
+                                    if self.state.sides[q.side].active[0] != Some(omid) {
+                                        return None;
+                                    }
+                                    if ostrug {
+                                        return Some((MoveCategory::Physical, q.priority));
+                                    }
+                                    let om = self.state.sides[q.side].active_mon(0)?;
+                                    let ms = om.moves_slice().get(oslot? as usize)?;
+                                    return Some((
+                                        self.dex.moves[ms.move_idx].category,
+                                        q.priority,
+                                    ));
+                                }
+                            }
+                            None
+                        });
+                    let switch_flags =
+                        self.execute_move(item.side, eff_slot, eff_struggle, opp_pending_move);
+                    // Ensure Self-Destruct / Explosion fainted user has boosts/status cleared after move completes
+                    if let Some(m) = self.state.sides[item.side].active_mon_mut(0) {
+                        if m.fainted {
+                            m.boosts = [0; 7];
+                            m.status = Status::None;
+                            m.status_turns = 0;
+                        }
+                    }
+                    self.flush_reactive_herbs();
+                    if self.check_winner().is_some() {
+                        self.pending_queue.clear();
+                        self.mid_turn_pivot = false;
+                        self.finish_battle("ko");
+                        self.emit_requests();
+                        return Ok(());
+                    }
+                    self.each_event_update(); // end of `move` action (`runAction:2399`)
+                                              // Mid-turn switches (U-turn / Volt Switch / Flip Turn / Parting Shot / Eject Button):
+                                              // Note: in Gen 9 / Champions Showdown, U-turn hitting Eject Button sets switchFlag on BOTH sides!
+                    let mut any_mid_switch = false;
+                    for (p_side, &flag) in switch_flags.iter().enumerate() {
+                        if flag && !self.state.sides[p_side].bench_alive_mon_ids().is_empty() {
+                            self.state.sides[p_side].pending_force_switch = true;
+                            any_mid_switch = true;
+                        }
+                    }
+                    if any_mid_switch {
+                        // Showdown `battle.js:2424`: `runPursuitActivation` runs `eachEvent('Update')`
+                        // before emitting the mid-turn pivot switch request!
+                        self.each_event_update();
+                        self.pending_queue = queue[idx..]
+                            .iter()
+                            .filter(|q| !self.state.sides[q.side].pending_force_switch)
+                            .cloned()
+                            .collect();
+                        self.mid_turn_pivot = true;
+                        self.state.phase = Phase::ForceSwitch;
+                        self.emit_requests();
+                        return Ok(());
+                    }
+                    // Update speeds before next `move` (`battle.js:2443-2449`)
+                    if matches!(
+                        queue.get(idx).map(|q| &q.kind),
+                        Some(QueuedKind::Move { .. })
+                    ) {
+                        self.update_cached_speeds();
+                        for rem in &mut queue[idx..] {
+                            rem.speed = self.cached_speed[rem.side];
+                        }
+                        self.sort_queue(&mut queue[idx..]);
+                    }
+                }
+            }
+
+            if self.check_winner().is_some() {
+                self.pending_queue.clear();
+                self.mid_turn_pivot = false;
+                self.finish_battle("ko");
+                self.emit_requests();
+                return Ok(());
+            }
+        }
+
+        // Residual phase
+        self.run_residual_phase();
+
+        if self.check_terminal_or_force_switch() {
+            self.emit_requests();
+            return Ok(());
+        }
+
+        self.advance_to_next_turn();
+        Ok(())
+    }
+
+    pub(super) fn advance_to_next_turn(&mut self) {
+        if self.state.field.turn >= self.config.max_turns {
+            self.finish_battle("turn_limit");
+            self.emit_requests();
+            return;
+        }
+        for side in 0..2 {
+            if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
+                mon.first_turn_active = false;
+                mon.active_turns = mon.active_turns.saturating_add(1);
+            }
+            // Exact Showdown `Battle.endTurn` (`battle.js:1418`): `runEvent('DisableMove', pokemon)`
+            // calls `speedSort(handlers)` whenever a live active mon has >=2 volatile `onDisableMove`
+            // handlers (Items like Assault Vest and field conditions like Gravity have distinct sort keys!).
+            if let Some(mon) = self.state.sides[side].active_mon(0) {
+                if !mon.fainted {
+                    let mut n_disable = 0usize;
+                    if mon.choice_locked_slot.is_some() {
+                        n_disable += 1;
+                    }
+                    if mon.taunt_turns > 0 {
+                        n_disable += 1;
+                    }
+                    if mon.encore_turns > 0 {
+                        n_disable += 1;
+                    }
+                    if mon.disable_turns > 0 {
+                        n_disable += 1;
+                    }
+                    if mon.throat_chop_turns > 0 {
+                        n_disable += 1;
+                    }
+                    if mon.heal_block_turns > 0 {
+                        n_disable += 1;
+                    }
+                    if n_disable > 1 {
+                        let mut dummy = [0u8; 8];
+                        self.rng.shuffle(&mut dummy[..n_disable], 0, n_disable);
+                    }
+                }
+            }
+        }
+        self.state.field.turn += 1;
+        self.state.phase = Phase::Turn;
+        self.emit_public(PkAIEvent::Turn {
+            turn: self.state.field.turn,
+        });
+        self.emit_requests();
+    }
+
+    pub(super) fn check_winner(&self) -> Option<u8> {
+        let a0 = self.state.sides[0].alive_brought_count();
+        let a1 = self.state.sides[1].alive_brought_count();
+        match (a0 == 0, a1 == 0) {
+            (true, true) => Some(2), // tie sentinel
+            (true, false) => Some(1),
+            (false, true) => Some(0),
+            (false, false) => None,
+        }
+    }
+
+    pub(super) fn finish_battle(&mut self, reason: &str) {
+        let w = self.check_winner().filter(|&x| x < 2);
+        self.state.winner = w;
+        self.state.end_reason = Some(reason.to_string());
+        self.state.phase = Phase::Terminal;
+        self.emit_public(PkAIEvent::EndBattle {
+            winner: w.map(|s| pk_side(s as usize)),
+            turns: self.state.field.turn,
+            reason: EndReason::parse(reason),
+        });
+    }
+
+    pub(super) fn check_terminal_or_force_switch(&mut self) -> bool {
+        if self.check_winner().is_some() {
+            self.finish_battle("ko");
+            return true;
+        }
+        let mut need_switch = false;
+        for side_state in &mut self.state.sides {
+            let active_dead = side_state.active_mon(0).is_none_or(|p| p.fainted);
+            if active_dead && !side_state.bench_alive_mon_ids().is_empty() {
+                side_state.pending_force_switch = true;
+                need_switch = true;
+            }
+        }
+        if need_switch {
+            self.state.phase = Phase::ForceSwitch;
+            return true;
+        }
+        false
+    }
+
+    /// Sort action queue by `(order ASC, priority DESC, fractional_priority DESC, speed DESC)` with Showdown tie-shuffle.
+    pub(super) fn sort_queue(&mut self, items: &mut [QueuedAction]) {
+        if items.len() <= 1 {
+            return;
+        }
+        items.sort_by(|a, b| {
+            a.order
+                .cmp(&b.order)
+                .then_with(|| b.priority.cmp(&a.priority))
+                .then_with(|| b.fractional_priority.cmp(&a.fractional_priority))
+                .then_with(|| b.speed.cmp(&a.speed))
+        });
+        let mut i = 0;
+        while i < items.len() {
+            let mut j = i + 1;
+            while j < items.len()
+                && items[j].order == items[i].order
+                && items[j].priority == items[i].priority
+                && items[j].fractional_priority == items[i].fractional_priority
+                && items[j].speed == items[i].speed
+            {
+                j += 1;
+            }
+            if j - i > 1 {
+                self.rng.shuffle(items, i, j);
+            }
+            i = j;
+        }
+    }
+
+    pub(super) fn effective_weather(&self) -> Weather {
+        for s in 0..2 {
+            if let Some(m) = self.state.sides[s].active_mon(0) {
+                if !m.fainted && matches!(m.ability_id(&self.dex), "cloudnine" | "airlock") {
+                    return Weather::None;
+                }
+            }
+        }
+        self.state.field.weather
+    }
+
+    pub(super) fn effective_speed_raw(&self, side: usize) -> u32 {
+        let Some(mon) = self.state.sides[side].active_mon(0) else {
+            return 0;
+        };
+        let mut spe = apply_boost(mon.stats[5] as u32, mon.boosts[4]);
+        let ab = mon.ability_id(&self.dex);
+        let item = mon.item_id(&self.dex);
+        let weather = self.effective_weather();
+
+        // Weather, terrain, status, Unburden, Slow Start speed abilities
+        match ab {
+            "swiftswim" if weather == Weather::Rain => spe = modify_frac(spe, 2, 1),
+            "chlorophyll" if weather == Weather::Sun => spe = modify_frac(spe, 2, 1),
+            "sandrush" if weather == Weather::Sand => spe = modify_frac(spe, 2, 1),
+            "slushrush" if weather == Weather::Snow => spe = modify_frac(spe, 2, 1),
+            "surgesurfer" if self.state.field.terrain == Terrain::Electric => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            "unburden" if mon.unburden && item.is_empty() => spe = modify_frac(spe, 2, 1),
+            "quickfeet" if mon.status != Status::None => spe = modify_frac(spe, 3, 2),
+            "slowstart" if mon.slow_start_turns > 0 => spe = modify_frac(spe, 1, 2),
+            _ => {}
+        }
+        if item == "choicescarf" {
+            spe = modify_frac(spe, 3, 2);
+        } else if item == "ironball" {
+            spe = modify_frac(spe, 1, 2);
+        }
+        if self.state.sides[side].tailwind > 0 {
+            spe = modify_frac(spe, 2, 1);
+        }
+        if mon.status == Status::Par && ab != "quickfeet" {
+            spe = modify_frac(spe, 1, 2);
+        }
+        spe.min(10_000)
+    }
+
+    /// Trick Room-aware action speed (Champions removes Trick Room underflow: `speed = -speed`).
+    pub(super) fn effective_action_speed(&self, side: usize) -> i32 {
+        let raw = self.effective_speed_raw(side) as i32;
+        if self.state.field.trick_room > 0 {
+            -raw
+        } else {
+            raw
+        }
+    }
+
+    pub(super) fn move_priority(&self, side: usize, move_slot: Option<u8>) -> i16 {
+        let Some(slot) = move_slot else { return 0 };
+        let Some(mon) = self.state.sides[side].active_mon(0) else {
+            return 0;
+        };
+        let Some(ms) = mon.moves_slice().get(slot as usize) else {
+            return 0;
+        };
+        let mv = &self.dex.moves[ms.move_idx];
+        let mut prio = mv.priority as i16;
+        let ab = mon.ability_id(&self.dex);
+        if ab == "prankster" && mv.category == MoveCategory::Status {
+            prio += 1;
+        }
+        if ab == "galewings" && mv.move_type == TypeId::Flying && mon.hp == mon.max_hp {
+            prio += 1;
+        }
+        if mv.id == "grassyglide"
+            && self.state.field.terrain == Terrain::Grassy
+            && self.is_grounded(mon)
+        {
+            prio += 1;
+        }
+        prio
+    }
+
+    pub(super) fn is_grounded(&self, mon: &PokemonState) -> bool {
+        if self.state.field.gravity > 0
+            || mon.roost_grounded
+            || mon.item_id(&self.dex) == "ironball"
+        {
+            return true;
+        }
+        if mon.has_type(TypeId::Flying) {
+            return false;
+        }
+        if mon.ability_id(&self.dex) == "levitate" {
+            return false;
+        }
+        if mon.item_id(&self.dex) == "airballoon" {
+            return false;
+        }
+        true
+    }
+
+    pub(super) fn update_cached_speeds(&mut self) {
+        for s in 0..2 {
+            if self.state.sides[s]
+                .active_mon(0)
+                .is_some_and(|p| !p.fainted)
+            {
+                self.cached_speed[s] = self.effective_action_speed(s);
+            }
+        }
+    }
+
+    /// Exact Showdown `Battle.eachEvent('Update')`: whenever both active Pokémon are alive
+    /// and tied in cached `pokemon.speed`, `speedSort(getAllActive())` draws 1 `rng.random(2)`.
+    pub(super) fn each_event_update(&mut self) {
+        let alive0 = self.state.sides[0]
+            .active_mon(0)
+            .is_some_and(|p| !p.fainted);
+        let alive1 = self.state.sides[1]
+            .active_mon(0)
+            .is_some_and(|p| !p.fainted);
+        if alive0 && alive1 && self.cached_speed[0] == self.cached_speed[1] {
+            let _ = self.rng.random(2);
+        }
+    }
+
+    /// Pre-`resolveFaints` `eachEvent('Update')` (Showdown `hitStepMoveHitLoop:581`): a Pokémon
+    /// that dropped to 0 HP during this hit is not yet marked `fainted`, so it remains in `getAllActive()`
+    /// with its pre-faint cached `pokemon.speed`.
+    pub(super) fn each_event_update_pre_faint(&mut self) {
+        if self.state.sides[0].active[0].is_some()
+            && self.state.sides[1].active[0].is_some()
+            && self.cached_speed[0] == self.cached_speed[1]
+        {
+            let _ = self.rng.random(2);
+        }
+    }
+
+    pub(super) fn finish_locked_move_on_abort(&mut self, side: usize, mon_id: u8, mv: &MoveData) {
+        if !mv.locked_move {
+            return;
+        }
+        let cur_lock = self.state.sides[side].pokemon[mon_id as usize].locked_move_turns;
+        if cur_lock == 0 {
+            return;
+        }
+        let confuse_ok = {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.locked_move_turns = 0;
+            m.locked_move_slot = None;
+            cur_lock == 1
+                && !m.fainted
+                && m.ability_id(&self.dex) != "owntempo"
+                && m.confusion_turns == 0
+        };
+        if confuse_ok {
+            self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
+                self.rng.random_range(2, 6) as u8;
+            self.emit_public(PkAIEvent::Volatile {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                volatile: "confusion".to_string(),
+                active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
+            });
+            self.check_confusion_berries(side);
+        }
+    }
+
+    pub(super) fn drag_in_random(&mut self, side: usize) {
+        // Suction Cups & Guard Dog block forced phazing (`onDragOut`)
+        if self.state.sides[side]
+            .active_mon(0)
+            .is_some_and(|p| matches!(p.ability_id(&self.dex), "suctioncups" | "guarddog"))
+        {
+            return;
+        }
+        // Matches Showdown `getRandomSwitchable`: alive bench mons in current `party_order` slice [1..]
+        let candidates: Vec<u8> = self.state.sides[side]
+            .party_order
+            .iter()
+            .skip(1)
+            .copied()
+            .filter(|&mid| !self.state.sides[side].pokemon[mid as usize].fainted)
+            .collect();
+        if candidates.is_empty() {
+            return;
+        }
+        let chosen = self.rng.sample(&candidates);
+        self.trigger_switch_out_abilities(side);
+        self.switch_in_mon(side, chosen, "drag", true);
+        self.each_event_update_pre_faint(); // `runSwitch` speedSort
+        self.trigger_switch_in_ability(side);
+        self.check_switch_in_items(side);
+    }
+
+    pub(super) fn speed_ordered_sides(&mut self) -> [usize; 2] {
+        let s0 = self.effective_action_speed(0);
+        let s1 = self.effective_action_speed(1);
+        if s0 > s1 {
+            [0, 1]
+        } else if s1 > s0 {
+            [1, 0]
+        } else {
+            let mut arr = [0, 1];
+            self.rng.shuffle(&mut arr, 0, 2);
+            arr
+        }
+    }
+}

@@ -1,9 +1,10 @@
-//! Core battle state structures (native support for both 1-slot Singles and future 2-slot Doubles).
+//! Pure battle state structures (decoupled from rulesets; ready for 1-slot Singles and 2-slot Doubles).
+//!
+//! `PokemonState` contains ZERO heap allocations (`Copy`-friendly inline move array, `Gender` enum,
+//! static canonical nature ID, move index tracking) so hot battle loops never hit the allocator.
 
-use crate::dex::{Dex, MoveData, NatureData, TeamSet, TypeId};
+use crate::dex::{Dex, NatureData, TypeId};
 use crate::pkai::{Gender, MonId, Phase, PreviewMon};
-use crate::rng::Rng;
-use crate::ruleset::{PpRuleset, RulesetConfig, StatSystem};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[repr(u8)]
@@ -121,7 +122,39 @@ pub enum ProtectKind {
     BanefulBunker = 4,
 }
 
-#[derive(Clone, Debug)]
+/// Canonical static nature ID lookup (zero heap allocation).
+pub fn canonical_nature_id(name: &str) -> &'static str {
+    match name {
+        "hardy" | "Hardy" => "hardy",
+        "lonely" | "Lonely" => "lonely",
+        "brave" | "Brave" => "brave",
+        "adamant" | "Adamant" => "adamant",
+        "naughty" | "Naughty" => "naughty",
+        "bold" | "Bold" => "bold",
+        "docile" | "Docile" => "docile",
+        "relaxed" | "Relaxed" => "relaxed",
+        "impish" | "Impish" => "impish",
+        "lax" | "Lax" => "lax",
+        "timid" | "Timid" => "timid",
+        "hasty" | "Hasty" => "hasty",
+        "serious" | "Serious" => "serious",
+        "jolly" | "Jolly" => "jolly",
+        "naive" | "Naive" => "naive",
+        "modest" | "Modest" => "modest",
+        "mild" | "Mild" => "mild",
+        "quiet" | "Quiet" => "quiet",
+        "bashful" | "Bashful" => "bashful",
+        "rash" | "Rash" => "rash",
+        "calm" | "Calm" => "calm",
+        "gentle" | "Gentle" => "gentle",
+        "sassy" | "Sassy" => "sassy",
+        "careful" | "Careful" => "careful",
+        "quirky" | "Quirky" => "quirky",
+        _ => "serious",
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
 pub struct MoveSlot {
     pub move_idx: usize,
     pub pp: u8,
@@ -129,7 +162,8 @@ pub struct MoveSlot {
     pub disabled: bool,
 }
 
-#[derive(Clone, Debug)]
+/// Pure, zero-allocation battle Pokémon entity state (decoupled from ruleset formulas).
+#[derive(Clone, Copy, Debug)]
 pub struct PokemonState {
     pub mon_id: u8, // Fixed 0..5 index throughout the entire battle
     pub species_idx: usize,
@@ -137,10 +171,10 @@ pub struct PokemonState {
     pub types: [TypeId; 2],
     pub has_second_type: bool,
     pub level: u8,
-    pub gender: String,
+    pub gender: Gender,
     pub sp: [u8; 6],
     pub ivs: [u8; 6],
-    pub nature_id: String,
+    pub nature_id: &'static str,
     pub nature: NatureData,
     pub stats: [u16; 6], // hp, atk, def, spa, spd, spe
     pub hp: u16,
@@ -152,7 +186,8 @@ pub struct PokemonState {
     pub base_ability_idx: Option<usize>,
     pub item_idx: Option<usize>,
     pub item_consumed: bool,
-    pub moves: Vec<MoveSlot>,
+    pub moves: [MoveSlot; 4],
+    pub num_moves: u8,
     pub boosts: [i8; 7], // atk, def, spa, spd, spe, acc, eva
     pub fainted: bool,
     pub brought: bool,
@@ -217,95 +252,57 @@ pub struct PokemonState {
     pub opportunist_boosts: [i8; 7],
     pub opportunist_ready: bool,
     pub move_last_turn_result: bool,
-    pub metronome_last_move: Option<String>,
+    pub metronome_last_move: Option<usize>,
     pub metronome_count: u8,
     pub mirror_herb_boosts: [i8; 7],
     pub mirror_herb_ready: bool,
 }
 
+/// Pure ruleset-independent initializer bundle for constructing a `PokemonState`.
+pub struct PokemonInit {
+    pub mon_id: u8,
+    pub species_idx: usize,
+    pub types: [TypeId; 2],
+    pub has_second_type: bool,
+    pub level: u8,
+    pub gender: Gender,
+    pub sp: [u8; 6],
+    pub ivs: [u8; 6],
+    pub nature_id: &'static str,
+    pub nature: NatureData,
+    pub stats: [u16; 6],
+    pub ability_idx: Option<usize>,
+    pub item_idx: Option<usize>,
+    pub moves: [MoveSlot; 4],
+    pub num_moves: u8,
+}
+
 impl PokemonState {
-    pub fn from_set(
-        mon_id: u8,
-        set: &TeamSet,
-        dex: &Dex,
-        config: &RulesetConfig,
-        rng: &mut Rng,
-    ) -> Result<Self, String> {
-        let species_idx = dex.species_idx(&set.species).ok_or_else(|| {
-            format!(
-                "unknown species '{}' in format {}",
-                set.species, dex.format_id
-            )
-        })?;
-        let sp_data = &dex.species[species_idx];
-        let nature = dex.natures.get(&set.nature).copied().unwrap_or(NatureData {
-            plus: None,
-            minus: None,
-        });
-        let level = config.level_cap.min(set.level.max(1));
-        let stats = compute_stats(
-            sp_data.base_stats,
-            set.evs,
-            set.ivs,
-            nature,
-            level,
-            config.stat_system,
-        );
-
-        let mut moves = Vec::with_capacity(4);
-        for m_id in set.moves.iter().take(4) {
-            let m_idx = dex
-                .move_idx(m_id)
-                .ok_or_else(|| format!("unknown move '{m_id}' in format {}", dex.format_id))?;
-            let max_pp = compute_max_pp(&dex.moves[m_idx], config.pp_ruleset);
-            moves.push(MoveSlot {
-                move_idx: m_idx,
-                pp: max_pp,
-                max_pp,
-                disabled: false,
-            });
-        }
-        if moves.is_empty() {
-            return Err(format!("species '{}' has no moves", set.species));
-        }
-
-        let ability_idx = dex.ability_idx(&set.ability);
-        let item_idx = dex.item_idx(&set.item);
-
-        Ok(Self {
-            mon_id,
-            species_idx,
-            base_species_idx: species_idx,
-            types: sp_data.types,
-            has_second_type: sp_data.has_second_type,
-            level,
-            gender: if !set.gender.is_empty() {
-                set.gender.clone()
-            } else if !sp_data.gender.is_empty() {
-                sp_data.gender.clone()
-            } else {
-                // Exact Showdown sim/pokemon.ts: `this.battle.sample(['M', 'F'])`
-                if rng.random(2) == 0 {
-                    "M".to_string()
-                } else {
-                    "F".to_string()
-                }
-            },
-            sp: set.evs,
-            ivs: set.ivs,
-            nature_id: set.nature.clone(),
-            nature,
-            stats,
-            hp: stats[0],
-            max_hp: stats[0],
+    pub fn from_init(init: PokemonInit) -> Self {
+        Self {
+            mon_id: init.mon_id,
+            species_idx: init.species_idx,
+            base_species_idx: init.species_idx,
+            types: init.types,
+            has_second_type: init.has_second_type,
+            level: init.level,
+            gender: init.gender,
+            sp: init.sp,
+            ivs: init.ivs,
+            nature_id: init.nature_id,
+            nature: init.nature,
+            stats: init.stats,
+            hp: init.stats[0],
+            max_hp: init.stats[0],
             status: Status::None,
             status_turns: 0,
             toxic_counter: 0,
-            ability_idx,
-            base_ability_idx: ability_idx,
-            item_idx,
+            ability_idx: init.ability_idx,
+            base_ability_idx: init.ability_idx,
+            item_idx: init.item_idx,
             item_consumed: false,
-            moves,
+            moves: init.moves,
+            num_moves: init.num_moves,
             boosts: [0; 7],
             fainted: false,
             brought: false,
@@ -371,19 +368,32 @@ impl PokemonState {
             metronome_count: 0,
             mirror_herb_boosts: [0; 7],
             mirror_herb_ready: false,
-        })
+        }
     }
 
+    #[inline]
+    pub fn moves_slice(&self) -> &[MoveSlot] {
+        &self.moves[..self.num_moves as usize]
+    }
+
+    #[inline]
+    pub fn moves_slice_mut(&mut self) -> &mut [MoveSlot] {
+        &mut self.moves[..self.num_moves as usize]
+    }
+
+    #[inline]
     pub fn has_type(&self, t: TypeId) -> bool {
         self.types[0] == t || (self.has_second_type && self.types[1] == t)
     }
 
+    #[inline]
     pub fn ability_id<'a>(&self, dex: &'a Dex) -> &'a str {
         self.ability_idx
             .map(|i| dex.abilities[i].id.as_str())
             .unwrap_or("")
     }
 
+    #[inline]
     pub fn item_id<'a>(&self, dex: &'a Dex) -> &'a str {
         if self.item_consumed {
             return "";
@@ -393,26 +403,13 @@ impl PokemonState {
             .unwrap_or("")
     }
 
-    pub fn can_mega_evolve(
-        &self,
-        dex: &Dex,
-        side_mega_used: bool,
-        config: &RulesetConfig,
-    ) -> Option<usize> {
-        if side_mega_used || self.is_mega || self.fainted {
-            return None;
+    #[inline]
+    pub fn active_item_idx(&self) -> Option<usize> {
+        if self.item_consumed {
+            None
+        } else {
+            self.item_idx
         }
-        if config.gimmick != crate::ruleset::GimmickRule::MegaOnly {
-            return None;
-        }
-        let item_id = self.item_id(dex);
-        if item_id.is_empty() {
-            return None;
-        }
-        let sp_id = &dex.species[self.species_idx].id;
-        dex.mega_table
-            .get(&(sp_id.clone(), item_id.to_string()))
-            .copied()
     }
 
     pub fn clear_volatiles_on_switch_out(&mut self) {
@@ -481,82 +478,22 @@ impl PokemonState {
     pub fn to_preview_mon(&self, dex: &Dex, full_info: bool) -> PreviewMon {
         let sp = &dex.species[self.base_species_idx];
         let mid = MonId::new(self.mon_id).unwrap_or_default();
-        let gender = Gender::parse(&self.gender).unwrap_or(Gender::Genderless);
-        let mut pm = PreviewMon::public(mid, sp.id.clone(), self.level, gender);
+        let mut pm = PreviewMon::public(mid, sp.id.clone(), self.level, self.gender);
         if full_info {
             pm.ability = self.base_ability_idx.map(|i| dex.abilities[i].id.clone());
             pm.item = self.item_idx.map(|i| dex.items[i].id.clone());
-            pm.nature = Some(self.nature_id.clone());
+            pm.nature = Some(self.nature_id.to_string());
             pm.sp = Some(self.sp);
             pm.stats = Some(self.stats);
             pm.moves = Some(
-                self.moves
+                self.moves_slice()
                     .iter()
                     .map(|ms| dex.moves[ms.move_idx].id.clone())
                     .collect(),
             );
-            pm.move_max_pp = Some(self.moves.iter().map(|ms| ms.max_pp).collect());
+            pm.move_max_pp = Some(self.moves_slice().iter().map(|ms| ms.max_pp).collect());
         }
         pm
-    }
-}
-
-/// Exact stat calculation matching Pokémon Showdown `data/mods/champions/scripts.ts`
-/// and `sim/battle.ts`.
-pub fn compute_stats(
-    base: [u16; 6],
-    evs_or_sp: [u8; 6],
-    ivs: [u8; 6],
-    nature: NatureData,
-    level: u8,
-    system: StatSystem,
-) -> [u16; 6] {
-    let mut out = [0u16; 6];
-    let lv = level as u32;
-    for i in 0..6 {
-        let b = base[i] as u32;
-        let ev = evs_or_sp[i] as u32;
-        let iv = ivs[i] as u32;
-        if i == 0 {
-            if b == 1 {
-                out[0] = 1; // Shedinja
-            } else {
-                out[0] = match system {
-                    StatSystem::ChampionsSp => (b + ev + 75) as u16,
-                    StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
-                        (((2 * b + iv + (ev / 4) + 100) * lv) / 100 + 10) as u16
-                    }
-                };
-            }
-        } else {
-            let mut st = match system {
-                StatSystem::ChampionsSp => b + ev + 20,
-                StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
-                    ((2 * b + iv + (ev / 4)) * lv) / 100 + 5
-                }
-            };
-            if nature.plus == Some(i) {
-                st = ((st * 110) & 0xFFFF) / 100;
-            } else if nature.minus == Some(i) {
-                st = ((st * 90) & 0xFFFF) / 100;
-            }
-            out[i] = st as u16;
-        }
-    }
-    out
-}
-
-/// Exact PP calculation matching `data/mods/champions/scripts.ts`.
-pub fn compute_max_pp(m: &MoveData, ruleset: PpRuleset) -> u8 {
-    if m.no_pp_boosts {
-        return m.pp;
-    }
-    match ruleset {
-        PpRuleset::ChampionsCap20 => {
-            let base = m.pp.min(20);
-            (base / 5 + 1) * 4
-        }
-        PpRuleset::Standard => ((m.pp as u16 * 8) / 5) as u8,
     }
 }
 
@@ -589,7 +526,7 @@ impl SideState {
     pub fn new(pokemon: Vec<PokemonState>, active_slots: usize) -> Self {
         Self {
             pokemon,
-            party_order: Vec::new(),
+            party_order: Vec::with_capacity(6),
             active: vec![None; active_slots],
             mega_used: false,
             stealth_rock: false,
@@ -610,16 +547,19 @@ impl SideState {
         }
     }
 
+    #[inline]
     pub fn active_mon(&self, slot: usize) -> Option<&PokemonState> {
         let id = (*self.active.get(slot)?)? as usize;
         self.pokemon.get(id)
     }
 
+    #[inline]
     pub fn active_mon_mut(&mut self, slot: usize) -> Option<&mut PokemonState> {
         let id = (*self.active.get(slot)?)? as usize;
         self.pokemon.get_mut(id)
     }
 
+    #[inline]
     pub fn alive_brought_count(&self) -> usize {
         self.pokemon
             .iter()
@@ -654,33 +594,4 @@ pub struct BattleState {
     pub field: FieldState,
     pub winner: Option<u8>,
     pub end_reason: Option<String>,
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn champions_sp_stat_formula_matches_showdown() {
-        // Charizard base: 78 / 84 / 78 / 109 / 85 / 100, Timid (+spe, -atk), SP: [0,0,0,32,2,32]
-        let timid = NatureData {
-            plus: Some(5),
-            minus: Some(1),
-        };
-        let stats = compute_stats(
-            [78, 84, 78, 109, 85, 100],
-            [0, 0, 0, 32, 2, 32],
-            [31; 6],
-            timid,
-            50,
-            StatSystem::ChampionsSp,
-        );
-        // HP = 78 + 0 + 75 = 153
-        // Atk = floor((84 + 0 + 20) * 90 / 100) = floor(9360 / 100) = 93
-        // Def = 78 + 0 + 20 = 98
-        // SpA = 109 + 32 + 20 = 161
-        // SpD = 85 + 2 + 20 = 107
-        // Spe = floor((100 + 32 + 20) * 110 / 100) = floor(16720 / 100) = 167
-        assert_eq!(stats, [153, 93, 98, 161, 107, 167]);
-    }
 }

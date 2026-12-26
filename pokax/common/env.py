@@ -198,10 +198,10 @@ class PokeVecEnv(VecEnv):
         return int(self._vec.num_envs)
 
     def step(self, actions: np.ndarray, *, as_jax: bool = False) -> Dict[str, Any]:
-        arr = np.asarray(actions, dtype=np.int64)
+        arr = np.ascontiguousarray(actions, dtype=np.int64)
         if arr.shape != (self.num_envs, 2):
             raise ValueError(f"Expected actions shape ({self.num_envs}, 2), got {arr.shape}")
-        self._vec.step_indices(arr.tolist())
+        self._vec.step_bytes(arr.tobytes())
         return self.observe(privileged=False, as_jax=as_jax)
 
     def observe(self, *, privileged: bool = False, as_jax: bool = False) -> Dict[str, Any]:

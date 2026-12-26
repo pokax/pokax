@@ -12,7 +12,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyDict, PyList};
 
 use crate::batch::{BatchObsSlicesMut, VecEngine};
-use crate::dex::Dex;
+use crate::dex::{
+    Dex, ABILITY_STATIC_DIM, ITEM_STATIC_DIM, MOVE_STATIC_DIM, NUM_TYPES, SPECIES_STATIC_DIM,
+};
 use crate::encode::{
     encode_privileged, encode_tracker, EncodedObs, EVENT_HISTORY_FLAT, GLOBAL_DIM,
     MON_ENTITIES_FLAT, MON_FEAT_DIM, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM,
@@ -164,6 +166,34 @@ impl PyDex {
     fn support_report_json(&self) -> PyResult<String> {
         serde_json::to_string_pretty(&self.inner.support_report())
             .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+
+    /// Export static attribute feature tables aligned 1:1 with `pokemon_ids` and `move_ids`
+    /// (`0 = unknown/pad`, `1..=N = Dex entities`) for zero-shot generalizing JAX models.
+    fn static_feature_tables_raw<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let t = self.inner.static_feature_tables();
+        let d = PyDict::new(py);
+        d.set_item("num_species", t.num_species)?;
+        d.set_item("num_moves", t.num_moves)?;
+        d.set_item("num_items", t.num_items)?;
+        d.set_item("num_abilities", t.num_abilities)?;
+        d.set_item("species_dim", SPECIES_STATIC_DIM)?;
+        d.set_item("move_dim", MOVE_STATIC_DIM)?;
+        d.set_item("item_dim", ITEM_STATIC_DIM)?;
+        d.set_item("ability_dim", ABILITY_STATIC_DIM)?;
+        d.set_item("num_types", NUM_TYPES)?;
+        d.set_item(
+            "species_features",
+            f32_to_bytearray(py, &t.species_features)?,
+        )?;
+        d.set_item("move_features", f32_to_bytearray(py, &t.move_features)?)?;
+        d.set_item("item_features", f32_to_bytearray(py, &t.item_features)?)?;
+        d.set_item(
+            "ability_features",
+            f32_to_bytearray(py, &t.ability_features)?,
+        )?;
+        d.set_item("type_chart", f32_to_bytearray(py, &t.type_chart)?)?;
+        Ok(d)
     }
 }
 
@@ -1222,6 +1252,10 @@ fn core_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MOVE_PHYSICS_DIM", MOVE_PHYSICS_DIM)?;
     m.add("EVENT_HISTORY_LEN", EVENT_HISTORY_LEN)?;
     m.add("EVENT_FEAT_DIM", EVENT_FEAT_DIM)?;
+    m.add("SPECIES_STATIC_DIM", SPECIES_STATIC_DIM)?;
+    m.add("MOVE_STATIC_DIM", MOVE_STATIC_DIM)?;
+    m.add("ITEM_STATIC_DIM", ITEM_STATIC_DIM)?;
+    m.add("ABILITY_STATIC_DIM", ABILITY_STATIC_DIM)?;
     register_pkai_submodule(py, m)?;
     Ok(())
 }

@@ -5,6 +5,25 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 pub const NUM_TYPES: usize = 18;
+pub const SPECIES_STATIC_DIM: usize = 27;
+pub const MOVE_STATIC_DIM: usize = 48;
+pub const ITEM_STATIC_DIM: usize = 5;
+pub const ABILITY_STATIC_DIM: usize = 4;
+
+/// Static attribute lookup tables aligned 1:1 with `pokemon_ids` & `move_ids` (`0 = unknown/pad`,
+/// `1..=N` = Dex entities) so neural architectures generalize zero-shot across regulation changes.
+#[derive(Clone, Debug)]
+pub struct DexStaticFeatureTables {
+    pub num_species: usize,
+    pub num_moves: usize,
+    pub num_items: usize,
+    pub num_abilities: usize,
+    pub species_features: Vec<f32>, // (num_species + 1) * SPECIES_STATIC_DIM
+    pub move_features: Vec<f32>,    // (num_moves + 1) * MOVE_STATIC_DIM
+    pub item_features: Vec<f32>,    // (num_items + 1) * ITEM_STATIC_DIM
+    pub ability_features: Vec<f32>, // (num_abilities + 1) * ABILITY_STATIC_DIM
+    pub type_chart: Vec<f32>,       // NUM_TYPES * NUM_TYPES (0.0, 0.5, 1.0, 2.0)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
@@ -1986,6 +2005,164 @@ impl Dex {
         Ok(sets)
     }
 
+    /// Build static attribute feature tables aligned 1:1 with `pokemon_ids` and `move_ids`.
+    /// Row `0` is always zero-filled (`unknown / pad`); row `i + 1` corresponds to `dex.* [i]`.
+    pub fn static_feature_tables(&self) -> DexStaticFeatureTables {
+        let num_species = self.species.len();
+        let num_moves = self.moves.len();
+        let num_items = self.items.len();
+        let num_abilities = self.abilities.len();
+
+        let mut can_mega = vec![false; num_species];
+        for &(sp_i, _) in self.mega_by_idx.keys() {
+            if sp_i < num_species {
+                can_mega[sp_i] = true;
+            }
+        }
+
+        let mut species_features = vec![0.0f32; (num_species + 1) * SPECIES_STATIC_DIM];
+        for (i, sp) in self.species.iter().enumerate() {
+            let row = (i + 1) * SPECIES_STATIC_DIM;
+            for (s, &bs) in sp.base_stats.iter().enumerate() {
+                species_features[row + s] = (bs as f32 / 255.0).min(1.5);
+            }
+            if let Some(t0) = sp.types[0].index() {
+                species_features[row + 6 + t0] = 1.0;
+            }
+            if sp.has_second_type {
+                if let Some(t1) = sp.types[1].index() {
+                    species_features[row + 6 + t1] = 1.0;
+                }
+            }
+            species_features[row + 24] = (1.0 + sp.weight_kg.max(0.0)).ln() / 7.0;
+            species_features[row + 25] = if sp.is_mega { 1.0 } else { 0.0 };
+            species_features[row + 26] = if can_mega[i] { 1.0 } else { 0.0 };
+        }
+
+        let mut move_features = vec![0.0f32; (num_moves + 1) * MOVE_STATIC_DIM];
+        for (i, mv) in self.moves.iter().enumerate() {
+            let row = (i + 1) * MOVE_STATIC_DIM;
+            if let Some(ti) = mv.move_type.index() {
+                move_features[row + ti] = 1.0;
+            }
+            let cat_i = match mv.category {
+                MoveCategory::Physical => 0,
+                MoveCategory::Special => 1,
+                MoveCategory::Status => 2,
+            };
+            move_features[row + 18 + cat_i] = 1.0;
+            move_features[row + 21] = (mv.base_power as f32 / 150.0).min(2.0);
+            move_features[row + 22] = if mv.accuracy == 0 {
+                1.0
+            } else {
+                mv.accuracy as f32 / 100.0
+            };
+            move_features[row + 23] = if mv.accuracy == 0 { 1.0 } else { 0.0 };
+            move_features[row + 24] = (mv.priority as f32 / 6.0).clamp(-1.0, 1.0);
+            move_features[row + 25] = (mv.pp as f32 / 20.0).min(2.0);
+            move_features[row + 26] = if mv.will_crit {
+                1.0
+            } else {
+                (mv.crit_ratio.saturating_sub(1) as f32 / 3.0).min(1.0)
+            };
+            move_features[row + 27] = if mv.will_crit { 1.0 } else { 0.0 };
+            move_features[row + 28] = match mv.multihit {
+                MultiHit::Single => 0.0,
+                MultiHit::Fixed(_) => 0.5,
+                MultiHit::Range(_, _) => 1.0,
+            };
+            move_features[row + 29] = if mv.contact { 1.0 } else { 0.0 };
+            move_features[row + 30] = if mv.protectable { 1.0 } else { 0.0 };
+            move_features[row + 31] = if mv.reflectable { 1.0 } else { 0.0 };
+            move_features[row + 32] = if mv.sound { 1.0 } else { 0.0 };
+            move_features[row + 33] = if mv.bullet { 1.0 } else { 0.0 };
+            move_features[row + 34] = if mv.powder { 1.0 } else { 0.0 };
+            move_features[row + 35] = if mv.slicing { 1.0 } else { 0.0 };
+            move_features[row + 36] = if mv.punching { 1.0 } else { 0.0 };
+            move_features[row + 37] = if mv.biting { 1.0 } else { 0.0 };
+            move_features[row + 38] = if mv.pulse { 1.0 } else { 0.0 };
+            move_features[row + 39] = if mv.drain.is_some() { 1.0 } else { 0.0 };
+            move_features[row + 40] = if mv.recoil.is_some() { 1.0 } else { 0.0 };
+            move_features[row + 41] = if mv.heal.is_some() || mv.heal_flag {
+                1.0
+            } else {
+                0.0
+            };
+            move_features[row + 42] = if mv.self_switch { 1.0 } else { 0.0 };
+            move_features[row + 43] = if mv.force_switch { 1.0 } else { 0.0 };
+            move_features[row + 44] = if mv.status.is_some() || mv.volatile_status.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            move_features[row + 45] = if mv.weather.is_some()
+                || mv.terrain.is_some()
+                || mv.pseudo_weather.is_some()
+                || mv.side_condition.is_some()
+            {
+                1.0
+            } else {
+                0.0
+            };
+            move_features[row + 46] = if !mv.boosts.is_empty()
+                || !mv.self_boosts.is_empty()
+                || !mv.self_boost_always.is_empty()
+            {
+                1.0
+            } else {
+                0.0
+            };
+            move_features[row + 47] = if !mv.secondaries.is_empty() { 1.0 } else { 0.0 };
+        }
+
+        let mut item_features = vec![0.0f32; (num_items + 1) * ITEM_STATIC_DIM];
+        for (i, it) in self.items.iter().enumerate() {
+            let row = (i + 1) * ITEM_STATIC_DIM;
+            item_features[row] = if it.is_mega_stone { 1.0 } else { 0.0 };
+            item_features[row + 1] = if it.is_berry { 1.0 } else { 0.0 };
+            item_features[row + 2] = (it.fling_power as f32 / 130.0).min(1.5);
+            item_features[row + 3] = if it.fling_status.is_some() || it.fling_flinch {
+                1.0
+            } else {
+                0.0
+            };
+            item_features[row + 4] = if it.ignore_klutz { 1.0 } else { 0.0 };
+        }
+
+        let mut ability_features = vec![0.0f32; (num_abilities + 1) * ABILITY_STATIC_DIM];
+        for (i, ab) in self.abilities.iter().enumerate() {
+            let row = (i + 1) * ABILITY_STATIC_DIM;
+            ability_features[row] = if ab.breakable { 1.0 } else { 0.0 };
+            ability_features[row + 1] = if ab.cant_suppress { 1.0 } else { 0.0 };
+            ability_features[row + 2] = if ab.no_trace { 1.0 } else { 0.0 };
+            ability_features[row + 3] = if ab.fail_skill_swap { 1.0 } else { 0.0 };
+        }
+
+        let mut type_chart = vec![1.0f32; NUM_TYPES * NUM_TYPES];
+        for atk in 0..NUM_TYPES {
+            for def in 0..NUM_TYPES {
+                type_chart[atk * NUM_TYPES + def] = match self.type_chart[atk][def] {
+                    0 => 0.0,
+                    1 => 0.5,
+                    4 => 2.0,
+                    _ => 1.0,
+                };
+            }
+        }
+
+        DexStaticFeatureTables {
+            num_species,
+            num_moves,
+            num_items,
+            num_abilities,
+            species_features,
+            move_features,
+            item_features,
+            ability_features,
+            type_chart,
+        }
+    }
+
     fn parse_stat_line(rest: &str, out: &mut [u8; 6]) {
         for chunk in rest.split('/') {
             let parts: Vec<&str> = chunk.split_whitespace().collect();
@@ -2006,5 +2183,67 @@ impl Dex {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_feature_tables_align_with_entity_ids_and_zero_pad_row_0() {
+        let json = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/pokax/data/formats/gen9championsbssregmd.json"
+        ))
+        .expect("reg M-D format json must exist");
+        let dex = Dex::from_json(&json).expect("valid dex json");
+        let t = dex.static_feature_tables();
+
+        assert_eq!(t.num_species, dex.species.len());
+        assert_eq!(t.num_moves, dex.moves.len());
+        assert_eq!(t.num_items, dex.items.len());
+        assert_eq!(t.num_abilities, dex.abilities.len());
+        assert_eq!(
+            t.species_features.len(),
+            (t.num_species + 1) * SPECIES_STATIC_DIM
+        );
+        assert_eq!(t.move_features.len(), (t.num_moves + 1) * MOVE_STATIC_DIM);
+        assert_eq!(t.item_features.len(), (t.num_items + 1) * ITEM_STATIC_DIM);
+        assert_eq!(
+            t.ability_features.len(),
+            (t.num_abilities + 1) * ABILITY_STATIC_DIM
+        );
+        assert_eq!(t.type_chart.len(), NUM_TYPES * NUM_TYPES);
+
+        // Row 0 (unknown / padding) must be strictly all zeros across every table.
+        assert!(t.species_features[..SPECIES_STATIC_DIM]
+            .iter()
+            .all(|&v| v == 0.0));
+        assert!(t.move_features[..MOVE_STATIC_DIM].iter().all(|&v| v == 0.0));
+        assert!(t.item_features[..ITEM_STATIC_DIM].iter().all(|&v| v == 0.0));
+        assert!(t.ability_features[..ABILITY_STATIC_DIM]
+            .iter()
+            .all(|&v| v == 0.0));
+
+        // Verify a concrete species (Charizard: Fire/Flying, can_mega=1, is_mega=0)
+        let chari_i = dex.species_idx("charizard").expect("charizard in reg M-D");
+        let chari_row = (chari_i + 1) * SPECIES_STATIC_DIM;
+        assert_eq!(
+            t.species_features[chari_row + 6 + TypeId::Fire as usize],
+            1.0
+        );
+        assert_eq!(
+            t.species_features[chari_row + 6 + TypeId::Flying as usize],
+            1.0
+        );
+        assert_eq!(t.species_features[chari_row + 25], 0.0); // is_mega
+        assert_eq!(t.species_features[chari_row + 26], 1.0); // can_mega
+
+        // Verify all floats are finite
+        assert!(t.species_features.iter().all(|v| v.is_finite()));
+        assert!(t.move_features.iter().all(|v| v.is_finite()));
+        assert!(t.item_features.iter().all(|v| v.is_finite()));
+        assert!(t.ability_features.iter().all(|v| v.is_finite()));
     }
 }

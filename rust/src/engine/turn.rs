@@ -233,6 +233,7 @@ impl BattleEngine {
         // Reset per-turn flags
         self.pending_instruct_side = None;
         self.round_used_this_turn = false;
+        self.queued_move_idx = [None, None];
         for side_state in &mut self.state.sides {
             side_state.quick_guard = false;
             side_state.wide_guard = false;
@@ -320,6 +321,14 @@ impl BattleEngine {
                         .unwrap_or_default();
                     if ab_id == "quickdraw" && !is_status_mv && self.rng.chance(3, 10) {
                         frac_prio = 1;
+                        if let Some(mid) = self.state.sides[side].active[0] {
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
+                                ability: "quickdraw".to_string(),
+                            });
+                        }
                     } else if ab_id == "stall" {
                         frac_prio = -1;
                     }
@@ -336,18 +345,21 @@ impl BattleEngine {
                         }
                     }
                     let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
-                    let chosen_mv_id: Option<&str> =
+                    let chosen_mv_idx: Option<usize> =
                         self.state.sides[side].active_mon(0).and_then(|p| {
                             if let Some(tt_idx) = p.two_turn_move_idx {
-                                Some(self.dex.moves[tt_idx].id.as_str())
+                                Some(tt_idx)
                             } else if p.must_recharge {
                                 None
                             } else {
                                 p.moves_slice()
                                     .get(move_slot as usize)
-                                    .map(|ms| self.dex.moves[ms.move_idx].id.as_str())
+                                    .map(|ms| ms.move_idx)
                             }
                         });
+                    self.queued_move_idx[side] = chosen_mv_idx;
+                    let chosen_mv_id: Option<&str> =
+                        chosen_mv_idx.map(|i| self.dex.moves[i].id.as_str());
                     // Showdown `battle-queue.js`: `beforeTurnCallback` (`order=5`: Counter / Mirror Coat)
                     // and `priorityChargeCallback` (`order=107`: Focus Punch / Beak Blast / Chilly Reception).
                     match chosen_mv_id {
@@ -445,6 +457,14 @@ impl BattleEngine {
                         .unwrap_or_default();
                     if ab_id == "quickdraw" && self.rng.chance(3, 10) {
                         frac_prio = 1;
+                        if let Some(mid) = self.state.sides[side].active[0] {
+                            self.emit_public(PkAIEvent::RevealAbility {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
+                                ability: "quickdraw".to_string(),
+                            });
+                        }
                     } else if ab_id == "stall" {
                         frac_prio = -1;
                     }
@@ -655,7 +675,8 @@ impl BattleEngine {
                     // If Encore landed earlier this turn (and wasn't cured by Mental Herb), redirect move!
                     if !eff_struggle {
                         if let Some(mon) = self.state.sides[item.side].active_mon(0) {
-                            if mon.encore_turns > 0 {
+                            // Champions `encore.onStart`: Mental Herb holders keep their chosen move.
+                            if mon.encore_turns > 0 && self.eff_item_id(mon) != "mentalherb" {
                                 if let Some(em_idx) = mon.encore_move_idx {
                                     if let Some(eslot) = mon
                                         .moves_slice()
@@ -1120,13 +1141,15 @@ impl BattleEngine {
         if mon.has_type(TypeId::Flying) {
             return false;
         }
-        if matches!(self.eff_ability_id(mon), "levitate" | "eelevate") {
+        // Showdown `Pokemon.isGrounded`: `hasAbility` & `ignoringItem` check `isActive` (so benched
+        // Future Sight casters with Levitate / Air Balloon count as grounded for Psychic Terrain!).
+        if mon.is_active && matches!(self.eff_ability_id(mon), "levitate" | "eelevate") {
             return false;
         }
         if mon.magnet_rise_turns > 0 {
             return false;
         }
-        if self.eff_item_id(mon) == "airballoon" {
+        if mon.is_active && self.eff_item_id(mon) == "airballoon" {
             return false;
         }
         true

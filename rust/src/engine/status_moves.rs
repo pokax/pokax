@@ -5,7 +5,8 @@ use crate::pkai::{ItemState, PkAIEvent, PokeType, Slot, TargetRef};
 use crate::state::{Status, Terrain, Weather};
 
 use super::{
-    apply_boost, modify_frac, pk_boosts, pk_mon, pk_side, pk_status, poke_round_4096, BattleEngine,
+    apply_boost, modify_frac, pk_boosts, pk_mon, pk_side, pk_status, pk_type, poke_round_4096,
+    BattleEngine,
 };
 
 impl BattleEngine {
@@ -14,20 +15,23 @@ impl BattleEngine {
         side: usize,
         mon_id: u8,
         mv: &MoveData,
+        bounced: bool,
     ) -> (bool, bool) {
         let opp = 1 - side;
-        self.emit_public(PkAIEvent::Move {
-            side: pk_side(side),
-            slot: Slot::A,
-            mon_id: pk_mon(mon_id),
-            move_id: mv.id.clone(),
-            targets: vec![TargetRef {
+        if !bounced {
+            self.emit_public(PkAIEvent::Move {
                 side: pk_side(side),
                 slot: Slot::A,
-            }],
-            spread: false,
-            failed: false,
-        });
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+        }
 
         // Special M2.4 self/field/team status moves
         match mv.id.as_str() {
@@ -175,6 +179,16 @@ impl BattleEngine {
                 if !has_bench || has_sub || hp <= cost {
                     return (false, false);
                 }
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    volatile: "substitute".to_string(),
+                    active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
                 self.apply_direct_damage(side, cost, "shedtail", false, 0);
                 let had_pt = {
                     let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -446,6 +460,13 @@ impl BattleEngine {
                 m.types = [first_type, first_type];
                 m.has_second_type = false;
                 m.added_type = None;
+                self.emit_public(PkAIEvent::TypeChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    types: vec![pk_type(first_type)],
+                    added: false,
+                });
                 return (true, false);
             }
             "batonpass" => {
@@ -467,21 +488,22 @@ impl BattleEngine {
                 return (true, true);
             }
             "stuffcheeks" => {
-                if !self.apply_stat_boost(side, 1, 2, false) {
-                    return (false, false);
-                }
+                // Exact Showdown `stuffcheeks`: eats berry first (`eatItem(true)`), then attempts +2 Def.
+                // Even if Def is already +6, berry is consumed and move returns `NOT_FAIL` (`true`).
                 let bidx = self.consume_held_item(side, mon_id);
-                if let Some(idx) = bidx {
-                    let bname = self.dex.items[idx].id.clone();
-                    self.emit_public(PkAIEvent::RevealItem {
-                        side: pk_side(side),
-                        slot: Slot::A,
-                        mon_id: pk_mon(mon_id),
-                        item: bname,
-                        state: ItemState::Consumed,
-                    });
-                    self.apply_berry_eat_effect(side, idx, false);
-                }
+                let Some(idx) = bidx else {
+                    return (false, false);
+                };
+                let bname = self.dex.items[idx].id.clone();
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: bname,
+                    state: ItemState::Consumed,
+                });
+                self.apply_berry_eat_effect(side, idx, false);
+                let _ = self.apply_stat_boost(side, 1, 2, false);
                 return (true, false);
             }
             "recycle" => {
@@ -649,7 +671,7 @@ impl BattleEngine {
                     m.hp,
                     m.max_hp,
                     m.status,
-                    m.ability_id(&self.dex).to_string(),
+                    self.eff_ability_id(m).to_string(),
                     self.is_grounded(m),
                 )
             };
@@ -658,17 +680,26 @@ impl BattleEngine {
                     .active_mon(0)
                     .is_some_and(|am| !am.fainted && am.uproar_turns > 0)
             });
+            let ab_blocks_rest = matches!(
+                ab.as_str(),
+                "insomnia" | "vitalspirit" | "purifyingsalt" | "sweetveil" | "comatose"
+            ) || (ab == "leafguard"
+                && self.effective_weather() == Weather::Sun);
             let rest_blocked = hp >= max_hp
                 || cur_status == Status::Slp
                 || uproar_active
-                || matches!(
-                    ab.as_str(),
-                    "insomnia" | "vitalspirit" | "purifyingsalt" | "sweetveil" | "comatose"
-                )
-                || (ab == "leafguard" && self.effective_weather() == Weather::Sun)
+                || ab_blocks_rest
                 || (matches!(self.state.field.terrain, Terrain::Electric | Terrain::Misty)
                     && grounded);
             if rest_blocked {
+                if ab_blocks_rest && hp < max_hp && cur_status != Status::Slp && !uproar_active {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
+                }
                 return (false, false);
             }
             // Exact Showdown `rest.onHit`: calls `setStatus("slp")` (which invokes `slp.onStart`
@@ -1087,7 +1118,16 @@ impl BattleEngine {
                     self.eff_ability_id(&self.state.sides[side].pokemon[atk_id as usize]),
                     "moldbreaker" | "teravolt" | "turboblaze"
                 );
-                if om.taunt_turns > 0 || (!mold_breaker && self.eff_ability_id(om) == "aromaveil") {
+                if om.taunt_turns > 0 {
+                    return (false, false);
+                }
+                if !mold_breaker && self.eff_ability_id(om) == "aromaveil" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "aromaveil".to_string(),
+                    });
                     return (false, false);
                 }
                 let opp_active_turns = self.state.sides[opp].pokemon[opp_id as usize].active_turns;
@@ -1240,23 +1280,35 @@ impl BattleEngine {
                 return (lowered || heal_amt > 0, false);
             }
             "yawn" => {
-                let om = &self.state.sides[opp].pokemon[opp_id as usize];
-                let ab = self.eff_ability_id(om);
-                let slp_immune = om.status != Status::None
-                    || om.yawn_turns > 0
-                    || matches!(
-                        ab,
+                let (already_bad, ab_blocks_yawn, ab_name, other_blocked) = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    let ab = self.eff_ability_id(om).to_string();
+                    let ab_blk = matches!(
+                        ab.as_str(),
                         "insomnia" | "vitalspirit" | "sweetveil" | "purifyingsalt"
+                    ) || (ab == "flowerveil" && om.has_type(TypeId::Grass))
+                        || (ab == "shieldsdown"
+                            && !om.transformed
+                            && self.dex.species[om.species_idx].id == "miniormeteor")
+                        || (ab == "leafguard" && self.effective_weather() == Weather::Sun);
+                    (
+                        om.status != Status::None || om.yawn_turns > 0,
+                        ab_blk,
+                        ab,
+                        (matches!(self.state.field.terrain, Terrain::Electric | Terrain::Misty)
+                            && self.is_grounded(om))
+                            || (self.state.sides[opp].safeguard > 0 && atk_ab != "infiltrator"),
                     )
-                    || (ab == "flowerveil" && om.has_type(TypeId::Grass))
-                    || (ab == "shieldsdown"
-                        && !om.transformed
-                        && self.dex.species[om.species_idx].id == "miniormeteor")
-                    || (ab == "leafguard" && self.effective_weather() == Weather::Sun)
-                    || (matches!(self.state.field.terrain, Terrain::Electric | Terrain::Misty)
-                        && self.is_grounded(om))
-                    || (self.state.sides[opp].safeguard > 0 && atk_ab != "infiltrator");
-                if slp_immune {
+                };
+                if already_bad || ab_blocks_yawn || other_blocked {
+                    if !already_bad && ab_blocks_yawn {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(opp),
+                            slot: Slot::A,
+                            mon_id: pk_mon(opp_id),
+                            ability: ab_name,
+                        });
+                    }
                     return (false, false);
                 }
                 self.state.sides[opp].pokemon[opp_id as usize].yawn_turns = 2;
@@ -1321,9 +1373,15 @@ impl BattleEngine {
                 return (any, false);
             }
             "trick" | "switcheroo" => {
-                if self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex)
+                if self.eff_ability_id(&self.state.sides[opp].pokemon[opp_id as usize])
                     == "stickyhold"
                 {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "stickyhold".to_string(),
+                    });
                     return (false, false);
                 }
                 let a_has = !self.state.sides[side].pokemon[atk_id as usize]
@@ -1457,12 +1515,21 @@ impl BattleEngine {
             }
             "encore" => {
                 let om = &self.state.sides[opp].pokemon[opp_id as usize];
-                if om.encore_turns > 0 || om.ability_id(&self.dex) == "aromaveil" {
+                if om.encore_turns > 0 {
                     return (false, false);
                 }
                 let Some(last_idx) = om.last_move_idx else {
                     return (false, false);
                 };
+                if self.eff_ability_id(om) == "aromaveil" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "aromaveil".to_string(),
+                    });
+                    return (false, false);
+                }
                 if self.dex.moves[last_idx].fail_encore {
                     return (false, false);
                 }
@@ -1487,8 +1554,8 @@ impl BattleEngine {
                     duration: None,
                     sub_hp: None,
                 });
-                // Exact Showdown `encore.onStart`: `queue.changeAction` calls `resolveAction`,
-                // re-rolling `onFractionalPriority` (`Quick Draw` / `Quick Claw`) when foe still has a queued move!
+                // Exact Showdown Champions `encore.onStart` (`mods/champions/moves.js:331`):
+                // `queue.changeAction` (and Quick Draw/Quick Claw re-roll) skips `Mental Herb` holders!
                 if has_remaining_move {
                     let (opp_ab, opp_item) = {
                         let o = &self.state.sides[opp].pokemon[opp_id as usize];
@@ -1497,26 +1564,51 @@ impl BattleEngine {
                             self.eff_item_id(o).to_string(),
                         )
                     };
-                    let encored_is_status =
-                        self.dex.moves[last_idx].category == crate::dex::MoveCategory::Status;
-                    let mut proc_qd = false;
-                    if opp_ab == "quickdraw" && !encored_is_status {
-                        proc_qd = self.rng.chance(3, 10);
-                    }
-                    if !proc_qd && opp_item == "quickclaw" {
-                        let _ = self.rng.chance(1, 5);
+                    if opp_item != "mentalherb" && self.queued_move_idx[opp] != Some(last_idx) {
+                        let encored_is_status =
+                            self.dex.moves[last_idx].category == crate::dex::MoveCategory::Status;
+                        let mut proc_qd = false;
+                        if opp_ab == "quickdraw" && !encored_is_status {
+                            proc_qd = self.rng.chance(3, 10);
+                            if proc_qd {
+                                self.emit_public(PkAIEvent::RevealAbility {
+                                    side: pk_side(opp),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(opp_id),
+                                    ability: "quickdraw".to_string(),
+                                });
+                            }
+                        }
+                        if !proc_qd && opp_item == "quickclaw" && self.rng.chance(1, 5) {
+                            self.emit_public(PkAIEvent::RevealItem {
+                                side: pk_side(opp),
+                                slot: Slot::A,
+                                mon_id: pk_mon(opp_id),
+                                item: "quickclaw".to_string(),
+                                state: ItemState::Held,
+                            });
+                        }
                     }
                 }
                 return (true, false);
             }
             "disable" => {
                 let om = &self.state.sides[opp].pokemon[opp_id as usize];
-                if om.disable_turns > 0 || om.ability_id(&self.dex) == "aromaveil" {
+                if om.disable_turns > 0 {
                     return (false, false);
                 }
                 let Some(last_idx) = om.last_move_idx else {
                     return (false, false);
                 };
+                if self.eff_ability_id(om) == "aromaveil" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "aromaveil".to_string(),
+                    });
+                    return (false, false);
+                }
                 if self.dex.moves[last_idx].id == "struggle" {
                     return (false, false);
                 }
@@ -1544,7 +1636,7 @@ impl BattleEngine {
                 return (true, false);
             }
             "attract" => {
-                let ok = {
+                let (opp_g_ok, already_attr, block_ab) = {
                     let am = &self.state.sides[side].pokemon[atk_id as usize];
                     let om = &self.state.sides[opp].pokemon[opp_id as usize];
                     let opp_g = matches!(
@@ -1552,11 +1644,24 @@ impl BattleEngine {
                         (crate::pkai::Gender::Male, crate::pkai::Gender::Female)
                             | (crate::pkai::Gender::Female, crate::pkai::Gender::Male)
                     );
-                    opp_g
-                        && !om.attracted
-                        && !matches!(self.eff_ability_id(om), "oblivious" | "aromaveil")
+                    let ab = self.eff_ability_id(om);
+                    let blk = if matches!(ab, "oblivious" | "aromaveil") {
+                        Some(ab.to_string())
+                    } else {
+                        None
+                    };
+                    (opp_g, om.attracted, blk)
                 };
-                if !ok {
+                if !opp_g_ok || already_attr {
+                    return (false, false);
+                }
+                if let Some(ab) = block_ab {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: ab,
+                    });
                     return (false, false);
                 }
                 self.state.sides[opp].pokemon[opp_id as usize].attracted = true;
@@ -1611,6 +1716,13 @@ impl BattleEngine {
                 am.types = [chosen, chosen];
                 am.has_second_type = false;
                 am.added_type = None;
+                self.emit_public(PkAIEvent::TypeChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    types: vec![pk_type(chosen)],
+                    added: false,
+                });
                 return (true, false);
             }
             "corrosivegas" => {
@@ -1661,8 +1773,25 @@ impl BattleEngine {
                 let Some(ab_idx) = new_ab else {
                     return (false, false);
                 };
+                let old_ab = self.state.sides[side].pokemon[atk_id as usize]
+                    .ability_idx
+                    .map(|i| self.dex.abilities[i].id.clone());
+                let new_ab_name = self.dex.abilities[ab_idx].id.clone();
                 self.state.sides[side].pokemon[atk_id as usize].ability_idx = Some(ab_idx);
                 self.state.sides[side].pokemon[atk_id as usize].protean_used = false;
+                self.emit_public(PkAIEvent::AbilityChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    ability: new_ab_name.clone(),
+                    old_ability: old_ab,
+                });
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    ability: new_ab_name,
+                });
                 self.trigger_switch_in_ability(side);
                 return (true, false);
             }
@@ -1688,8 +1817,26 @@ impl BattleEngine {
                 let Some(ab_idx) = new_ab else {
                     return (false, false);
                 };
+                let old_ab = self.state.sides[opp].pokemon[opp_id as usize]
+                    .ability_idx
+                    .map(|i| self.dex.abilities[i].id.clone());
+                let new_ab_name = self.dex.abilities[ab_idx].id.clone();
+                self.break_illusion_if_active(opp, opp_id);
                 self.state.sides[opp].pokemon[opp_id as usize].ability_idx = Some(ab_idx);
                 self.state.sides[opp].pokemon[opp_id as usize].protean_used = false;
+                self.emit_public(PkAIEvent::AbilityChange {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    ability: new_ab_name.clone(),
+                    old_ability: old_ab,
+                });
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    ability: new_ab_name,
+                });
                 self.trigger_switch_in_ability(opp);
                 return (true, false);
             }
@@ -1706,7 +1853,18 @@ impl BattleEngine {
                     return (false, false);
                 }
                 if let Some(sidx) = self.dex.ability_idx("simple") {
+                    let old_ab = self.state.sides[opp].pokemon[opp_id as usize]
+                        .ability_idx
+                        .map(|i| self.dex.abilities[i].id.clone());
+                    self.break_illusion_if_active(opp, opp_id);
                     self.state.sides[opp].pokemon[opp_id as usize].ability_idx = Some(sidx);
+                    self.emit_public(PkAIEvent::AbilityChange {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "simple".to_string(),
+                        old_ability: old_ab,
+                    });
                     return (true, false);
                 }
                 return (false, false);
@@ -1727,11 +1885,36 @@ impl BattleEngine {
                     return (false, false);
                 }
                 if let Some(iidx) = self.dex.ability_idx("insomnia") {
-                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
-                    om.ability_idx = Some(iidx);
-                    if om.status == Status::Slp {
-                        om.status = Status::None;
-                        om.status_turns = 0;
+                    let old_ab = self.state.sides[opp].pokemon[opp_id as usize]
+                        .ability_idx
+                        .map(|i| self.dex.abilities[i].id.clone());
+                    self.break_illusion_if_active(opp, opp_id);
+                    let cured_slp = {
+                        let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                        om.ability_idx = Some(iidx);
+                        if om.status == Status::Slp {
+                            om.status = Status::None;
+                            om.status_turns = 0;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    self.emit_public(PkAIEvent::AbilityChange {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "insomnia".to_string(),
+                        old_ability: old_ab,
+                    });
+                    if cured_slp {
+                        self.emit_public(PkAIEvent::CureStatus {
+                            side: pk_side(opp),
+                            slot: Slot::A,
+                            mon_id: pk_mon(opp_id),
+                            status: pk_status("slp"),
+                            source: "insomnia".to_string(),
+                        });
                     }
                     return (true, false);
                 }
@@ -1749,6 +1932,7 @@ impl BattleEngine {
                 if !ok {
                     return (false, false);
                 }
+                self.break_illusion_if_active(opp, opp_id);
                 self.state.sides[opp].pokemon[opp_id as usize].gastro_acid = true;
                 return (true, false);
             }
@@ -1769,6 +1953,13 @@ impl BattleEngine {
                     return (false, false);
                 }
                 om.added_type = Some(t);
+                self.emit_public(PkAIEvent::TypeChange {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    types: vec![pk_type(t)],
+                    added: true,
+                });
                 return (true, false);
             }
             "reflecttype" => {
@@ -1779,16 +1970,29 @@ impl BattleEngine {
                 if ot[0] == TypeId::Typeless && !o2 && oa.is_none() {
                     return (false, false);
                 }
-                let am = &mut self.state.sides[side].pokemon[atk_id as usize];
-                if ot[0] == TypeId::Typeless && !o2 {
-                    am.types = [TypeId::Normal, TypeId::Normal];
-                    am.has_second_type = false;
-                    am.added_type = oa;
+                let (new_types, new_has_second) = if ot[0] == TypeId::Typeless && !o2 {
+                    ([TypeId::Normal, TypeId::Normal], false)
                 } else {
-                    am.types = ot;
-                    am.has_second_type = o2;
-                    am.added_type = oa;
+                    (ot, o2)
+                };
+                let am = &mut self.state.sides[side].pokemon[atk_id as usize];
+                am.types = new_types;
+                am.has_second_type = new_has_second;
+                am.added_type = oa;
+                let mut ev_types = vec![pk_type(new_types[0])];
+                if new_has_second {
+                    ev_types.push(pk_type(new_types[1]));
                 }
+                if let Some(at) = oa {
+                    ev_types.push(pk_type(at));
+                }
+                self.emit_public(PkAIEvent::TypeChange {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    types: ev_types,
+                    added: false,
+                });
                 return (true, false);
             }
             "electrify" => {
@@ -1834,6 +2038,22 @@ impl BattleEngine {
                 self.state.sides[side].pokemon[atk_id as usize].boosts[3] = o3;
                 self.state.sides[opp].pokemon[opp_id as usize].boosts[1] = a1;
                 self.state.sides[opp].pokemon[opp_id as usize].boosts[3] = a3;
+                let a_boosts = self.state.sides[side].pokemon[atk_id as usize].boosts;
+                let o_boosts = self.state.sides[opp].pokemon[opp_id as usize].boosts;
+                self.emit_public(PkAIEvent::SetBoosts {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    boosts: pk_boosts(a_boosts),
+                    source: "guardswap".to_string(),
+                });
+                self.emit_public(PkAIEvent::SetBoosts {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    boosts: pk_boosts(o_boosts),
+                    source: "guardswap".to_string(),
+                });
                 return (true, false);
             }
             "powerswap" => {
@@ -1845,6 +2065,22 @@ impl BattleEngine {
                 self.state.sides[side].pokemon[atk_id as usize].boosts[2] = o2;
                 self.state.sides[opp].pokemon[opp_id as usize].boosts[0] = a0;
                 self.state.sides[opp].pokemon[opp_id as usize].boosts[2] = a2;
+                let a_boosts = self.state.sides[side].pokemon[atk_id as usize].boosts;
+                let o_boosts = self.state.sides[opp].pokemon[opp_id as usize].boosts;
+                self.emit_public(PkAIEvent::SetBoosts {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    boosts: pk_boosts(a_boosts),
+                    source: "powerswap".to_string(),
+                });
+                self.emit_public(PkAIEvent::SetBoosts {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    boosts: pk_boosts(o_boosts),
+                    source: "powerswap".to_string(),
+                });
                 return (true, false);
             }
             "speedswap" => {
@@ -1890,29 +2126,53 @@ impl BattleEngine {
                 return (true, false);
             }
             "spite" => {
-                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
-                let Some(last_idx) = om.last_move_idx else {
-                    return (false, false);
-                };
-                if let Some(ms) = om
-                    .moves_slice_mut()
-                    .iter_mut()
-                    .find(|ms| ms.move_idx == last_idx)
-                {
-                    if ms.pp == 0 {
+                let pp_ded = {
+                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                    let Some(last_idx) = om.last_move_idx else {
                         return (false, false);
+                    };
+                    if let Some(ms) = om
+                        .moves_slice_mut()
+                        .iter_mut()
+                        .find(|ms| ms.move_idx == last_idx)
+                    {
+                        if ms.pp == 0 {
+                            return (false, false);
+                        }
+                        let old = ms.pp;
+                        ms.pp = ms.pp.saturating_sub(4);
+                        Some((self.dex.moves[last_idx].id.clone(), (old - ms.pp) as i8))
+                    } else {
+                        None
                     }
-                    ms.pp = ms.pp.saturating_sub(4);
+                };
+                if let Some((mv_id, ded)) = pp_ded {
+                    self.emit_public(PkAIEvent::PpChange {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        move_id: mv_id,
+                        delta: -ded,
+                    });
                     return (true, false);
                 }
                 return (false, false);
             }
             "torment" => {
-                let blocked = {
+                let (already_t, aroma) = {
                     let om = &self.state.sides[opp].pokemon[opp_id as usize];
-                    om.torment || self.eff_ability_id(om) == "aromaveil"
+                    (om.torment, self.eff_ability_id(om) == "aromaveil")
                 };
-                if blocked {
+                if already_t {
+                    return (false, false);
+                }
+                if aroma {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        ability: "aromaveil".to_string(),
+                    });
                     return (false, false);
                 }
                 self.state.sides[opp].pokemon[opp_id as usize].torment = true;

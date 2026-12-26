@@ -118,6 +118,21 @@ pub(super) fn pk_type(t: TypeId) -> PokeType {
     PokeType::from_showdown_id(t.as_str()).unwrap_or(PokeType::Normal)
 }
 
+/// Exact Showdown `Pokemon.getMoveTargets` `pressureTargets` rule:
+/// `mustpressure` moves (`Spikes`, `Stealth Rock`, `Toxic Spikes`, `Imprison`, `Snatch`)
+/// always trigger `Pressure` against opposing active Pokémon; other moves trigger `Pressure`
+/// only when their target class includes opposing Pokémon (`all` / foe-targeting classes).
+#[inline]
+pub(crate) fn move_triggers_pressure(move_id: &str, target: &str) -> bool {
+    matches!(
+        move_id,
+        "spikes" | "stealthrock" | "toxicspikes" | "imprison" | "snatch"
+    ) || matches!(
+        target,
+        "normal" | "any" | "randomNormal" | "scripted" | "allAdjacent" | "allAdjacentFoes" | "all"
+    )
+}
+
 /// Exact Showdown 4096-scale pokeround (`Battle.modify`).
 #[inline]
 pub fn poke_round_4096(value: u32, modifier_4096: u32) -> u32 {
@@ -172,6 +187,9 @@ pub struct BattleEngine {
     /// Cached per-side action speed mirroring Showdown's `pokemon.speed` (updated only at
     /// `switchIn` pre-hazards, `commitChoices`, `battle.js:2444` before `move`, and `residual`).
     pub(super) cached_speed: [i32; 2],
+    /// Currently queued move index per side for the active turn (used by `Encore` to check whether
+    /// `queue.changeAction` must re-roll `Quick Draw` / `Quick Claw`).
+    pub(super) queued_move_idx: [Option<usize>; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -303,6 +321,7 @@ impl BattleEngine {
             pending_instruct_side: None,
             round_used_this_turn: false,
             cached_speed: [0, 0],
+            queued_move_idx: [None, None],
         };
         engine.emit_initial_events();
         Ok(engine)
@@ -373,38 +392,77 @@ impl BattleEngine {
         self.event_bufs[viewer_idx].push(ev);
     }
 
+    #[inline]
+    fn active_illusion_pair(&self, side: usize) -> Option<(MonId, MonId)> {
+        let aid = self.state.sides[side].active[0]?;
+        let fake = self.state.sides[side].pokemon[aid as usize].illusion_mon_id?;
+        Some((pk_mon(aid), pk_mon(fake)))
+    }
+
+    #[inline]
+    fn apply_illusion_mask(&self, ev: &mut PkAIEvent, viewer: Viewer) {
+        if viewer == Viewer::Omniscient {
+            return;
+        }
+        let vs = viewer.side();
+        if vs != Some(Side::P1) {
+            if let Some((t, f)) = self.active_illusion_pair(0) {
+                ev.remap_active_illusion(Side::P1, t, f);
+            }
+        }
+        if vs != Some(Side::P2) {
+            if let Some((t, f)) = self.active_illusion_pair(1) {
+                ev.remap_active_illusion(Side::P2, t, f);
+            }
+        }
+    }
+
     pub(super) fn emit_public(&mut self, ev: PkAIEvent) {
         let hp_rounding = self.config.hp_rounding();
         let ots = self.config.open_team_sheets;
+        let ill0 = self.active_illusion_pair(0);
+        let ill1 = self.active_illusion_pair(1);
         if self.emit_mode == EmitMode::Headless {
-            // Fast path: deliver directly to P1/P2 trackers with zero clones for viewer-invariant events.
-            match &ev {
-                PkAIEvent::Switch { side, .. }
-                | PkAIEvent::Replace { side, .. }
-                | PkAIEvent::Damage { side, .. }
-                | PkAIEvent::Heal { side, .. } => {
-                    let owner = side.as_usize();
-                    let opp = 1 - owner;
-                    self.trackers[owner].feed(&ev, &self.dex);
-                    let opp_viewer = if opp == 0 { Viewer::P1 } else { Viewer::P2 };
-                    if let Some(masked) = filter_event_for_viewer(&ev, opp_viewer, hp_rounding, ots)
-                    {
-                        self.trackers[opp].feed(&masked, &self.dex);
-                    }
-                }
-                PkAIEvent::StartBattle { .. }
-                | PkAIEvent::TeamPreview { .. }
-                | PkAIEvent::Choice { .. }
-                | PkAIEvent::Request { .. } => {
-                    for (vi, v) in [Viewer::P1, Viewer::P2].into_iter().enumerate() {
-                        if let Some(filtered) = filter_event_for_viewer(&ev, v, hp_rounding, ots) {
-                            self.trackers[vi].feed(&filtered, &self.dex);
+            if ill0.is_none() && ill1.is_none() {
+                // Fast path: deliver directly to P1/P2 trackers with zero clones for viewer-invariant events.
+                match &ev {
+                    PkAIEvent::Switch { side, .. }
+                    | PkAIEvent::Replace { side, .. }
+                    | PkAIEvent::Damage { side, .. }
+                    | PkAIEvent::Heal { side, .. } => {
+                        let owner = side.as_usize();
+                        let opp = 1 - owner;
+                        self.trackers[owner].feed(&ev, &self.dex);
+                        let opp_viewer = if opp == 0 { Viewer::P1 } else { Viewer::P2 };
+                        if let Some(masked) =
+                            filter_event_for_viewer(&ev, opp_viewer, hp_rounding, ots)
+                        {
+                            self.trackers[opp].feed(&masked, &self.dex);
                         }
                     }
+                    PkAIEvent::StartBattle { .. }
+                    | PkAIEvent::TeamPreview { .. }
+                    | PkAIEvent::Choice { .. }
+                    | PkAIEvent::Request { .. } => {
+                        for (vi, v) in [Viewer::P1, Viewer::P2].into_iter().enumerate() {
+                            if let Some(filtered) =
+                                filter_event_for_viewer(&ev, v, hp_rounding, ots)
+                            {
+                                self.trackers[vi].feed(&filtered, &self.dex);
+                            }
+                        }
+                    }
+                    _ => {
+                        self.trackers[0].feed(&ev, &self.dex);
+                        self.trackers[1].feed(&ev, &self.dex);
+                    }
                 }
-                _ => {
-                    self.trackers[0].feed(&ev, &self.dex);
-                    self.trackers[1].feed(&ev, &self.dex);
+                return;
+            }
+            for (vi, v) in [Viewer::P1, Viewer::P2].into_iter().enumerate() {
+                if let Some(mut filtered) = filter_event_for_viewer(&ev, v, hp_rounding, ots) {
+                    self.apply_illusion_mask(&mut filtered, v);
+                    self.trackers[vi].feed(&filtered, &self.dex);
                 }
             }
             return;
@@ -416,7 +474,8 @@ impl BattleEngine {
             Viewer::Omniscient,
         ];
         for (vi, v) in viewers.iter().enumerate() {
-            if let Some(filtered) = filter_event_for_viewer(&ev, *v, hp_rounding, ots) {
+            if let Some(mut filtered) = filter_event_for_viewer(&ev, *v, hp_rounding, ots) {
+                self.apply_illusion_mask(&mut filtered, *v);
                 self.emit_to(vi, filtered);
             }
         }
@@ -432,12 +491,14 @@ impl BattleEngine {
                 self.config.open_team_sheets,
                 spec.clone(),
                 [p0, p1],
+                &self.dex,
             );
             self.trackers[1].init_headless_battle(
                 self.config.shape,
                 self.config.open_team_sheets,
                 spec,
                 [p0, p1],
+                &self.dex,
             );
             self.emit_requests();
             return;
@@ -847,9 +908,9 @@ impl BattleEngine {
             for p in &self.state.sides[side].pokemon {
                 if (p.mon_id as usize) < 6
                     && self.trackers[side].sides[0].mons[p.mon_id as usize].known_stats
-                        != Some(p.stats)
+                        != Some(p.base_stats)
                 {
-                    own_stats.push((pk_mon(p.mon_id), p.stats));
+                    own_stats.push((pk_mon(p.mon_id), p.base_stats));
                 }
             }
             let slot_requests = if self.state.phase == Phase::TeamPreview {
@@ -868,6 +929,22 @@ impl BattleEngine {
                     ..Default::default()
                 }]
             };
+            let mut own_move_pp = Vec::new();
+            if self.state.phase == Phase::Turn {
+                if let Some(aid) = self.state.sides[side].active[0] {
+                    let p = &self.state.sides[side].pokemon[aid as usize];
+                    if !p.fainted {
+                        let mpp: Vec<(String, u8)> = p
+                            .moves_slice()
+                            .iter()
+                            .map(|ms| (self.dex.moves[ms.move_idx].id.clone(), ms.pp))
+                            .collect();
+                        if !mpp.is_empty() {
+                            own_move_pp.push((pk_mon(aid), mpp));
+                        }
+                    }
+                }
+            }
             let req = PkAIEvent::Request {
                 turn: self.state.field.turn,
                 phase: self.state.phase,
@@ -881,7 +958,7 @@ impl BattleEngine {
                 brought_mon_ids,
                 legal_actions: self.legal_pkai_actions(side),
                 own_stats,
-                own_move_pp: Vec::new(),
+                own_move_pp,
             };
             self.emit_to(side, req.clone());
             self.emit_to(3, req);

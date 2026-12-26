@@ -52,8 +52,20 @@ impl BattleEngine {
             }
         }
         if !fainted && ab == "cheekpouch" {
-            let heal = (max_hp / 3).max(1);
-            self.heal_mon(side, heal, "cheekpouch");
+            let needs_heal = {
+                let m = &self.state.sides[side].pokemon[mon_id as usize];
+                m.hp < m.max_hp && m.heal_block_turns == 0
+            };
+            if needs_heal {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    ability: "cheekpouch".to_string(),
+                });
+                let heal = (max_hp / 3).max(1);
+                self.heal_mon(side, heal, "cheekpouch");
+            }
         }
     }
 

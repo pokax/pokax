@@ -13,7 +13,7 @@ impl BattleEngine {
     pub(super) fn trigger_switch_out_abilities(&mut self, side: usize) {
         let mut private_cure: Option<(u8, String)> = None;
         let mut private_heal: Option<(u8, u16, u16)> = None;
-        if let Some(cur) = self.state.sides[side].active_mon_mut(0) {
+        let hero_forme_mon = if let Some(cur) = self.state.sides[side].active_mon_mut(0) {
             let ab = cur.ability_id(&self.dex).to_string();
             let mid = cur.mon_id;
             if ab == "naturalcure" && cur.status != Status::None {
@@ -28,6 +28,7 @@ impl BattleEngine {
                 private_heal = Some((mid, cur.hp, cur.max_hp));
             }
             // Zero to Hero (Palafin -> Palafin-Hero permanent forme change on first switch-out!)
+            let mut emit_hero_forme = None;
             if ab == "zerotohero"
                 && !cur.hero_transformed
                 && self.dex.species[cur.base_species_idx].base_species == "palafin"
@@ -47,10 +48,24 @@ impl BattleEngine {
                     cur.has_second_type = sp.has_second_type;
                     cur.stats[1..6].copy_from_slice(&new_stats[1..6]);
                     cur.orig_stats[1..6].copy_from_slice(&new_stats[1..6]);
+                    cur.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
                     cur.hero_transformed = true;
                     cur.hero_message_displayed = false;
+                    emit_hero_forme = Some(mid);
                 }
             }
+            emit_hero_forme
+        } else {
+            None
+        };
+        if let Some(mid) = hero_forme_mon {
+            self.emit_public(PkAIEvent::FormeChange {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mid),
+                new_species: "palafinhero".to_string(),
+                permanent: true,
+            });
         }
         // Bench Regenerator / Natural Cure updates are private to `side` (matching Showdown `|request|`)
         if let Some((mid, old_st)) = private_cure {
@@ -133,6 +148,7 @@ impl BattleEngine {
                     );
                     prev.species_idx = base_idx;
                     prev.stats[1..6].copy_from_slice(&new_stats[1..6]);
+                    prev.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
                 }
                 // Restore base species types on switch-out (reverts Protean / Libero / Soak / Magic Powder / Color Change / Mimicry)
                 let sp = &self.dex.species[prev.species_idx];
@@ -141,13 +157,34 @@ impl BattleEngine {
                 prev.added_type = None;
                 // Trapping moves, Attract, Syrup Bomb, and Octolock release foe on switch-out
                 // (Note: `lockon` volatile persists on foe until duration expires, bound to `lock_on_target`!)
-                if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
-                    opp_mon.trapped_by_move = false;
-                    opp_mon.partially_trapped_turns = 0;
-                    opp_mon.partially_trapped_band = false;
-                    opp_mon.attracted = false;
-                    opp_mon.syrup_bomb_turns = 0;
-                    opp_mon.octolock = false;
+                let released_opp_pt =
+                    if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
+                        let was_pt = opp_mon.partially_trapped_turns > 0;
+                        opp_mon.trapped_by_move = false;
+                        opp_mon.partially_trapped_turns = 0;
+                        opp_mon.partially_trapped_band = false;
+                        opp_mon.attracted = false;
+                        opp_mon.syrup_bomb_turns = 0;
+                        opp_mon.octolock = false;
+                        if was_pt {
+                            self.state.sides[1 - side].active[0]
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                if let Some(opp_id) = released_opp_pt {
+                    self.emit_public(PkAIEvent::Volatile {
+                        side: pk_side(1 - side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        volatile: "partiallytrapped".to_string(),
+                        active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
+                    });
                 }
             }
         }
@@ -434,45 +471,67 @@ impl BattleEngine {
 
         match ab.as_str() {
             "intimidate" => {
-                self.emit_public(PkAIEvent::RevealAbility {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    ability: ab,
-                });
+                // Exact Showdown `intimidate.onStart`: only activates & announces if foe has an
+                // unfainted active Pokémon (does not announce when pivoting after KO!).
                 if let Some(oid) = self.state.sides[opp].active[0] {
-                    let opp_ab = self.state.sides[opp].pokemon[oid as usize]
-                        .ability_id(&self.dex)
-                        .to_string();
-                    let opp_sub = self.state.sides[opp].pokemon[oid as usize].substitute_hp > 0;
-                    if !opp_sub {
-                        if opp_ab == "guarddog" {
-                            self.apply_stat_boost(opp, 0, 1, false);
-                        } else if matches!(
-                            opp_ab.as_str(),
-                            "oblivious" | "owntempo" | "innerfocus" | "scrappy"
-                        ) {
-                            // Immune to Intimidate in Gen 8+/Champions!
-                        } else {
-                            let lowered = self.apply_stat_boost(opp, 0, -1, true);
-                            if lowered {
-                                if opp_ab == "rattled" {
-                                    self.apply_stat_boost(opp, 4, 1, false);
-                                }
-                                let omon = &self.state.sides[opp].pokemon[oid as usize];
-                                if !omon.fainted
-                                    && self.eff_item_id(omon) == "adrenalineorb"
-                                    && omon.boosts[4] < 6
-                                {
-                                    self.consume_held_item(opp, oid);
-                                    self.emit_public(PkAIEvent::RevealItem {
-                                        side: pk_side(opp),
-                                        slot: Slot::A,
-                                        mon_id: pk_mon(oid),
-                                        item: "adrenalineorb".to_string(),
-                                        state: ItemState::Consumed,
-                                    });
-                                    self.apply_stat_boost(opp, 4, 1, false);
+                    if !self.state.sides[opp].pokemon[oid as usize].fainted {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            ability: ab,
+                        });
+                        let opp_ab = self.state.sides[opp].pokemon[oid as usize]
+                            .ability_id(&self.dex)
+                            .to_string();
+                        let opp_sub = self.state.sides[opp].pokemon[oid as usize].substitute_hp > 0;
+                        if !opp_sub {
+                            if opp_ab == "guarddog" {
+                                self.emit_public(PkAIEvent::RevealAbility {
+                                    side: pk_side(opp),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(oid),
+                                    ability: opp_ab,
+                                });
+                                self.apply_stat_boost(opp, 0, 1, false);
+                            } else if matches!(
+                                opp_ab.as_str(),
+                                "oblivious" | "owntempo" | "innerfocus" | "scrappy"
+                            ) {
+                                // Immune to Intimidate in Gen 8+/Champions (`|-fail|...|unboost|[from] ability:...`)
+                                self.emit_public(PkAIEvent::RevealAbility {
+                                    side: pk_side(opp),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(oid),
+                                    ability: opp_ab,
+                                });
+                            } else {
+                                let lowered = self.apply_stat_boost(opp, 0, -1, true);
+                                if lowered {
+                                    if opp_ab == "rattled" {
+                                        self.emit_public(PkAIEvent::RevealAbility {
+                                            side: pk_side(opp),
+                                            slot: Slot::A,
+                                            mon_id: pk_mon(oid),
+                                            ability: opp_ab,
+                                        });
+                                        self.apply_stat_boost(opp, 4, 1, false);
+                                    }
+                                    let omon = &self.state.sides[opp].pokemon[oid as usize];
+                                    if !omon.fainted
+                                        && self.eff_item_id(omon) == "adrenalineorb"
+                                        && omon.boosts[4] < 6
+                                    {
+                                        self.consume_held_item(opp, oid);
+                                        self.emit_public(PkAIEvent::RevealItem {
+                                            side: pk_side(opp),
+                                            slot: Slot::A,
+                                            mon_id: pk_mon(oid),
+                                            item: "adrenalineorb".to_string(),
+                                            state: ItemState::Consumed,
+                                        });
+                                        self.apply_stat_boost(opp, 4, 1, false);
+                                    }
                                 }
                             }
                         }
@@ -612,12 +671,19 @@ impl BattleEngine {
                 }
             }
             "screencleaner" => {
-                self.emit_public(PkAIEvent::RevealAbility {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    ability: ab,
+                let any_screen = (0..2).any(|s| {
+                    self.state.sides[s].reflect > 0
+                        || self.state.sides[s].light_screen > 0
+                        || self.state.sides[s].aurora_veil > 0
                 });
+                if any_screen {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
+                }
                 for s in 0..2 {
                     if self.state.sides[s].reflect > 0 {
                         self.state.sides[s].reflect = 0;
@@ -657,6 +723,16 @@ impl BattleEngine {
                     ability: ab,
                 });
             }
+            "supremeoverlord" => {
+                if self.state.sides[side].total_fainted > 0 {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
+                }
+            }
             "supersweetsyrup" => {
                 if !self.state.sides[side].pokemon[mon_id as usize].syrup_triggered {
                     self.state.sides[side].pokemon[mon_id as usize].syrup_triggered = true;
@@ -689,13 +765,6 @@ impl BattleEngine {
                     }
                 };
                 if show {
-                    self.emit_public(PkAIEvent::FormeChange {
-                        side: pk_side(side),
-                        slot: Slot::A,
-                        mon_id: pk_mon(mon_id),
-                        new_species: "palafinhero".to_string(),
-                        permanent: true,
-                    });
                     self.emit_public(PkAIEvent::RevealAbility {
                         side: pk_side(side),
                         slot: Slot::A,
@@ -955,6 +1024,7 @@ impl BattleEngine {
                 m.has_second_type = sp.has_second_type;
             }
             m.stats[1..6].copy_from_slice(&new_stats[1..6]);
+            m.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
         }
         self.cached_speed[side] = self.effective_action_speed(side);
         self.emit_public(PkAIEvent::FormeChange {
@@ -1149,6 +1219,8 @@ impl BattleEngine {
         }
         let name_a = self.dex.abilities[ab_a].id.clone();
         let name_b = self.dex.abilities[ab_b].id.clone();
+        self.break_illusion_if_active(side_a, id_a);
+        self.break_illusion_if_active(side_b, id_b);
         self.state.sides[side_a].pokemon[id_a as usize].ability_idx = Some(ab_b);
         self.state.sides[side_a].pokemon[id_a as usize].protean_used = false;
         self.state.sides[side_b].pokemon[id_b as usize].ability_idx = Some(ab_a);
@@ -1171,6 +1243,35 @@ impl BattleEngine {
         self.trigger_switch_in_ability(side_b);
         self.trigger_switch_in_ability(side_a);
         true
+    }
+
+    /// Break an active `Illusion` disguise when its ability is overwritten or suppressed
+    /// (`Worry Seed`, `Simple Beam`, `Entrainment`, `Gastro Acid`, `Skill Swap`), emitting `Replace`.
+    pub(super) fn break_illusion_if_active(&mut self, side: usize, mon_id: u8) {
+        let info = {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            if m.illusion_mon_id.take().is_some() {
+                Some((
+                    self.dex.species[m.species_idx].id.clone(),
+                    m.hp,
+                    m.max_hp,
+                    m.status.as_str().to_string(),
+                ))
+            } else {
+                None
+            }
+        };
+        if let Some((sp_id, hp, max_hp, st_str)) = info {
+            self.emit_public(PkAIEvent::Replace {
+                side: pk_side(side),
+                slot: Slot::A,
+                true_mon_id: pk_mon(mon_id),
+                species: sp_id,
+                hp_num: hp,
+                hp_den: max_hp,
+                status: pk_status_opt(&st_str),
+            });
+        }
     }
 
     pub(super) fn check_forecast(&mut self, side: usize) {
@@ -1316,6 +1417,7 @@ impl BattleEngine {
             // HP stays unchanged on Mega Evolution
             mon.stats[1..6].copy_from_slice(&new_stats[1..6]);
             mon.orig_stats[1..6].copy_from_slice(&new_stats[1..6]);
+            mon.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
         }
         // `formeChange` refreshes cached `pokemon.speed` immediately before `runAction`'s `eachEvent('Update')`
         self.cached_speed[side] = self.effective_action_speed(side);
@@ -1374,6 +1476,7 @@ impl BattleEngine {
             m.base_species_idx = eiscue_idx;
             m.ice_face_busted = false;
             m.stats[1..6].copy_from_slice(&new_stats[1..6]);
+            m.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
             self.emit_public(PkAIEvent::FormeChange {
                 side: pk_side(side),
                 slot: Slot::A,

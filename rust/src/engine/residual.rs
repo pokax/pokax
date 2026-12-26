@@ -138,6 +138,7 @@ impl BattleEngine {
                         if mon.fainted {
                             continue;
                         }
+                        let mon_id = mon.mon_id;
                         let ab = mon.ability_id(&self.dex).to_string();
                         let max_hp = mon.max_hp;
                         match eff_w {
@@ -170,6 +171,12 @@ impl BattleEngine {
                             }
                             Weather::Sun => {
                                 if matches!(ab.as_str(), "solarpower" | "dryskin") {
+                                    self.emit_public(PkAIEvent::RevealAbility {
+                                        side: pk_side(side),
+                                        slot: Slot::A,
+                                        mon_id: pk_mon(mon_id),
+                                        ability: ab.clone(),
+                                    });
                                     self.apply_direct_damage(
                                         side,
                                         (max_hp / 8).max(1),
@@ -181,13 +188,37 @@ impl BattleEngine {
                             }
                             Weather::Rain => {
                                 if matches!(ab.as_str(), "raindish" | "dryskin") {
-                                    let d = if ab == "dryskin" { 8 } else { 16 };
-                                    self.heal_mon(side, (max_hp / d).max(1), &ab);
+                                    let needs = {
+                                        let m = &self.state.sides[side].pokemon[mon_id as usize];
+                                        m.hp < m.max_hp && m.heal_block_turns == 0
+                                    };
+                                    if needs {
+                                        self.emit_public(PkAIEvent::RevealAbility {
+                                            side: pk_side(side),
+                                            slot: Slot::A,
+                                            mon_id: pk_mon(mon_id),
+                                            ability: ab.clone(),
+                                        });
+                                        let d = if ab == "dryskin" { 8 } else { 16 };
+                                        self.heal_mon(side, (max_hp / d).max(1), &ab);
+                                    }
                                 }
                             }
                             Weather::Snow => {
                                 if ab == "icebody" {
-                                    self.heal_mon(side, (max_hp / 16).max(1), "icebody");
+                                    let needs = {
+                                        let m = &self.state.sides[side].pokemon[mon_id as usize];
+                                        m.hp < m.max_hp && m.heal_block_turns == 0
+                                    };
+                                    if needs {
+                                        self.emit_public(PkAIEvent::RevealAbility {
+                                            side: pk_side(side),
+                                            slot: Slot::A,
+                                            mon_id: pk_mon(mon_id),
+                                            ability: "icebody".to_string(),
+                                        });
+                                        self.heal_mon(side, (max_hp / 16).max(1), "icebody");
+                                    }
                                 }
                             }
                             Weather::None => {}

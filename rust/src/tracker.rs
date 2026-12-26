@@ -256,6 +256,9 @@ pub struct TrackedSide {
     pub safeguard: u8,
     pub wish_turns: u8,
     pub healing_wish: bool,
+    /// Saved pre-switch `(mon_id, hp_num, hp_den, status)` per active slot so `Replace`
+    /// cleanly restores an Illusion disguise mon's bench HP/status.
+    pub pre_switch_snapshot: [Option<(u8, u16, u16, Status)>; 2],
 }
 
 impl TrackedSide {
@@ -428,6 +431,7 @@ impl Tracker {
         open_team_sheets: bool,
         ruleset: RulesetSpec,
         sides_pokemon: [&[crate::state::PokemonState]; 2],
+        dex: &Dex,
     ) {
         self.shape = shape;
         self.active_slots = shape.active_slots;
@@ -448,7 +452,12 @@ impl Tracker {
             for (i, p) in list.iter().take(6).enumerate() {
                 let mon = &mut side.mons[i];
                 mon.mon_id = p.mon_id;
-                mon.species_idx = Some(p.base_species_idx);
+                let sp_id = &dex.species[p.base_species_idx].id;
+                mon.species_idx = match sp_id.as_str() {
+                    "greninjabond" => dex.species_idx("greninja").or(Some(p.base_species_idx)),
+                    "rockruffdusk" => dex.species_idx("rockruff").or(Some(p.base_species_idx)),
+                    _ => Some(p.base_species_idx),
+                };
                 mon.level = p.level;
                 mon.revealed = is_own;
                 if full_info {
@@ -520,8 +529,15 @@ impl Tracker {
                 if p.brought {
                     self.sides[0].mons[idx].brought = true;
                 }
-                if self.sides[0].mons[idx].known_stats != Some(p.stats) {
-                    self.sides[0].mons[idx].known_stats = Some(p.stats);
+                if self.sides[0].mons[idx].known_stats != Some(p.base_stats) {
+                    self.sides[0].mons[idx].known_stats = Some(p.base_stats);
+                }
+                if p.is_active {
+                    for (j, ms) in p.moves_slice().iter().enumerate() {
+                        if j < 4 && self.sides[0].mons[idx].moves[j].move_idx == Some(ms.move_idx) {
+                            self.sides[0].mons[idx].moves[j].pp = ms.pp;
+                        }
+                    }
                 }
             }
         }
@@ -595,6 +611,7 @@ impl Tracker {
                 brought_mon_ids,
                 legal_actions,
                 own_stats,
+                own_move_pp,
                 ..
             } => {
                 if actor.as_usize() != self.viewer_side {
@@ -618,6 +635,19 @@ impl Tracker {
                 }
                 for &(mid, stats) in own_stats {
                     self.sides[0].mons[mid.as_usize()].known_stats = Some(stats);
+                }
+                for (mid, moves_pp) in own_move_pp {
+                    let mon = &mut self.sides[0].mons[mid.as_usize()];
+                    for (mv_id, pp) in moves_pp {
+                        if let Some(midx) = dex.move_idx(mv_id) {
+                            for slot in &mut mon.moves {
+                                if slot.move_idx == Some(midx) {
+                                    slot.pp = (*pp).min(slot.max_pp);
+                                    break;
+                                }
+                            }
+                        }
+                    }
                 }
                 self.preview_mask = [false; PREVIEW_ACTION_DIM];
                 self.battle_mask = [false; BATTLE_ACTION_DIM];
@@ -728,6 +758,7 @@ impl Tracker {
                 side,
                 slot,
                 mon_id,
+                disguised_as,
                 species,
                 hp_num,
                 hp_den,
@@ -748,12 +779,26 @@ impl Tracker {
                     }
                 }
                 self.sides[rs].set_active(sl, Some(mid_u8));
+                let (prev_n, prev_d, prev_st) = {
+                    let mon = &self.sides[rs].mons[mon_id.as_usize()];
+                    (mon.hp_num, mon.hp_den, mon.status)
+                };
+                self.sides[rs].pre_switch_snapshot[sl] = Some((mid_u8, prev_n, prev_d, prev_st));
                 let (hp_f, st_f) = {
                     let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                     mon.is_active = true;
                     mon.brought = true;
                     mon.revealed = true;
-                    mon.species_idx = dex.species_idx(species);
+                    // For own-side Illusion switch (`disguised_as.is_some()`), `species` carries the
+                    // public disguise species; preserve the true species already known from TeamPreview.
+                    if disguised_as.is_none() {
+                        let pub_sp = match species.as_str() {
+                            "greninjabond" => "greninja",
+                            "rockruffdusk" => "rockruff",
+                            other => other,
+                        };
+                        mon.species_idx = dex.species_idx(pub_sp);
+                    }
                     mon.hp_num = *hp_num;
                     mon.hp_den = *hp_den;
                     mon.status = Self::from_major_status(*status);
@@ -786,7 +831,17 @@ impl Tracker {
                 let mid_u8 = true_mon_id.as_u8();
                 if let Some(fake_id) = self.sides[rs].active_mon_ids[sl] {
                     if fake_id != mid_u8 {
-                        self.sides[rs].mons[fake_id as usize].is_active = false;
+                        let fake = &mut self.sides[rs].mons[fake_id as usize];
+                        fake.is_active = false;
+                        if let Some((snap_id, snap_n, snap_d, snap_st)) =
+                            self.sides[rs].pre_switch_snapshot[sl].take()
+                        {
+                            if snap_id == fake_id {
+                                fake.hp_num = snap_n;
+                                fake.hp_den = snap_d;
+                                fake.status = snap_st;
+                            }
+                        }
                     }
                 }
                 self.sides[rs].set_active(sl, Some(mid_u8));
@@ -955,8 +1010,10 @@ impl Tracker {
                 });
                 let pressure_applies = opp_pressure
                     && dex.move_idx(move_id).is_some_and(|idx| {
-                        let t = dex.moves[idx].target.as_str();
-                        t != "self" && t != "allySide" && t != "foeSide"
+                        crate::engine::move_triggers_pressure(
+                            move_id,
+                            dex.moves[idx].target.as_str(),
+                        )
                     });
                 let pp_cost = if pressure_applies { 2 } else { 1 };
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];

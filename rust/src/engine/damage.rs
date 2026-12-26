@@ -1047,6 +1047,52 @@ impl BattleEngine {
                 .clone();
             if def_ab_now == "disguise" && matches!(def_sp_id.as_str(), "mimikyu" | "mimikyutotem")
             {
+                // Contact retaliation (`Rocky Helmet`) still triggers on 0-damage Disguise hits BEFORE bust!
+                let atk_item_now = self.eff_item_id(atk_mon).to_string();
+                let makes_contact = mv.contact
+                    && atk_ab_eff != "longreach"
+                    && atk_item_now != "protectivepads"
+                    && !(mv.punching && atk_item_now == "punchingglove");
+                let atk_mg = atk_ab_eff == "magicguard";
+                let def_item_now = self
+                    .eff_item_id(&self.state.sides[def_side].pokemon[def_id as usize])
+                    .to_string();
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
+                    ability: "disguise".to_string(),
+                });
+                if makes_contact
+                    && def_item_now == "rockyhelmet"
+                    && !atk_mg
+                    && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+                {
+                    let atk_max = self.state.sides[atk_side].pokemon[atk_id as usize].max_hp;
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: "rockyhelmet".to_string(),
+                        state: ItemState::Held,
+                    });
+                    self.apply_direct_damage(
+                        atk_side,
+                        (atk_max / 6).max(1),
+                        "rockyhelmet",
+                        false,
+                        0,
+                    );
+                } else if def_item_now == "airballoon" {
+                    self.consume_held_item(def_side, def_id);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: "airballoon".to_string(),
+                        state: ItemState::Removed,
+                    });
+                }
                 let busted_id = if def_sp_id == "mimikyutotem" {
                     "mimikyubustedtotem"
                 } else {
@@ -1058,12 +1104,6 @@ impl BattleEngine {
                     m.base_species_idx = b_idx;
                     m.disguise_busted = true;
                 }
-                self.emit_public(PkAIEvent::RevealAbility {
-                    side: pk_side(def_side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(def_id),
-                    ability: "disguise".to_string(),
-                });
                 self.emit_public(PkAIEvent::FormeChange {
                     side: pk_side(def_side),
                     slot: Slot::A,
@@ -1079,6 +1119,44 @@ impl BattleEngine {
                 && mv.category == MoveCategory::Physical
                 && def_sp_id == "eiscue"
             {
+                let atk_item_now = self.eff_item_id(atk_mon).to_string();
+                let makes_contact = mv.contact
+                    && atk_ab_eff != "longreach"
+                    && atk_item_now != "protectivepads"
+                    && !(mv.punching && atk_item_now == "punchingglove");
+                let def_item_now = self
+                    .eff_item_id(&self.state.sides[def_side].pokemon[def_id as usize])
+                    .to_string();
+                if makes_contact
+                    && def_item_now == "rockyhelmet"
+                    && atk_ab_eff != "magicguard"
+                    && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
+                {
+                    let atk_max = self.state.sides[atk_side].pokemon[atk_id as usize].max_hp;
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: "rockyhelmet".to_string(),
+                        state: ItemState::Held,
+                    });
+                    self.apply_direct_damage(
+                        atk_side,
+                        (atk_max / 6).max(1),
+                        "rockyhelmet",
+                        false,
+                        0,
+                    );
+                } else if def_item_now == "airballoon" {
+                    self.consume_held_item(def_side, def_id);
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
+                        item: "airballoon".to_string(),
+                        state: ItemState::Removed,
+                    });
+                }
                 if let Some(noice_idx) = self.dex.species_idx("eiscuenoice") {
                     let sp = &self.dex.species[noice_idx];
                     let mon_copy = self.state.sides[def_side].pokemon[def_id as usize];
@@ -1094,6 +1172,7 @@ impl BattleEngine {
                     m.base_species_idx = noice_idx;
                     m.ice_face_busted = true;
                     m.stats[1..6].copy_from_slice(&new_stats[1..6]);
+                    m.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
                 }
                 self.emit_public(PkAIEvent::RevealAbility {
                     side: pk_side(def_side),
@@ -1241,33 +1320,6 @@ impl BattleEngine {
             .eff_item_id(&self.state.sides[def_side].pokemon[def_id as usize])
             .to_string();
 
-        // Illusion breaks on any damaging hit (even if defender survives; already cleared on faint)
-        if !def_fainted
-            && self.state.sides[def_side].pokemon[def_id as usize]
-                .illusion_mon_id
-                .is_some()
-        {
-            let (sp_id, hp, max_hp, st_str) = {
-                let m = &mut self.state.sides[def_side].pokemon[def_id as usize];
-                m.illusion_mon_id = None;
-                (
-                    self.dex.species[m.species_idx].id.clone(),
-                    m.hp,
-                    m.max_hp,
-                    m.status.as_str().to_string(),
-                )
-            };
-            self.emit_public(PkAIEvent::Replace {
-                side: pk_side(def_side),
-                slot: Slot::A,
-                true_mon_id: pk_mon(def_id),
-                species: sp_id,
-                hp_num: hp,
-                hp_den: max_hp,
-                status: super::pk_status_opt(&st_str),
-            });
-        }
-
         // Gulp Missile counterattack on damaging hit (Cramorant-Gulping / Cramorant-Gorging)
         if !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
             let def_sp = self.dex.species
@@ -1341,19 +1393,20 @@ impl BattleEngine {
             }
         }
 
+        // Air Balloon pops on any damaging hit (`onDamagingHit` runs even on KO!)
+        if def_item == "airballoon" {
+            self.consume_held_item(def_side, def_id);
+            self.emit_public(PkAIEvent::RevealItem {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                item: "airballoon".to_string(),
+                state: ItemState::Removed,
+            });
+        }
+
         // Post-hit triggers on surviving defender
         if !def_fainted {
-            // Air Balloon pops on any damaging hit (`onDamagingHit`)
-            if def_item == "airballoon" {
-                self.consume_held_item(def_side, def_id);
-                self.emit_public(PkAIEvent::RevealItem {
-                    side: pk_side(def_side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(def_id),
-                    item: "airballoon".to_string(),
-                    state: ItemState::Removed,
-                });
-            }
             // Anger Point on crit
             if is_crit && def_ab == "angerpoint" {
                 self.emit_public(PkAIEvent::RevealAbility {
@@ -1609,38 +1662,45 @@ impl BattleEngine {
                     }
                     "cutecharm" => {
                         if self.rng.chance(3, 10) {
-                            let can_attract = {
+                            let (can_attract, def_fainted_now) = {
                                 let am = &self.state.sides[atk_side].pokemon[atk_id as usize];
                                 let dm = &self.state.sides[def_side].pokemon[def_id as usize];
                                 let opp_gender = matches!(
                                     (am.gender, dm.gender),
                                     (Gender::Male, Gender::Female) | (Gender::Female, Gender::Male)
                                 );
-                                opp_gender
-                                    && !dm.fainted
-                                    && !am.attracted
-                                    && !matches!(self.eff_ability_id(am), "oblivious" | "aromaveil")
+                                (
+                                    opp_gender
+                                        && !am.attracted
+                                        && !matches!(
+                                            self.eff_ability_id(am),
+                                            "oblivious" | "aromaveil"
+                                        ),
+                                    dm.fainted,
+                                )
                             };
                             if can_attract {
-                                self.state.sides[atk_side].pokemon[atk_id as usize].attracted =
-                                    true;
                                 self.emit_public(PkAIEvent::RevealAbility {
                                     side: pk_side(def_side),
                                     slot: Slot::A,
                                     mon_id: pk_mon(def_id),
                                     ability: "cutecharm".to_string(),
                                 });
-                                self.emit_public(PkAIEvent::Volatile {
-                                    side: pk_side(atk_side),
-                                    slot: Slot::A,
-                                    mon_id: pk_mon(atk_id),
-                                    volatile: "attract".to_string(),
-                                    active: true,
-                                    detail: None,
-                                    duration: None,
-                                    sub_hp: None,
-                                });
-                                self.check_mental_herb(atk_side);
+                                if !def_fainted_now {
+                                    self.state.sides[atk_side].pokemon[atk_id as usize].attracted =
+                                        true;
+                                    self.emit_public(PkAIEvent::Volatile {
+                                        side: pk_side(atk_side),
+                                        slot: Slot::A,
+                                        mon_id: pk_mon(atk_id),
+                                        volatile: "attract".to_string(),
+                                        active: true,
+                                        detail: None,
+                                        duration: None,
+                                        sub_hp: None,
+                                    });
+                                    self.check_mental_herb(atk_side);
+                                }
                             }
                         }
                     }
@@ -1656,6 +1716,12 @@ impl BattleEngine {
                         };
                         if can_mummy {
                             if let Some(mummy_idx) = self.dex.ability_idx("mummy") {
+                                self.emit_public(PkAIEvent::RevealAbility {
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
+                                    ability: "mummy".to_string(),
+                                });
                                 let old_ab = self.state.sides[atk_side].pokemon[atk_id as usize]
                                     .ability_id(&self.dex)
                                     .to_string();
@@ -1706,6 +1772,32 @@ impl BattleEngine {
                     ability: atk_ab,
                 });
             }
+        }
+        // Illusion breaks on any damaging hit AFTER `onDamagingHit` items (Rocky Helmet, etc.)!
+        if !def_fainted
+            && self.state.sides[def_side].pokemon[def_id as usize]
+                .illusion_mon_id
+                .is_some()
+        {
+            let (sp_id, hp, max_hp, st_str) = {
+                let m = &mut self.state.sides[def_side].pokemon[def_id as usize];
+                m.illusion_mon_id = None;
+                (
+                    self.dex.species[m.species_idx].id.clone(),
+                    m.hp,
+                    m.max_hp,
+                    m.status.as_str().to_string(),
+                )
+            };
+            self.emit_public(PkAIEvent::Replace {
+                side: pk_side(def_side),
+                slot: Slot::A,
+                true_mon_id: pk_mon(def_id),
+                species: sp_id,
+                hp_num: hp,
+                hp_den: max_hp,
+                status: super::pk_status_opt(&st_str),
+            });
         }
     }
 
@@ -1902,27 +1994,37 @@ impl BattleEngine {
                                 == 0
                         {
                             self.state.sides[def_side].pokemon[def_id as usize].flinched = true;
-                        } else if vs == "healblock" && cur_def_ab != "aromaveil" {
-                            let added = {
-                                let dm = &mut self.state.sides[def_side].pokemon[def_id as usize];
-                                if dm.heal_block_turns == 0 {
-                                    dm.heal_block_turns = 2;
-                                    true
-                                } else {
-                                    false
-                                }
-                            };
-                            if added {
-                                self.emit_public(PkAIEvent::Volatile {
+                        } else if vs == "healblock" {
+                            if cur_def_ab == "aromaveil" {
+                                self.emit_public(PkAIEvent::RevealAbility {
                                     side: pk_side(def_side),
                                     slot: Slot::A,
                                     mon_id: pk_mon(def_id),
-                                    volatile: "healblock".to_string(),
-                                    active: true,
-                                    detail: None,
-                                    duration: None,
-                                    sub_hp: None,
+                                    ability: "aromaveil".to_string(),
                                 });
+                            } else {
+                                let added = {
+                                    let dm =
+                                        &mut self.state.sides[def_side].pokemon[def_id as usize];
+                                    if dm.heal_block_turns == 0 {
+                                        dm.heal_block_turns = 2;
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if added {
+                                    self.emit_public(PkAIEvent::Volatile {
+                                        side: pk_side(def_side),
+                                        slot: Slot::A,
+                                        mon_id: pk_mon(def_id),
+                                        volatile: "healblock".to_string(),
+                                        active: true,
+                                        detail: None,
+                                        duration: None,
+                                        sub_hp: None,
+                                    });
+                                }
                             }
                         } else if vs == "syrupbomb"
                             && self.state.sides[def_side].pokemon[def_id as usize].syrup_bomb_turns
@@ -1959,7 +2061,7 @@ impl BattleEngine {
                     if !sec.boosts.is_empty() {
                         for (i, &d) in sec.boosts.values.iter().enumerate() {
                             if d != 0 {
-                                self.apply_stat_boost(def_side, i, d, true);
+                                self.apply_stat_boost_ex(def_side, i, d, true, true);
                             }
                         }
                     }
@@ -2110,18 +2212,41 @@ impl BattleEngine {
             self.state.sides[side].total_fainted =
                 self.state.sides[side].total_fainted.saturating_add(1);
             // Trapper fainting releases trapped foe (Mean Look / Block / Spirit Shackle / Jaw Lock / partiallytrapped / Lock-On / Syrup Bomb / Octolock)
-            if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
-                opp_mon.trapped_by_move = false;
-                opp_mon.partially_trapped_turns = 0;
-                opp_mon.partially_trapped_band = false;
-                opp_mon.attracted = false;
-                opp_mon.syrup_bomb_turns = 0;
-                opp_mon.octolock = false;
+            let released_opp_pt =
+                if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
+                    let was_pt = opp_mon.partially_trapped_turns > 0;
+                    opp_mon.trapped_by_move = false;
+                    opp_mon.partially_trapped_turns = 0;
+                    opp_mon.partially_trapped_band = false;
+                    opp_mon.attracted = false;
+                    opp_mon.syrup_bomb_turns = 0;
+                    opp_mon.octolock = false;
+                    if was_pt {
+                        self.state.sides[1 - side].active[0]
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+            if let Some(opp_id) = released_opp_pt {
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(1 - side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    volatile: "partiallytrapped".to_string(),
+                    active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
             }
             // Revert Transform and non-permanent battle formes (Aegislash-Blade, Castform-*, Morpeko-Hangry, Cramorant-*) on faint!
-            {
+            let faint_replace = {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                m.illusion_mon_id = None;
+                let was_illusion = m.illusion_mon_id.take().is_some();
+                let sp_before = self.dex.species[m.species_idx].id.clone();
+                let max_hp_val = m.max_hp;
                 if m.transformed {
                     m.transformed = false;
                     m.species_idx = m.pre_transform_species_idx;
@@ -2141,7 +2266,25 @@ impl BattleEngine {
                     m.types = sp.types;
                     m.has_second_type = sp.has_second_type;
                     m.stats[1..6].copy_from_slice(&new_stats[1..6]);
+                    m.base_stats[1..6].copy_from_slice(&new_stats[1..6]);
                 }
+                if was_illusion {
+                    Some((sp_before, max_hp_val))
+                } else {
+                    None
+                }
+            };
+            // Exact Showdown: Illusion reveals (`|replace|`) immediately before `|faint|`!
+            if let Some((sp_id, max_hp_val)) = faint_replace {
+                self.emit_public(PkAIEvent::Replace {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    true_mon_id: pk_mon(mon_id),
+                    species: sp_id,
+                    hp_num: 0,
+                    hp_den: max_hp_val,
+                    status: None,
+                });
             }
             self.emit_public(PkAIEvent::Faint {
                 side: pk_side(side),
@@ -2262,7 +2405,15 @@ impl BattleEngine {
                 return false
             }
             Status::Slp if matches!(ab.as_str(), "insomnia" | "vitalspirit" | "sweetveil") => {
-                return false
+                if source != "secondary" && source != "effectspore" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
+                }
+                return false;
             }
             _ => {}
         }
@@ -2288,6 +2439,8 @@ impl BattleEngine {
             duration: None,
         });
         // Synchronize reflects foe-inflicted Brn / Par / Psn / Tox back to foe!
+        // Exact Showdown `synchronize.onAfterSetStatus`: announces `|-activate|...|ability: Synchronize`
+        // BEFORE trying to status the opponent (even if opponent is type-immune, e.g. Electric vs Par)!
         if ab == "synchronize"
             && matches!(st, Status::Brn | Status::Par | Status::Psn | Status::Tox)
             && !matches!(
@@ -2295,7 +2448,18 @@ impl BattleEngine {
                 "toxicspikes" | "toxicorb" | "flameorb" | "synchronize"
             )
         {
-            self.try_inflict_status(1 - side, st, "synchronize");
+            let opp_alive_unstatused = self.state.sides[1 - side]
+                .active_mon(0)
+                .is_some_and(|om| !om.fainted && om.status == Status::None);
+            if opp_alive_unstatused {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    ability: "synchronize".to_string(),
+                });
+                self.try_inflict_status(1 - side, st, "synchronize");
+            }
         }
         self.check_status_berries(side);
         true
@@ -2316,8 +2480,19 @@ impl BattleEngine {
         &mut self,
         side: usize,
         stat_idx: usize,
+        delta: i8,
+        from_foe: bool,
+    ) -> bool {
+        self.apply_stat_boost_ex(side, stat_idx, delta, from_foe, false)
+    }
+
+    pub(super) fn apply_stat_boost_ex(
+        &mut self,
+        side: usize,
+        stat_idx: usize,
         mut delta: i8,
         from_foe: bool,
+        is_secondary: bool,
     ) -> bool {
         if delta == 0 || stat_idx >= 7 {
             return false;
@@ -2351,10 +2526,38 @@ impl BattleEngine {
                         || (ab == "bigpecks" && stat_idx == 1)
                         || (matches!(ab.as_str(), "keeneye" | "illuminate") && stat_idx == 5)
                         || (ab == "flowerveil" && mon.has_type(TypeId::Grass))));
-            if ab_blocks || self.eff_item_id(mon) == "clearamulet" {
+            if ab_blocks {
+                // Exact Showdown `if (effect.secondaries) return;`: secondary stat drops
+                // (`Rock Tomb`, `Bulldoze`, `Icy Wind`, etc.) do NOT announce Clear Body / White Smoke / etc.
+                if !is_secondary {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
+                }
+                return false;
+            }
+            if self.eff_item_id(mon) == "clearamulet" {
+                if !is_secondary {
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        item: "clearamulet".to_string(),
+                        state: ItemState::Held,
+                    });
+                }
                 return false;
             }
             if !opp_mb && ab == "mirrorarmor" && mon.boosts[stat_idx] > -6 {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    ability: ab,
+                });
                 // Reflect negative stat drop back to foe (cannot re-trigger Mirror Armor)
                 let opp = 1 - side;
                 if let Some(oid) = self.state.sides[opp].active[0] {
@@ -2392,8 +2595,20 @@ impl BattleEngine {
             });
             if from_foe && actual < 0 {
                 if ab == "defiant" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
                     self.apply_stat_boost(side, 0, 2, false);
                 } else if ab == "competitive" {
+                    self.emit_public(PkAIEvent::RevealAbility {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        ability: ab,
+                    });
                     self.apply_stat_boost(side, 2, 2, false);
                 }
             }
@@ -2586,6 +2801,14 @@ impl BattleEngine {
             {
                 let m = &self.state.sides[target_side].pokemon[target_id as usize];
                 if m.hp * 2 <= m.max_hp && target_hp_before * 2 > m.max_hp {
+                    if m.boosts[2] < 6 {
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(target_side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(target_id),
+                            ability: "berserk".to_string(),
+                        });
+                    }
                     self.apply_stat_boost(target_side, 2, 1, false);
                 }
             }

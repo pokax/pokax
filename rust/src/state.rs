@@ -190,6 +190,10 @@ pub struct PokemonState {
     pub nature: NatureData,
     pub stats: [u16; 6],      // hp, atk, def, spa, spd, spe
     pub orig_stats: [u16; 6], // pre-split/swap/trick stats restored on switch-out
+    /// Exact Showdown `pokemon.baseStoredStats` reported in `|request|`: updated on permanent/battle
+    /// `setSpecies` (`Mega`, `Aegislash`, `Palafin-Hero`, `Eiscue`), NEVER on `Transform`, `Power Trick`,
+    /// `Power Split`, `Guard Split`, or `Speed Swap`.
+    pub base_stats: [u16; 6],
     pub hp: u16,
     pub max_hp: u16,
     pub status: Status,
@@ -360,6 +364,7 @@ impl PokemonState {
             nature: init.nature,
             stats: init.stats,
             orig_stats: init.stats,
+            base_stats: init.stats,
             hp: init.stats[0],
             max_hp: init.stats[0],
             status: Status::None,
@@ -648,8 +653,15 @@ impl PokemonState {
 
     pub fn to_preview_mon(&self, dex: &Dex, full_info: bool) -> PreviewMon {
         let sp = &dex.species[self.base_species_idx];
+        // Exact Showdown `sim/pokemon.ts:279`: `Greninja-Bond` and `Rockruff-Dusk`
+        // display their base species (`greninja` / `rockruff`) in `|poke|` and `|request|` details.
+        let public_sp = match sp.id.as_str() {
+            "greninjabond" => "greninja".to_string(),
+            "rockruffdusk" => "rockruff".to_string(),
+            _ => sp.id.clone(),
+        };
         let mid = MonId::new(self.mon_id).unwrap_or_default();
-        let mut pm = PreviewMon::public(mid, sp.id.clone(), self.level, self.gender);
+        let mut pm = PreviewMon::public(mid, public_sp, self.level, self.gender);
         if full_info {
             pm.ability = self.base_ability_idx.map(|i| dex.abilities[i].id.clone());
             pm.item = self.item_idx.map(|i| dex.items[i].id.clone());

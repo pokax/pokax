@@ -222,11 +222,16 @@ def check_battle_mask_vs_showdown_request(
     ps_mask = np.zeros(16, dtype=bool)
     side_mons = (ps_req.get("side") or {}).get("pokemon") or []
     if ps_req.get("forceSwitch"):
+        reviving = bool(side_mons and side_mons[0].get("reviving"))
         for pos, mon in enumerate(side_mons):
             if pos >= len(party_order):
                 continue
             cond = str(mon.get("condition", ""))
-            if not mon.get("active") and not cond.endswith(" fnt") and cond != "0 fnt":
+            is_fainted = cond.endswith(" fnt") or cond == "0 fnt"
+            if reviving:
+                if is_fainted:
+                    ps_mask[8 + party_order[pos]] = True
+            elif not mon.get("active") and not is_fainted:
                 ps_mask[8 + party_order[pos]] = True
     elif ps_req.get("active"):
         act = ps_req["active"][0]
@@ -265,6 +270,16 @@ def check_battle_mask_vs_showdown_request(
         return None
 
     if not np.array_equal(pk_mask, ps_mask):
+        # Showdown hides opponent-induced Imprison disables in CTS `|request|` via `maybeDisabled: true`
+        # (and rejects those moves with `[Unavailable choice]` if selected), so `pk_mask` is a valid subset
+        # of `ps_mask` on move slots 0..8 (or falls back to Struggle 14 if all 4 moves are imprisoned).
+        act0 = (ps_req.get("active") or [{}])[0] if ps_req.get("active") else {}
+        if act0.get("maybeDisabled"):
+            switches_ok = np.array_equal(pk_mask[8:14], ps_mask[8:14])
+            moves_subset = bool(np.all(pk_mask[:8] <= ps_mask[:8]))
+            all_moves_imprisoned = (not np.any(pk_mask[:8])) and bool(pk_mask[14])
+            if switches_ok and (moves_subset or all_moves_imprisoned):
+                return None
         return (
             f"legal_mask mismatch: PK={np.flatnonzero(pk_mask).tolist()} "
             f"vs PS={np.flatnonzero(ps_mask).tolist()}"

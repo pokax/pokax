@@ -122,6 +122,17 @@ pub enum ProtectKind {
     BanefulBunker = 4,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum SemiInvuln {
+    #[default]
+    None = 0,
+    Sky = 1,         // Fly / Bounce
+    Underground = 2, // Dig
+    Underwater = 3,  // Dive
+    Phantom = 4,     // Phantom Force
+}
+
 /// Canonical static nature ID lookup (zero heap allocation).
 pub fn canonical_nature_id(name: &str) -> &'static str {
     match name {
@@ -170,13 +181,15 @@ pub struct PokemonState {
     pub base_species_idx: usize,
     pub types: [TypeId; 2],
     pub has_second_type: bool,
+    pub added_type: Option<TypeId>,
     pub level: u8,
     pub gender: Gender,
     pub sp: [u8; 6],
     pub ivs: [u8; 6],
     pub nature_id: &'static str,
     pub nature: NatureData,
-    pub stats: [u16; 6], // hp, atk, def, spa, spd, spe
+    pub stats: [u16; 6],      // hp, atk, def, spa, spd, spe
+    pub orig_stats: [u16; 6], // pre-split/swap/trick stats restored on switch-out
     pub hp: u16,
     pub max_hp: u16,
     pub status: Status,
@@ -277,6 +290,37 @@ pub struct PokemonState {
     pub hero_transformed: bool,
     pub hero_message_displayed: bool,
     pub emergency_exit_pending: bool,
+    // Stage 3 move-specific Copy volatiles
+    pub move_used_mask: u8,
+    pub last_move_used_type: Option<TypeId>,
+    pub aqua_ring: bool,
+    pub ingrain: bool,
+    pub magnet_rise_turns: u8,
+    pub smack_down: bool,
+    pub no_retreat: bool,
+    pub octolock: bool,
+    pub syrup_bomb_turns: u8,
+    pub torment: bool,
+    pub imprison: bool,
+    pub minimize: bool,
+    pub lock_on_turns: u8,
+    pub lock_on_target: Option<u8>,
+    pub stockpile_layers: u8,
+    pub stockpile_def: i8,
+    pub stockpile_spd: i8,
+    pub power_trick: bool,
+    pub electrify: bool,
+    pub ally_switch_counter: u16,
+    pub ally_switch_turns: u8,
+    pub uproar_turns: u8,
+    pub round_boosted: bool,
+    pub two_turn_move_idx: Option<usize>,
+    pub semi_invuln: SemiInvuln,
+    pub focus_punch_state: u8,
+    pub beak_blast_charging: bool,
+    pub counter_kind: u8,
+    pub counter_damage: u16,
+    pub last_damaged_this_turn: u16,
 }
 
 /// Pure ruleset-independent initializer bundle for constructing a `PokemonState`.
@@ -306,6 +350,7 @@ impl PokemonState {
             base_species_idx: init.species_idx,
             types: init.types,
             has_second_type: init.has_second_type,
+            added_type: None,
             level: init.level,
             gender: init.gender,
             sp: init.sp,
@@ -313,6 +358,7 @@ impl PokemonState {
             nature_id: init.nature_id,
             nature: init.nature,
             stats: init.stats,
+            orig_stats: init.stats,
             hp: init.stats[0],
             max_hp: init.stats[0],
             status: Status::None,
@@ -409,6 +455,36 @@ impl PokemonState {
             hero_transformed: false,
             hero_message_displayed: false,
             emergency_exit_pending: false,
+            move_used_mask: 0,
+            last_move_used_type: None,
+            aqua_ring: false,
+            ingrain: false,
+            magnet_rise_turns: 0,
+            smack_down: false,
+            no_retreat: false,
+            octolock: false,
+            syrup_bomb_turns: 0,
+            torment: false,
+            imprison: false,
+            minimize: false,
+            lock_on_turns: 0,
+            lock_on_target: None,
+            stockpile_layers: 0,
+            stockpile_def: 0,
+            stockpile_spd: 0,
+            power_trick: false,
+            electrify: false,
+            ally_switch_counter: 0,
+            ally_switch_turns: 0,
+            uproar_turns: 0,
+            round_boosted: false,
+            two_turn_move_idx: None,
+            semi_invuln: SemiInvuln::None,
+            focus_punch_state: 0,
+            beak_blast_charging: false,
+            counter_kind: 0,
+            counter_damage: 0,
+            last_damaged_this_turn: 0,
         }
     }
 
@@ -424,7 +500,9 @@ impl PokemonState {
 
     #[inline]
     pub fn has_type(&self, t: TypeId) -> bool {
-        self.types[0] == t || (self.has_second_type && self.types[1] == t)
+        self.types[0] == t
+            || (self.has_second_type && self.types[1] == t)
+            || self.added_type == Some(t)
     }
 
     #[inline]
@@ -521,6 +599,38 @@ impl PokemonState {
         self.ripen_berry_weaken = false;
         self.illusion_mon_id = None;
         self.emergency_exit_pending = false;
+        self.added_type = None;
+        self.move_used_mask = 0;
+        self.last_move_used_type = None;
+        self.aqua_ring = false;
+        self.ingrain = false;
+        self.magnet_rise_turns = 0;
+        self.smack_down = false;
+        self.no_retreat = false;
+        self.octolock = false;
+        self.syrup_bomb_turns = 0;
+        self.torment = false;
+        self.imprison = false;
+        self.minimize = false;
+        self.lock_on_turns = 0;
+        self.lock_on_target = None;
+        self.stockpile_layers = 0;
+        self.stockpile_def = 0;
+        self.stockpile_spd = 0;
+        self.power_trick = false;
+        self.stats[1..6].copy_from_slice(&self.orig_stats[1..6]);
+        self.electrify = false;
+        self.ally_switch_counter = 0;
+        self.ally_switch_turns = 0;
+        self.uproar_turns = 0;
+        self.round_boosted = false;
+        self.two_turn_move_idx = None;
+        self.semi_invuln = SemiInvuln::None;
+        self.focus_punch_state = 0;
+        self.beak_blast_charging = false;
+        self.counter_kind = 0;
+        self.counter_damage = 0;
+        self.last_damaged_this_turn = 0;
         if self.transformed {
             self.transformed = false;
             self.species_idx = self.pre_transform_species_idx;
@@ -578,6 +688,13 @@ pub struct SideState {
     pub pending_shed_tail_sub: u16,
     pub total_fainted: u8,
     pub pending_force_switch: bool,
+    pub quick_guard: bool,
+    pub wide_guard: bool,
+    pub revival_blessing_pending: bool,
+    pub pending_baton_pass: bool,
+    pub future_sight_turns: u8,
+    pub future_sight_source_side: u8,
+    pub future_sight_source_mon: u8,
 }
 
 impl SideState {
@@ -602,6 +719,13 @@ impl SideState {
             pending_shed_tail_sub: 0,
             total_fainted: 0,
             pending_force_switch: false,
+            quick_guard: false,
+            wide_guard: false,
+            revival_blessing_pending: false,
+            pending_baton_pass: false,
+            future_sight_turns: 0,
+            future_sight_source_side: 0,
+            future_sight_source_mon: 0,
         }
     }
 
@@ -645,6 +769,7 @@ pub struct FieldState {
     pub magic_room: u8,
     pub wonder_room: u8,
     pub fairy_lock: u8,
+    pub last_battle_move_idx: Option<usize>,
     pub turn: u16,
 }
 
@@ -655,7 +780,7 @@ pub struct BattleState {
     pub field: FieldState,
     pub winner: Option<u8>,
     pub end_reason: Option<String>,
-    /// Tracks which side self-KO'd via Self-Destruct / Explosion / Misty Explosion / Final Gambit
-    /// so simultaneous last-Pokémon KOs award the win to `1 - side` (Gen 9 / Champions rule).
-    pub last_self_ko_side: Option<u8>,
+    /// Tracks the last side whose Pokémon fainted (Gen 9 / Champions double-KO rule:
+    /// when both sides reach 0 alive, the side that fainted LAST wins!).
+    pub last_fainted_side: Option<u8>,
 }

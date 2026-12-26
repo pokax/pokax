@@ -230,7 +230,17 @@ impl BattleEngine {
             }
         }
 
-        // 3. Per-Pokemon residuals in speed order (only draw tie-break RNG when BOTH sides share an `(order, subOrder)` bucket!)
+        // 3. Per-Pokemon residuals in EXACT Showdown `onResidualOrder` passes (checking `check_winner` after damage!):
+        //    Order 5: Leftovers/BlackSludge/ShedSkin/Hydration -> Order 6: AquaRing -> Order 7: Ingrain
+        //    -> Order 8: LeechSeed -> Order 9: Psn/Tox -> Order 10: Brn -> Order 12: Curse
+        //    -> Order 13: SaltCure/PartiallyTrapped -> Order 14: Octolock/SyrupBomb
+        //    -> Order 15-24: Taunt/Encore/MagnetRise/Disable/ThroatChop/HealBlock/Yawn/Perish
+        //    -> Order 28: SpeedBoost/SlowStart/FlameOrb/ToxicOrb
+        let orig_hp = [
+            self.state.sides[0].active_mon(0).map_or(0, |m| m.hp),
+            self.state.sides[1].active_mon(0).map_or(0, |m| m.hp),
+        ];
+        // Pre-compute shared-bucket speed order (Showdown only tie-shuffles when BOTH sides share an `(order, subOrder)`!)
         let mut res_sides = Vec::with_capacity(2);
         let mut res_buckets = [0u32; 2];
         for (side, bucket_slot) in res_buckets.iter_mut().enumerate() {
@@ -292,25 +302,45 @@ impl BattleEngine {
                 if matches!(ab, "speedboost" | "slowstart") {
                     mask |= 1 << 16; // order 28 sub 2
                 }
+                if mon.aqua_ring {
+                    mask |= 1 << 17; // order 6
+                }
+                if mon.ingrain {
+                    mask |= 1 << 18; // order 7
+                }
+                if mon.octolock {
+                    mask |= 1 << 19; // order 14
+                }
+                if mon.syrup_bomb_turns > 0 {
+                    mask |= 1 << 20; // order 14
+                }
+                if mon.magnet_rise_turns > 0 {
+                    mask |= 1 << 21; // order 18
+                }
+                if mon.uproar_turns > 0 {
+                    mask |= 1 << 22; // order 28 sub 1
+                }
                 *bucket_slot = mask;
                 if mask != 0 {
                     res_sides.push(side);
                 }
             }
         }
-        let ordered_res = if res_sides.len() == 2 && (res_buckets[0] & res_buckets[1]) != 0 {
-            self.speed_ordered_sides().to_vec()
-        } else if res_sides.len() == 2 {
-            // Different buckets never speed-tie in Showdown; order deterministically by speed without RNG.
-            if self.cached_speed[0] >= self.cached_speed[1] {
-                vec![0, 1]
+        let ordered_res: Vec<usize> =
+            if res_sides.len() == 2 && (res_buckets[0] & res_buckets[1]) != 0 {
+                self.speed_ordered_sides().to_vec()
+            } else if res_sides.len() == 2 {
+                if self.cached_speed[0] >= self.cached_speed[1] {
+                    vec![0, 1]
+                } else {
+                    vec![1, 0]
+                }
             } else {
-                vec![1, 0]
-            }
-        } else {
-            res_sides
-        };
-        for side in ordered_res {
+                res_sides
+            };
+
+        // Pass 1 (Orders 5-7): Shed Skin/Hydration, Leftovers/Black Sludge, Aqua Ring, Ingrain
+        for &side in &ordered_res {
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
@@ -323,11 +353,10 @@ impl BattleEngine {
             let ab = self
                 .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
                 .to_string();
-            let orig_hp_res = self.state.sides[side].pokemon[mon_id as usize].hp;
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let mg = ab == "magicguard";
 
-            // Shed Skin / Hydration (Showdown onResidualOrder: 5, subOrder: 1 — runs BEFORE Burn/Poison/Toxic!)
+            // Shed Skin / Hydration (order 5 sub 1)
             if ab == "shedskin"
                 && self.state.sides[side].pokemon[mon_id as usize].status != Status::None
                 && self.rng.chance(33, 100)
@@ -374,7 +403,7 @@ impl BattleEngine {
                 });
             }
 
-            // Leftovers / Black Sludge
+            // Leftovers / Black Sludge (order 5 sub 4)
             if item == "leftovers" {
                 let needs_heal = {
                     let m = &self.state.sides[side].pokemon[mon_id as usize];
@@ -415,22 +444,55 @@ impl BattleEngine {
                         state: ItemState::Held,
                     });
                     self.apply_direct_damage(side, (max_hp / 8).max(1), "blacksludge", false, 0);
+                    if self.check_winner().is_some() {
+                        return;
+                    }
                 }
             }
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
+            // Aqua Ring (order 6) & Ingrain (order 7)
+            if self.state.sides[side].pokemon[mon_id as usize].aqua_ring {
+                let mut h = (max_hp / 16).max(1) as u32;
+                if item == "bigroot" {
+                    h = poke_round_4096(h, 5324);
+                }
+                self.heal_mon(side, h as u16, "aquaring");
+            }
+            if self.state.sides[side].pokemon[mon_id as usize].ingrain {
+                let mut h = (max_hp / 16).max(1) as u32;
+                if item == "bigroot" {
+                    h = poke_round_4096(h, 5324);
+                }
+                self.heal_mon(side, h as u16, "ingrain");
+            }
+        }
 
-            // Leech Seed (+ Big Root 5324/4096 + Liquid Ooze; only drains if opposing active Pokémon is alive)
+        // Pass 2 (Order 8): Leech Seed (runs BEFORE Poison/Toxic/Burn!)
+        for &side in &ordered_res {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            if self.state.sides[side].pokemon[mon_id as usize].fainted {
+                continue;
+            }
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let opp_alive = self.state.sides[1 - side]
                 .active_mon(0)
                 .is_some_and(|p| !p.fainted);
-            if self.state.sides[side].pokemon[mon_id as usize].leech_seed && opp_alive && !mg {
+            if self.state.sides[side].pokemon[mon_id as usize].leech_seed
+                && opp_alive
+                && ab != "magicguard"
+            {
                 let d = self.apply_direct_damage(side, (max_hp / 8).max(1), "leechseed", false, 0);
                 if d > 0 {
                     let heal = if self.state.sides[1 - side]
                         .active_mon(0)
-                        .is_some_and(|p| p.item_id(&self.dex) == "bigroot")
+                        .is_some_and(|p| self.eff_item_id(p) == "bigroot")
                     {
                         poke_round_4096(d as u32, 5324).max(1) as u16
                     } else {
@@ -439,7 +501,7 @@ impl BattleEngine {
                     if ab == "liquidooze" {
                         let opp_mg = self.state.sides[1 - side]
                             .active_mon(0)
-                            .is_some_and(|p| p.ability_id(&self.dex) == "magicguard");
+                            .is_some_and(|p| self.eff_ability_id(p) == "magicguard");
                         if !opp_mg {
                             self.apply_direct_damage(1 - side, heal, "liquidooze", false, 0);
                         }
@@ -447,72 +509,121 @@ impl BattleEngine {
                         self.heal_mon(1 - side, heal, "leechseed");
                     }
                 }
+                if self.check_winner().is_some() {
+                    return;
+                }
             }
+        }
+
+        // Pass 3 (Order 9): Poison / Toxic (runs BEFORE Burn!)
+        for &side in &ordered_res {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-
-            // Status damage (Burn 1/16, Poison 1/8, Toxic n/16)
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            if ab == "magicguard" {
+                continue;
+            }
+            let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let st = self.state.sides[side].pokemon[mon_id as usize].status;
-            if !mg {
-                match st {
-                    Status::Brn => {
-                        let d = if ab == "heatproof" {
-                            (max_hp / 32).max(1)
-                        } else {
-                            (max_hp / 16).max(1)
-                        };
-                        self.apply_direct_damage(side, d, "brn", false, 0);
-                    }
-                    Status::Psn => {
-                        if ab == "poisonheal" {
-                            self.heal_mon(side, (max_hp / 8).max(1), "poisonheal");
-                        } else {
-                            self.apply_direct_damage(side, (max_hp / 8).max(1), "psn", false, 0);
+            match st {
+                Status::Psn => {
+                    if ab == "poisonheal" {
+                        self.heal_mon(side, (max_hp / 8).max(1), "poisonheal");
+                    } else {
+                        self.apply_direct_damage(side, (max_hp / 8).max(1), "psn", false, 0);
+                        if self.check_winner().is_some() {
+                            return;
                         }
                     }
-                    Status::Tox => {
-                        let c = {
-                            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                            m.toxic_counter = (m.toxic_counter + 1).min(15);
-                            m.toxic_counter
-                        };
-                        if ab == "poisonheal" {
-                            self.heal_mon(side, (max_hp / 8).max(1), "poisonheal");
-                        } else {
-                            // Exact Showdown `tox.onResidual`: `clampIntRange(baseMaxhp / 16, 1) * stage`
-                            let d = (max_hp / 16).max(1).saturating_mul(c as u16);
-                            self.apply_direct_damage(side, d, "tox", false, 0);
+                }
+                Status::Tox => {
+                    let c = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.toxic_counter = (m.toxic_counter + 1).min(15);
+                        m.toxic_counter
+                    };
+                    if ab == "poisonheal" {
+                        self.heal_mon(side, (max_hp / 8).max(1), "poisonheal");
+                    } else {
+                        let d = (max_hp / 16).max(1).saturating_mul(c as u16);
+                        self.apply_direct_damage(side, d, "tox", false, 0);
+                        if self.check_winner().is_some() {
+                            return;
                         }
                     }
-                    _ => {}
+                }
+                _ => {}
+            }
+        }
+
+        // Pass 4 (Order 10): Burn
+        for &side in &ordered_res {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            if self.state.sides[side].pokemon[mon_id as usize].fainted {
+                continue;
+            }
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
+            if ab != "magicguard"
+                && self.state.sides[side].pokemon[mon_id as usize].status == Status::Brn
+            {
+                let d = if ab == "heatproof" {
+                    (max_hp / 32).max(1)
+                } else {
+                    (max_hp / 16).max(1)
+                };
+                self.apply_direct_damage(side, d, "brn", false, 0);
+                if self.check_winner().is_some() {
+                    return;
+                }
+            }
+        }
+
+        // Pass 5 (Orders 12-13): Curse, Salt Cure, Partially Trapped
+        for &side in &ordered_res {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
+            if self.state.sides[side].pokemon[mon_id as usize].fainted {
+                continue;
+            }
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
+            let mg = ab == "magicguard";
+
+            if self.state.sides[side].pokemon[mon_id as usize].cursed && !mg {
+                self.apply_direct_damage(side, (max_hp / 4).max(1), "curse", false, 0);
+                if self.check_winner().is_some() {
+                    return;
                 }
             }
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-
-            // Ghost Curse residual (1/4 max HP, ord=12, blocked by Magic Guard)
-            if self.state.sides[side].pokemon[mon_id as usize].cursed && !mg {
-                self.apply_direct_damage(side, (max_hp / 4).max(1), "curse", false, 0);
-            }
-            if self.state.sides[side].pokemon[mon_id as usize].fainted {
-                continue;
-            }
-
-            // Salt Cure (Champions halves damage: 1/8 for Water/Steel, 1/16 others)
             if self.state.sides[side].pokemon[mon_id as usize].salt_cure && !mg {
                 let m = &self.state.sides[side].pokemon[mon_id as usize];
                 let ws = m.has_type(TypeId::Water) || m.has_type(TypeId::Steel);
                 let denom = self.config.salt_cure_denom(ws);
                 self.apply_direct_damage(side, (max_hp / denom).max(1), "saltcure", false, 0);
+                if self.check_winner().is_some() {
+                    return;
+                }
             }
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-
-            // Partially trapped (`Wrap`, `Bind`, `Fire Spin`, `Whirlpool`, `Sand Tomb`, `Infestation`,
-            // `Magma Storm`, `Snap Trap`, `Thunder Cage` — ord=13, duration decrements before damage!)
             if self.state.sides[side].pokemon[mon_id as usize].partially_trapped_turns > 0 {
                 let (rem, band) = {
                     let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -542,10 +653,59 @@ impl BattleEngine {
                         false,
                         0,
                     );
+                    if self.check_winner().is_some() {
+                        return;
+                    }
                 }
             }
+        }
+
+        // Pass 6 (Orders 14-28): Octolock, Syrup Bomb, Magnet Rise, Orbs, Speed Boost/Slow Start,
+        // Taunt/Encore/Disable/ThroatChop/HealBlock/Yawn/Perish, and Emergency Exit
+        for &side in &ordered_res {
+            let Some(mon_id) = self.state.sides[side].active[0] else {
+                continue;
+            };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
+            }
+            let item = self
+                .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            let ab = self
+                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
+                .to_string();
+            let orig_hp_res = orig_hp[side];
+
+            // Octolock (order 14: -1 Def, -1 SpD while foe active)
+            if self.state.sides[side].pokemon[mon_id as usize].octolock {
+                let foe_active = self.state.sides[1 - side]
+                    .active_mon(0)
+                    .is_some_and(|om| !om.fainted && om.active_turns > 0);
+                if foe_active {
+                    self.apply_stat_boost(side, 1, -1, true);
+                    self.apply_stat_boost(side, 3, -1, true);
+                } else {
+                    self.state.sides[side].pokemon[mon_id as usize].octolock = false;
+                }
+            }
+            // Syrup Bomb (order 14, duration 4: -1 Spe while foe active)
+            if self.state.sides[side].pokemon[mon_id as usize].syrup_bomb_turns > 0 {
+                let foe_active = self.state.sides[1 - side]
+                    .active_mon(0)
+                    .is_some_and(|om| !om.fainted);
+                if !foe_active {
+                    self.state.sides[side].pokemon[mon_id as usize].syrup_bomb_turns = 0;
+                } else {
+                    self.apply_stat_boost(side, 4, -1, true);
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.syrup_bomb_turns = m.syrup_bomb_turns.saturating_sub(1);
+                }
+            }
+            // Magnet Rise (order 18, duration 5)
+            if self.state.sides[side].pokemon[mon_id as usize].magnet_rise_turns > 0 {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.magnet_rise_turns -= 1;
             }
 
             // Flame Orb / Toxic Orb activation (Reg M-D newly legal items)
@@ -1102,6 +1262,25 @@ impl BattleEngine {
                     mon.stall_turns -= 1;
                     if mon.stall_turns == 0 {
                         mon.protect_counter = 0;
+                    }
+                }
+                if mon.ally_switch_turns > 0 {
+                    mon.ally_switch_turns -= 1;
+                    if mon.ally_switch_turns == 0 {
+                        mon.ally_switch_counter = 0;
+                    }
+                }
+                if mon.lock_on_turns > 0 {
+                    mon.lock_on_turns -= 1;
+                }
+                if mon.uproar_turns > 0 {
+                    let is_struggle = mon
+                        .last_move_idx
+                        .is_some_and(|i| self.dex.moves[i].id == "struggle");
+                    if mon.throat_chop_turns > 0 || is_struggle {
+                        mon.uproar_turns = 0;
+                    } else {
+                        mon.uproar_turns -= 1;
                     }
                 }
             }

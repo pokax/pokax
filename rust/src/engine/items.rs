@@ -392,13 +392,15 @@ impl BattleEngine {
             || mon.disable_turns > 0
             || mon.attracted
             || mon.heal_block_turns > 0
+            || mon.torment
         {
-            let (had_t, had_e, had_d, had_a, had_hb) = (
+            let (had_t, had_e, had_d, had_a, had_hb, had_tor) = (
                 mon.taunt_turns > 0,
                 mon.encore_turns > 0,
                 mon.disable_turns > 0,
                 mon.attracted,
                 mon.heal_block_turns > 0,
+                mon.torment,
             );
             self.consume_held_item(side, mon_id);
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -409,6 +411,7 @@ impl BattleEngine {
             m.disable_move_idx = None;
             m.attracted = false;
             m.heal_block_turns = 0;
+            m.torment = false;
             self.emit_public(PkAIEvent::RevealItem {
                 side: pk_side(side),
                 slot: Slot::A,
@@ -422,6 +425,7 @@ impl BattleEngine {
                 (had_d, "disable"),
                 (had_a, "attract"),
                 (had_hb, "healblock"),
+                (had_tor, "torment"),
             ] {
                 if flag {
                     self.emit_public(PkAIEvent::Volatile {

@@ -230,6 +230,10 @@ pub struct MoveData {
     pub future_move: bool,
     pub fail_copycat: bool,
     pub no_sleep_talk: bool,
+    pub fail_instruct: bool,
+    pub sleep_usable: bool,
+    pub calls_move: bool,
+    pub breaks_protect: bool,
     pub cant_use_twice: bool,
     pub minimize_boost: bool,
     pub wind: bool,
@@ -251,6 +255,9 @@ pub struct ItemData {
     pub is_mega_stone: bool,
     pub is_berry: bool,
     pub ignore_klutz: bool,
+    pub fling_power: u16,
+    pub fling_status: Option<String>,
+    pub fling_flinch: bool,
     pub callbacks: Vec<String>,
     pub core_ref: bool,
     pub support: SupportStatus,
@@ -547,6 +554,80 @@ pub fn is_implemented_move(id: &str) -> bool {
             | "healingwish"
             | "destinybond"
             | "perishsong"
+            // Stage 3A: 73 newly implemented Reg M-D moves
+            | "acupressure"
+            | "afteryou"
+            | "allyswitch"
+            | "aquaring"
+            | "attract"
+            | "aurawheel"
+            | "batonpass"
+            | "beatup"
+            | "belch"
+            | "bugbite"
+            | "burnup"
+            | "conversion"
+            | "conversion2"
+            | "corrosivegas"
+            | "courtchange"
+            | "doodle"
+            | "doubleshock"
+            | "dragoncheer"
+            | "electrify"
+            | "entrainment"
+            | "fairylock"
+            | "fling"
+            | "followme"
+            | "forestscurse"
+            | "gastroacid"
+            | "guardsplit"
+            | "guardswap"
+            | "healpulse"
+            | "helpinghand"
+            | "imprison"
+            | "ingrain"
+            | "instruct"
+            | "lastresort"
+            | "lockon"
+            | "magicroom"
+            | "magneticflux"
+            | "magnetrise"
+            | "minimize"
+            | "noretreat"
+            | "octolock"
+            | "orderup"
+            | "pluck"
+            | "pollenpuff"
+            | "powersplit"
+            | "powerswap"
+            | "powertrick"
+            | "quash"
+            | "quickguard"
+            | "ragepowder"
+            | "recycle"
+            | "reflecttype"
+            | "revivalblessing"
+            | "roleplay"
+            | "round"
+            | "shellsidearm"
+            | "simplebeam"
+            | "skillswap"
+            | "smackdown"
+            | "speedswap"
+            | "spite"
+            | "spitup"
+            | "stockpile"
+            | "stuffcheeks"
+            | "swallow"
+            | "syrupbomb"
+            | "teatime"
+            | "torment"
+            | "transform"
+            | "trickortreat"
+            | "uproar"
+            | "wideguard"
+            | "wonderroom"
+            | "worryseed"
     )
 }
 
@@ -1222,6 +1303,19 @@ impl Dex {
                     future_move: flag("futuremove"),
                     fail_copycat: flag("failcopycat"),
                     no_sleep_talk: flag("nosleeptalk"),
+                    fail_instruct: flag("failinstruct"),
+                    sleep_usable: mv
+                        .get("sleepUsable")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    calls_move: mv
+                        .get("callsMove")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
+                    breaks_protect: mv
+                        .get("breaksProtect")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     cant_use_twice: flag("cantusetwice"),
                     minimize_boost: flag("minimize"),
                     wind: flag("wind"),
@@ -1296,6 +1390,10 @@ impl Dex {
                 future_move: false,
                 fail_copycat: true,
                 no_sleep_talk: true,
+                fail_instruct: true,
+                sleep_usable: false,
+                calls_move: false,
+                breaks_protect: false,
                 cant_use_twice: false,
                 minimize_boost: false,
                 wind: false,
@@ -1340,6 +1438,24 @@ impl Dex {
                     }
                 }
                 let is_berry = iv.get("isBerry").and_then(|v| v.as_bool()).unwrap_or(false);
+                let fling_obj = iv.get("fling").and_then(|v| v.as_object());
+                let fling_power = if is_mega_stone {
+                    0
+                } else if let Some(fo) = fling_obj {
+                    fo.get("basePower").and_then(|v| v.as_u64()).unwrap_or(0) as u16
+                } else if is_berry {
+                    10
+                } else {
+                    0
+                };
+                let fling_status = fling_obj
+                    .and_then(|fo| fo.get("status"))
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let fling_flinch = fling_obj
+                    .and_then(|fo| fo.get("volatileStatus"))
+                    .and_then(|v| v.as_str())
+                    == Some("flinch");
                 let ignore_klutz = matches!(
                     id.as_str(),
                     "abilityshield"
@@ -1377,6 +1493,9 @@ impl Dex {
                     is_mega_stone,
                     is_berry,
                     ignore_klutz,
+                    fling_power,
+                    fling_status,
+                    fling_flinch,
                     callbacks,
                     core_ref,
                     support,

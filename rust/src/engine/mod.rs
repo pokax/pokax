@@ -167,6 +167,8 @@ pub struct BattleEngine {
     /// True while `execute_action_queue` still has unexecuted actions after the current one
     /// (mirrors Showdown `!!this.queue.peek()`, used by `Cud Chew`).
     pub(super) queue_has_more: bool,
+    pub(super) pending_instruct_side: Option<usize>,
+    pub(super) round_used_this_turn: bool,
     /// Cached per-side action speed mirroring Showdown's `pokemon.speed` (updated only at
     /// `switchIn` pre-hazards, `commitChoices`, `battle.js:2444` before `move`, and `residual`).
     pub(super) cached_speed: [i32; 2],
@@ -273,7 +275,7 @@ impl BattleEngine {
             field: FieldState::default(),
             winner: None,
             end_reason: None,
-            last_self_ko_side: None,
+            last_fainted_side: None,
         };
         let mut engine = Self {
             dex,
@@ -288,6 +290,8 @@ impl BattleEngine {
             pending_queue: Vec::new(),
             mid_turn_pivot: false,
             queue_has_more: false,
+            pending_instruct_side: None,
+            round_used_this_turn: false,
             cached_speed: [0, 0],
         };
         engine.emit_initial_events();
@@ -493,9 +497,17 @@ impl BattleEngine {
                     mask[ACT_NOOP] = true;
                     return mask;
                 }
-                for p in &self.state.sides[side].pokemon {
-                    if p.brought && !p.fainted && !p.is_active && (p.mon_id as usize) < 6 {
-                        mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                if self.state.sides[side].revival_blessing_pending {
+                    for p in &self.state.sides[side].pokemon {
+                        if p.brought && p.fainted && (p.mon_id as usize) < 6 {
+                            mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                        }
+                    }
+                } else {
+                    for p in &self.state.sides[side].pokemon {
+                        if p.brought && !p.fainted && !p.is_active && (p.mon_id as usize) < 6 {
+                            mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                        }
                     }
                 }
                 if !mask.iter().any(|&x| x) {
@@ -515,13 +527,34 @@ impl BattleEngine {
             mask[ACT_MOVE_BASE] = true;
             return mask;
         }
-        // Locked multi-turn move (`Outrage`, `Thrash`, `Petal Dance`, `Raging Fury`): ONLY locked slot, no switch/Mega!
+        // Locked multi-turn move (`Outrage`, `Thrash`, `Petal Dance`, `Raging Fury`, `Uproar`, two-turn charge):
+        // ONLY locked slot, no switch/Mega!
         if active.locked_move_turns > 0 {
             if let Some(lslot) = active.locked_move_slot {
                 if (lslot as usize) < 4 {
                     mask[ACT_MOVE_BASE + lslot as usize] = true;
                     return mask;
                 }
+            }
+        }
+        if active.uproar_turns > 0 {
+            if let Some(uslot) = active
+                .moves_slice()
+                .iter()
+                .position(|ms| self.dex.moves[ms.move_idx].id == "uproar")
+            {
+                mask[ACT_MOVE_BASE + uslot] = true;
+                return mask;
+            }
+        }
+        if let Some(tt_idx) = active.two_turn_move_idx {
+            if let Some(tslot) = active
+                .moves_slice()
+                .iter()
+                .position(|ms| ms.move_idx == tt_idx)
+            {
+                mask[ACT_MOVE_BASE + tslot] = true;
+                return mask;
             }
         }
         let can_mega = self
@@ -543,6 +576,16 @@ impl BattleEngine {
         } else {
             None
         };
+        let torment_midx = if active.torment {
+            active
+                .last_move_idx
+                .filter(|&i| self.dex.moves[i].id != "struggle")
+        } else {
+            None
+        };
+        let opp_imprison_mon = self.state.sides[1 - side]
+            .active_mon(0)
+            .filter(|om| !om.fainted && om.imprison);
 
         let mut any_move = false;
         for (slot, ms) in active.moves_slice().iter().enumerate() {
@@ -559,8 +602,17 @@ impl BattleEngine {
                     continue;
                 }
             }
-            if disable_midx == Some(ms.move_idx) {
+            if disable_midx == Some(ms.move_idx) || torment_midx == Some(ms.move_idx) {
                 continue;
+            }
+            if let Some(om) = opp_imprison_mon {
+                if om
+                    .moves_slice()
+                    .iter()
+                    .any(|oms| oms.move_idx == ms.move_idx)
+                {
+                    continue;
+                }
             }
             let md = &self.dex.moves[ms.move_idx];
             if md.category == MoveCategory::Status && (has_av || taunted) {
@@ -570,6 +622,15 @@ impl BattleEngine {
                 && active.active_move_actions > 0
             {
                 continue;
+            }
+            // Champions `lastresort` `onDisableMove`: disabled unless >= 2 moves and all other moves used
+            if md.id == "lastresort" {
+                let n = active.num_moves as usize;
+                let all_others_used =
+                    n >= 2 && (0..n).all(|j| j == slot || ((active.move_used_mask >> j) & 1) != 0);
+                if !all_others_used {
+                    continue;
+                }
             }
             if gravity && md.gravity_blocked {
                 continue;
@@ -616,7 +677,12 @@ impl BattleEngine {
         if self.state.field.fairy_lock > 0 {
             return true;
         }
-        if active.trapped_by_move || active.partially_trapped_turns > 0 {
+        if active.trapped_by_move
+            || active.partially_trapped_turns > 0
+            || active.ingrain
+            || active.octolock
+            || active.no_retreat
+        {
             return true;
         }
         let opp = 1 - side;
@@ -681,9 +747,12 @@ impl BattleEngine {
                     }
                 }
                 let can_mega = (0..4).any(|ms| bmask[ACT_MEGA_MOVE_BASE + ms]);
-                let locked_or_recharge = self.state.sides[side]
-                    .active_mon(0)
-                    .is_some_and(|p| p.must_recharge || p.locked_move_turns > 0);
+                let locked_or_recharge = self.state.sides[side].active_mon(0).is_some_and(|p| {
+                    p.must_recharge
+                        || p.locked_move_turns > 0
+                        || p.uproar_turns > 0
+                        || p.two_turn_move_idx.is_some()
+                });
                 let trapped = self.state.phase == Phase::Turn
                     && (self.is_trapped(side) || locked_or_recharge);
                 let slot_req = if self.state.phase == Phase::TeamPreview {
@@ -744,9 +813,12 @@ impl BattleEngine {
                 }
             }
             let can_mega = (0..4).any(|ms| bmask[ACT_MEGA_MOVE_BASE + ms]);
-            let locked_or_recharge = self.state.sides[side]
-                .active_mon(0)
-                .is_some_and(|p| p.must_recharge || p.locked_move_turns > 0);
+            let locked_or_recharge = self.state.sides[side].active_mon(0).is_some_and(|p| {
+                p.must_recharge
+                    || p.locked_move_turns > 0
+                    || p.uproar_turns > 0
+                    || p.two_turn_move_idx.is_some()
+            });
             let trapped =
                 self.state.phase == Phase::Turn && (self.is_trapped(side) || locked_or_recharge);
             let mut own_stats = Vec::new();

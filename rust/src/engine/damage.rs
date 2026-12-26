@@ -20,25 +20,42 @@ impl BattleEngine {
         let atk = self.state.sides[atk_side].active_mon(0)?;
         let gravity = self.state.field.gravity > 0;
         let def_item = self.eff_item_id(def);
-        // Air Balloon grants Ground immunity while held (unless Gravity)
-        if mv.move_type == TypeId::Ground && def_item == "airballoon" && !gravity {
+        let gravity_grounded = gravity || def.ingrain || def.smack_down;
+        let forced_grounded = gravity_grounded || def_item == "ironball";
+        // Air Balloon / Magnet Rise grant Ground immunity while not forced grounded
+        if mv.move_type == TypeId::Ground
+            && !forced_grounded
+            && (def_item == "airballoon" || def.magnet_rise_turns > 0)
+        {
             return None;
         }
-        // Iron Ball grounds Flying types and makes Ground moves neutral (0) against them
-        if mv.move_type == TypeId::Ground
-            && def_item == "ironball"
+        // Iron Ball (`onEffectiveness`): Ground hits Flying-types for 1x neutral (returns 0 for every type)
+        // unless overridden by Gravity / Ingrain / Smack Down (or Flying stripped by Roost).
+        if def_item == "ironball"
+            && !gravity_grounded
+            && !def.roost_grounded
+            && mv.move_type == TypeId::Ground
             && def.has_type(TypeId::Flying)
-            && !gravity
         {
             return Some(0);
         }
-        let (eff_types, eff_has_second) = if def.roost_grounded && def.has_type(TypeId::Flying) {
+        let (eff_types, eff_has_second) = if (def.roost_grounded
+            || (mv.move_type == TypeId::Ground && forced_grounded))
+            && def.has_type(TypeId::Flying)
+        {
             if !def.has_second_type {
-                ([TypeId::Normal, TypeId::Normal], false)
+                let fallback = if def.roost_grounded {
+                    TypeId::Normal
+                } else {
+                    TypeId::Typeless
+                };
+                ([fallback, fallback], false)
             } else if def.types[0] == TypeId::Flying {
                 ([def.types[1], def.types[1]], false)
-            } else {
+            } else if def.types[1] == TypeId::Flying {
                 ([def.types[0], def.types[0]], false)
+            } else {
+                (def.types, def.has_second_type)
             }
         } else {
             (def.types, def.has_second_type)
@@ -46,6 +63,19 @@ impl BattleEngine {
         let mut eff = self
             .dex
             .type_effectiveness(mv.move_type, eff_types, eff_has_second);
+        if let Some(at) = def.added_type {
+            let skip_added_fly =
+                at == TypeId::Flying && mv.move_type == TypeId::Ground && forced_grounded;
+            if !skip_added_fly {
+                match (
+                    eff,
+                    self.dex.type_effectiveness(mv.move_type, [at, at], false),
+                ) {
+                    (Some(a), Some(b)) => eff = Some(a + b),
+                    _ => eff = None,
+                }
+            }
+        }
         // Freeze-Dry is super-effective against Water
         if mv.id == "freezedry" && def.has_type(TypeId::Water) {
             eff = Some(eff.unwrap_or(0) + 2);
@@ -86,8 +116,16 @@ impl BattleEngine {
     ) -> (u16, bool, i8) {
         let atk_mon = *self.state.sides[side].active_mon(0).unwrap();
         let def_mon = *self.state.sides[opp].active_mon(0).unwrap();
-        let atk_ab = atk_mon.ability_id(&self.dex);
-        let def_ab = def_mon.ability_id(&self.dex);
+        let atk_ab = if atk_mon.gastro_acid {
+            ""
+        } else {
+            atk_mon.ability_id(&self.dex)
+        };
+        let def_ab = if def_mon.gastro_acid {
+            ""
+        } else {
+            def_mon.ability_id(&self.dex)
+        };
         let mold_breaker = matches!(atk_ab, "moldbreaker" | "teravolt" | "turboblaze");
         let is_phys = mv.category == MoveCategory::Physical;
         let bypass_sub = mv.sound || mv.bypass_sub || matches!(atk_ab, "infiltrator" | "stalwart");
@@ -283,7 +321,36 @@ impl BattleEngine {
             "payback" if !def_mon.newly_switched && !has_remaining_move => bp *= 2,
             "assurance" if def_mon.hurt_this_turn => bp *= 2,
             "stompingtantrum" | "temperflare" if atk_mon.move_last_turn_failed => bp *= 2,
+            "round" if atk_mon.round_boosted => bp *= 2,
+            "spitup" => bp = atk_mon.stockpile_layers as u32 * 100,
+            "beatup" => {
+                let mut cur = 0u8;
+                let mut hit_bp = 5u32;
+                for &pid in &self.state.sides[side].party_order {
+                    let ally = &self.state.sides[side].pokemon[pid as usize];
+                    if ally.mon_id == atk_mon.mon_id
+                        || (!ally.fainted && ally.status == Status::None)
+                    {
+                        if cur == hit_i {
+                            let base_atk = self.dex.species[ally.base_species_idx].base_stats[1];
+                            hit_bp = 5 + (base_atk as u32 / 10);
+                            break;
+                        }
+                        cur += 1;
+                    }
+                }
+                bp = hit_bp;
+            }
             _ => {}
+        }
+        // Solar Beam / Solar Blade weakened 0.5x in Rain / Sand / Snow
+        if matches!(mv.id.as_str(), "solarbeam" | "solarblade")
+            && matches!(
+                self.effective_weather(),
+                Weather::Rain | Weather::Sand | Weather::Snow
+            )
+        {
+            bp_mod = chain_mod(bp_mod, 2048);
         }
         if !mold_breaker && def_ab == "dryskin" && mv.move_type == TypeId::Fire {
             bp_mod = chain_mod(bp_mod, 5120);
@@ -426,11 +493,16 @@ impl BattleEngine {
         }
         bp = poke_round_4096(bp, bp_mod).max(1);
 
-        // Offensive & defensive stats
-        let atk_stat_idx = mv
+        // Offensive & defensive stats (Wonder Room swaps Def <-> SpD stored stats!)
+        let wonder = self.state.field.wonder_room > 0;
+        let mut atk_stat_idx = mv
             .override_offensive_stat
             .map(|x| x as usize)
             .unwrap_or(if is_phys { 1 } else { 3 });
+        if wonder && atk_stat_idx == 2 {
+            // Wonder Room `onModifyMove` shifts `Body Press` `overrideOffensiveStat` from `def` to `spd`
+            atk_stat_idx = 4;
+        }
         let def_stat_idx = mv
             .override_defensive_stat
             .map(|x| x as usize)
@@ -458,8 +530,22 @@ impl BattleEngine {
             atk_stage = 0;
         }
 
-        let mut attack = apply_boost(atk_source.stats[atk_stat_idx] as u32, atk_stage);
-        let mut defense = apply_boost(def_mon.stats[def_stat_idx] as u32, def_stage);
+        let atk_raw_idx = if wonder && atk_stat_idx == 2 {
+            4
+        } else if wonder && atk_stat_idx == 4 {
+            2
+        } else {
+            atk_stat_idx
+        };
+        let def_raw_idx = if wonder && def_stat_idx == 2 {
+            4
+        } else if wonder && def_stat_idx == 4 {
+            2
+        } else {
+            def_stat_idx
+        };
+        let mut attack = apply_boost(atk_source.stats[atk_raw_idx] as u32, atk_stage);
+        let mut defense = apply_boost(def_mon.stats[def_raw_idx] as u32, def_stage);
 
         // Hustle uses `this.modify` directly (un-chained), all other Atk/SpA/Def/SpD use `chainModify`!
         if is_phys && atk_ab == "hustle" {
@@ -692,6 +778,16 @@ impl BattleEngine {
             final_mod = chain_mod(final_mod, 8192);
         }
         if def_mon.glaive_rush {
+            final_mod = chain_mod(final_mod, 8192);
+        }
+        if def_mon.minimize && mv.minimize_boost {
+            final_mod = chain_mod(final_mod, 8192);
+        }
+        if (def_mon.semi_invuln == crate::state::SemiInvuln::Underground
+            && matches!(mv.id.as_str(), "earthquake" | "magnitude"))
+            || (def_mon.semi_invuln == crate::state::SemiInvuln::Underwater
+                && matches!(mv.id.as_str(), "surf" | "whirlpool"))
+        {
             final_mod = chain_mod(final_mod, 8192);
         }
         // 18 Type-Resist Berries (Chilan Berry on any Normal hit; 17 SE berries on eff > 0; skipped on Sub/Unnerve/Klutz/Magic Room)
@@ -1085,17 +1181,19 @@ impl BattleEngine {
             }
         }
 
-        // Cursed Body (`onDamagingHit`: fires even if defender fainted! 30% disables move for 4 turns)
+        // Cursed Body (`onDamagingHit`: rolls 3/10 BEFORE `addVolatile('disable')` checks Aroma Veil!)
         if def_ab == "cursedbody"
             && !mv.future_move
             && mv.id != "struggle"
             && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
         {
-            let can_disable = {
-                let am = &self.state.sides[atk_side].pokemon[atk_id as usize];
-                am.disable_turns == 0 && self.eff_ability_id(am) != "aromaveil"
-            };
-            if can_disable && self.rng.chance(3, 10) {
+            let not_disabled =
+                self.state.sides[atk_side].pokemon[atk_id as usize].disable_turns == 0;
+            if not_disabled
+                && self.rng.chance(3, 10)
+                && self.eff_ability_id(&self.state.sides[atk_side].pokemon[atk_id as usize])
+                    != "aromaveil"
+            {
                 if let Some(m_idx) = self.dex.move_idx(&mv.id) {
                     let has_pp = self.state.sides[atk_side].pokemon[atk_id as usize]
                         .moves_slice()
@@ -1705,6 +1803,12 @@ impl BattleEngine {
                                     sub_hp: None,
                                 });
                             }
+                        } else if vs == "syrupbomb"
+                            && self.state.sides[def_side].pokemon[def_id as usize].syrup_bomb_turns
+                                == 0
+                        {
+                            self.state.sides[def_side].pokemon[def_id as usize].syrup_bomb_turns =
+                                4;
                         } else if vs == "confusion"
                             && !safe
                             && !(self.state.field.terrain == Terrain::Misty
@@ -1842,14 +1946,17 @@ impl BattleEngine {
             effectiveness,
         });
         if died {
+            self.state.last_fainted_side = Some(side as u8);
             self.state.sides[side].total_fainted =
                 self.state.sides[side].total_fainted.saturating_add(1);
-            // Trapper fainting releases trapped foe (Mean Look / Block / Spirit Shackle / Jaw Lock / partiallytrapped)
+            // Trapper fainting releases trapped foe (Mean Look / Block / Spirit Shackle / Jaw Lock / partiallytrapped / Lock-On / Syrup Bomb / Octolock)
             if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
                 opp_mon.trapped_by_move = false;
                 opp_mon.partially_trapped_turns = 0;
                 opp_mon.partially_trapped_band = false;
                 opp_mon.attracted = false;
+                opp_mon.syrup_bomb_turns = 0;
+                opp_mon.octolock = false;
             }
             // Revert Transform and non-permanent battle formes (Aegislash-Blade, Castform-*, Morpeko-Hangry, Cramorant-*) on faint!
             {
@@ -1925,8 +2032,12 @@ impl BattleEngine {
             return false;
         }
         if st == Status::Slp
-            && self.state.field.terrain == Terrain::Electric
-            && self.is_grounded(mon)
+            && ((self.state.field.terrain == Terrain::Electric && self.is_grounded(mon))
+                || (0..2).any(|s| {
+                    self.state.sides[s]
+                        .active_mon(0)
+                        .is_some_and(|am| !am.fainted && am.uproar_turns > 0)
+                }))
         {
             return false;
         }

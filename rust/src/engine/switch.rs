@@ -46,6 +46,7 @@ impl BattleEngine {
                     cur.types = sp.types;
                     cur.has_second_type = sp.has_second_type;
                     cur.stats[1..6].copy_from_slice(&new_stats[1..6]);
+                    cur.orig_stats[1..6].copy_from_slice(&new_stats[1..6]);
                     cur.hero_transformed = true;
                     cur.hero_message_displayed = false;
                 }
@@ -84,8 +85,31 @@ impl BattleEngine {
         reason: &str,
         apply_hazards: bool,
     ) {
+        let is_baton_pass = std::mem::take(&mut self.state.sides[side].pending_baton_pass);
+        let mut bp_snapshot = None;
         if let Some(prev_id) = self.state.sides[side].active[0] {
             if prev_id != to_mon {
+                if is_baton_pass {
+                    let prev_ro = self.state.sides[side].pokemon[prev_id as usize];
+                    bp_snapshot = Some((
+                        prev_ro.boosts,
+                        prev_ro.substitute_hp,
+                        prev_ro.leech_seed,
+                        prev_ro.focus_energy,
+                        prev_ro.confusion_turns,
+                        prev_ro.cursed,
+                        prev_ro.perish_turns,
+                        prev_ro.ingrain,
+                        prev_ro.aqua_ring,
+                        prev_ro.magnet_rise_turns,
+                        prev_ro.no_retreat,
+                        prev_ro.octolock,
+                        prev_ro.power_trick,
+                        prev_ro.gastro_acid,
+                        prev_ro.partially_trapped_turns,
+                        prev_ro.partially_trapped_band,
+                    ));
+                }
                 let prev = &mut self.state.sides[side].pokemon[prev_id as usize];
                 prev.clear_volatiles_on_switch_out();
                 // Revert non-permanent forme changes (Aegislash-Blade, Castform-*, Cramorant-*, Morpeko-Hangry)
@@ -106,12 +130,16 @@ impl BattleEngine {
                 let sp = &self.dex.species[prev.species_idx];
                 prev.types = sp.types;
                 prev.has_second_type = sp.has_second_type;
-                // Trapping moves and Attract release foe on switch-out
+                prev.added_type = None;
+                // Trapping moves, Attract, Syrup Bomb, and Octolock release foe on switch-out
+                // (Note: `lockon` volatile persists on foe until duration expires, bound to `lock_on_target`!)
                 if let Some(opp_mon) = self.state.sides[1 - side].active_mon_mut(0) {
                     opp_mon.trapped_by_move = false;
                     opp_mon.partially_trapped_turns = 0;
                     opp_mon.partially_trapped_band = false;
                     opp_mon.attracted = false;
+                    opp_mon.syrup_bomb_turns = 0;
+                    opp_mon.octolock = false;
                 }
             }
         }
@@ -153,6 +181,54 @@ impl BattleEngine {
             mon.illusion_mon_id = illusion_target;
             if shed_sub > 0 {
                 mon.substitute_hp = shed_sub;
+            }
+            if let Some((
+                boosts,
+                sub_hp,
+                leech_seed,
+                focus_energy,
+                confusion_turns,
+                cursed,
+                perish_turns,
+                ingrain,
+                aqua_ring,
+                magnet_rise_turns,
+                no_retreat,
+                octolock,
+                power_trick,
+                gastro_acid,
+                pt_turns,
+                pt_band,
+            )) = bp_snapshot
+            {
+                mon.boosts = boosts;
+                mon.substitute_hp = sub_hp;
+                mon.leech_seed = leech_seed;
+                mon.focus_energy = focus_energy;
+                mon.confusion_turns = confusion_turns;
+                mon.cursed = cursed;
+                mon.perish_turns = perish_turns;
+                mon.ingrain = ingrain;
+                mon.aqua_ring = aqua_ring;
+                mon.magnet_rise_turns = magnet_rise_turns;
+                mon.no_retreat = no_retreat;
+                mon.octolock = octolock;
+                if power_trick {
+                    mon.power_trick = true;
+                    mon.stats.swap(1, 2);
+                }
+                if gastro_acid {
+                    let cant_sup = mon
+                        .ability_idx
+                        .is_some_and(|ai| self.dex.abilities[ai].cant_suppress);
+                    let shield = self.state.field.magic_room == 0
+                        && mon.item_id(&self.dex) == "abilityshield";
+                    if !cant_sup && !shield {
+                        mon.gastro_acid = true;
+                    }
+                }
+                mon.partially_trapped_turns = pt_turns;
+                mon.partially_trapped_band = pt_band;
             }
             let apparent_sp_idx = apparent_sp_override.unwrap_or(mon.species_idx);
             (
@@ -505,70 +581,7 @@ impl BattleEngine {
                 self.apply_stat_boost(side, 2, 1, false);
             }
             "trace" => {
-                // Trace (`onUpdate` / switch-in / Mega Evolution — e.g., Mega Meowstic-F, Gardevoir, Porygon2)
-                let opp_ab_info = self.state.sides[opp].active_mon(0).and_then(|om| {
-                    if om.fainted {
-                        return None;
-                    }
-                    let idx = om.ability_idx?;
-                    let oid = self.dex.abilities[idx].id.as_str();
-                    let untraceable = matches!(
-                        oid,
-                        "trace"
-                            | "disguise"
-                            | "iceface"
-                            | "battlebond"
-                            | "commander"
-                            | "illusion"
-                            | "imposter"
-                            | "multitype"
-                            | "rkssystem"
-                            | "stancechange"
-                            | "zenmode"
-                            | "schooling"
-                            | "shieldsdown"
-                            | "powerconstruct"
-                            | "gulpmissile"
-                            | "hungerswitch"
-                            | "zerotohero"
-                            | "protosynthesis"
-                            | "quarkdrive"
-                            | "embodyaspectteal"
-                            | "embodyaspecthearthflame"
-                            | "embodyaspectwellspring"
-                            | "embodyaspectcornerstone"
-                            | "teraformzero"
-                            | "terashell"
-                            | "terashift"
-                            | "poisonpuppeteer"
-                    );
-                    if untraceable {
-                        None
-                    } else {
-                        Some((idx, oid.to_string()))
-                    }
-                });
-                if let Some((opp_idx, opp_ab_name)) = opp_ab_info {
-                    // Exact Showdown `trace.onUpdate`: calls `this.sample(possibleTargets)` (1 PRNG draw!)
-                    let chosen = self.rng.sample(&[opp_idx]);
-                    self.state.sides[side].pokemon[mon_id as usize].ability_idx = Some(chosen);
-                    self.emit_public(PkAIEvent::AbilityChange {
-                        side: pk_side(side),
-                        slot: Slot::A,
-                        mon_id: pk_mon(mon_id),
-                        ability: opp_ab_name.clone(),
-                        old_ability: Some("trace".to_string()),
-                    });
-                    if let Some(oid) = self.state.sides[opp].active[0] {
-                        self.emit_public(PkAIEvent::RevealAbility {
-                            side: pk_side(opp),
-                            slot: Slot::A,
-                            mon_id: pk_mon(oid),
-                            ability: opp_ab_name,
-                        });
-                    }
-                    self.trigger_switch_in_ability(side);
-                }
+                self.try_trace_ability(side);
             }
             "download" => {
                 let boost_stat = self.state.sides[opp].active_mon(0).and_then(|opp_mon| {
@@ -895,6 +908,7 @@ impl BattleEngine {
             m.species_idx = target.species_idx;
             m.types = target.types;
             m.has_second_type = target.has_second_type;
+            m.added_type = target.added_type;
             m.stats[1..6].copy_from_slice(&target.stats[1..6]);
             m.moves = new_moves;
             m.num_moves = target.num_moves;
@@ -952,6 +966,49 @@ impl BattleEngine {
             }
         }
         true
+    }
+
+    /// Trace `onUpdate`: fires on switch-in, Mega Evolution, AND when a new traceable foe enters!
+    pub(super) fn try_trace_ability(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else {
+            return;
+        };
+        if self.state.sides[side].pokemon[mon_id as usize].fainted
+            || self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]) != "trace"
+        {
+            return;
+        }
+        let opp = 1 - side;
+        let opp_ab_info = self.state.sides[opp].active_mon(0).and_then(|om| {
+            if om.fainted {
+                return None;
+            }
+            let idx = om.ability_idx?;
+            if self.dex.abilities[idx].no_trace {
+                return None;
+            }
+            Some((idx, self.dex.abilities[idx].id.clone()))
+        });
+        if let Some((opp_idx, opp_ab_name)) = opp_ab_info {
+            let chosen = self.rng.sample(&[opp_idx]);
+            self.state.sides[side].pokemon[mon_id as usize].ability_idx = Some(chosen);
+            self.emit_public(PkAIEvent::AbilityChange {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                ability: opp_ab_name.clone(),
+                old_ability: Some("trace".to_string()),
+            });
+            if let Some(oid) = self.state.sides[opp].active[0] {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(oid),
+                    ability: opp_ab_name,
+                });
+            }
+            self.trigger_switch_in_ability(side);
+        }
     }
 
     /// Exact Showdown `Battle.skillSwap` (used by `Wandering Spirit` and `Skill Swap` move).
@@ -1144,6 +1201,7 @@ impl BattleEngine {
                     .compute_stats(sp.base_stats, mon.sp, mon.ivs, mon.nature, mon.level);
             // HP stays unchanged on Mega Evolution
             mon.stats[1..6].copy_from_slice(&new_stats[1..6]);
+            mon.orig_stats[1..6].copy_from_slice(&new_stats[1..6]);
         }
         // `formeChange` refreshes cached `pokemon.speed` immediately before `runAction`'s `eachEvent('Update')`
         self.cached_speed[side] = self.effective_action_speed(side);

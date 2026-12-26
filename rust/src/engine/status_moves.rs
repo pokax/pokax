@@ -254,7 +254,7 @@ impl BattleEngine {
                             let m = &self.state.sides[s].pokemon[mid as usize];
                             !m.fainted
                                 && m.perish_turns == 0
-                                && m.ability_id(&self.dex) != "soundproof"
+                                && self.eff_ability_id(m) != "soundproof"
                         };
                         if ok {
                             self.state.sides[s].pokemon[mid as usize].perish_turns = 4;
@@ -273,6 +273,332 @@ impl BattleEngine {
                     }
                 }
                 return (any, false);
+            }
+            "acupressure" => {
+                let mut elig = [0usize; 7];
+                let mut cnt = 0usize;
+                let boosts = self.state.sides[side].pokemon[mon_id as usize].boosts;
+                for (i, &b) in boosts.iter().enumerate() {
+                    if b < 6 {
+                        elig[cnt] = i;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    return (false, false);
+                }
+                let chosen = self.rng.sample(&elig[..cnt]);
+                self.apply_stat_boost(side, chosen, 2, false);
+                return (true, false);
+            }
+            "allyswitch" => {
+                // `onPrepareHit` manages consecutive `allyswitch` stall counter BEFORE `onHit` fails in Singles!
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.ally_switch_turns == 0 {
+                    m.ally_switch_counter = 3;
+                    m.ally_switch_turns = 2;
+                } else {
+                    let c = m.ally_switch_counter.max(1) as u32;
+                    if self.rng.chance(1, c) {
+                        let m2 = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m2.ally_switch_counter = (m2.ally_switch_counter * 3).min(729);
+                        m2.ally_switch_turns = 2;
+                    } else {
+                        let m2 = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m2.ally_switch_counter = 0;
+                        m2.ally_switch_turns = 0;
+                    }
+                }
+                // `onHit` always returns `NOT_FAIL` in Singles (`gameType !== 'doubles'`)
+                return (false, false);
+            }
+            "aquaring" => {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.aqua_ring {
+                    return (false, false);
+                }
+                m.aqua_ring = true;
+                return (true, false);
+            }
+            "ingrain" => {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.ingrain {
+                    return (false, false);
+                }
+                m.ingrain = true;
+                return (true, false);
+            }
+            "magnetrise" => {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.magnet_rise_turns > 0 {
+                    return (false, false);
+                }
+                m.magnet_rise_turns = 5;
+                return (true, false);
+            }
+            "minimize" => {
+                let ok = self.apply_stat_boost(side, 6, 2, false);
+                self.state.sides[side].pokemon[mon_id as usize].minimize = true;
+                return (ok, false);
+            }
+            "noretreat" => {
+                let is_ghost =
+                    self.state.sides[side].pokemon[mon_id as usize].has_type(TypeId::Ghost);
+                {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.no_retreat = true;
+                    if !is_ghost {
+                        m.trapped_by_move = true;
+                    }
+                }
+                for i in 0..5 {
+                    self.apply_stat_boost(side, i, 1, false);
+                }
+                return (true, false);
+            }
+            "stockpile" => {
+                let layers = self.state.sides[side].pokemon[mon_id as usize].stockpile_layers;
+                if layers >= 3 {
+                    return (false, false);
+                }
+                let (cur_def, cur_spd) = {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.stockpile_layers += 1;
+                    (m.boosts[1], m.boosts[3])
+                };
+                self.apply_stat_boost(side, 1, 1, false);
+                self.apply_stat_boost(side, 3, 1, false);
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.boosts[1] != cur_def {
+                    m.stockpile_def -= 1;
+                }
+                if m.boosts[3] != cur_spd {
+                    m.stockpile_spd -= 1;
+                }
+                return (true, false);
+            }
+            "swallow" => {
+                let (layers, max_hp, hp, s_def, s_spd) = {
+                    let m = &self.state.sides[side].pokemon[mon_id as usize];
+                    (
+                        m.stockpile_layers,
+                        m.max_hp,
+                        m.hp,
+                        m.stockpile_def,
+                        m.stockpile_spd,
+                    )
+                };
+                if layers == 0 {
+                    return (false, false);
+                }
+                let healed = if hp < max_hp
+                    && self.state.sides[side].pokemon[mon_id as usize].heal_block_turns == 0
+                {
+                    let amt = match layers {
+                        1 => poke_round_4096(max_hp as u32, 1024),
+                        2 => poke_round_4096(max_hp as u32, 2048),
+                        _ => max_hp as u32,
+                    }
+                    .max(1) as u16;
+                    self.heal_mon(side, amt, "swallow");
+                    true
+                } else {
+                    false
+                };
+                {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.stockpile_layers = 0;
+                    m.stockpile_def = 0;
+                    m.stockpile_spd = 0;
+                }
+                if s_def != 0 {
+                    self.apply_stat_boost(side, 1, s_def, false);
+                }
+                if s_spd != 0 {
+                    self.apply_stat_boost(side, 3, s_spd, false);
+                }
+                return (healed, false);
+            }
+            "powertrick" => {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.power_trick = !m.power_trick;
+                m.stats.swap(1, 2);
+                return (true, false);
+            }
+            "imprison" => {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if m.imprison {
+                    return (false, false);
+                }
+                m.imprison = true;
+                return (true, false);
+            }
+            "conversion" => {
+                let first_type = self.state.sides[side].pokemon[mon_id as usize]
+                    .moves_slice()
+                    .first()
+                    .map(|ms| self.dex.moves[ms.move_idx].move_type)
+                    .unwrap_or(TypeId::Typeless);
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                if first_type == TypeId::Typeless || m.has_type(first_type) {
+                    return (false, false);
+                }
+                m.types = [first_type, first_type];
+                m.has_second_type = false;
+                m.added_type = None;
+                return (true, false);
+            }
+            "batonpass" => {
+                if self.state.sides[side].bench_alive_mon_ids().is_empty() {
+                    return (false, false);
+                }
+                self.state.sides[side].pending_baton_pass = true;
+                return (true, true);
+            }
+            "revivalblessing" => {
+                let has_fainted = self.state.sides[side]
+                    .pokemon
+                    .iter()
+                    .any(|p| p.brought && p.fainted);
+                if !has_fainted {
+                    return (false, false);
+                }
+                self.state.sides[side].revival_blessing_pending = true;
+                return (true, true);
+            }
+            "stuffcheeks" => {
+                if !self.apply_stat_boost(side, 1, 2, false) {
+                    return (false, false);
+                }
+                let bidx = self.consume_held_item(side, mon_id);
+                if let Some(idx) = bidx {
+                    let bname = self.dex.items[idx].id.clone();
+                    self.emit_public(PkAIEvent::RevealItem {
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        item: bname,
+                        state: ItemState::Consumed,
+                    });
+                    self.apply_berry_eat_effect(side, idx, false);
+                }
+                return (true, false);
+            }
+            "recycle" => {
+                let restore = {
+                    let m = &self.state.sides[side].pokemon[mon_id as usize];
+                    if m.active_item_idx().is_some() {
+                        None
+                    } else {
+                        m.last_item_idx
+                    }
+                };
+                let Some(ridx) = restore else {
+                    return (false, false);
+                };
+                {
+                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    m.item_idx = Some(ridx);
+                    m.item_consumed = false;
+                    m.last_item_idx = None;
+                }
+                let rname = self.dex.items[ridx].id.clone();
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    item: rname,
+                    state: ItemState::Held,
+                });
+                self.check_switch_in_items(side);
+                return (true, false);
+            }
+            "magneticflux" => {
+                let ab = self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]);
+                if !matches!(ab, "plus" | "minus") {
+                    return (false, false);
+                }
+                let a = self.apply_stat_boost(side, 1, 1, false);
+                let b = self.apply_stat_boost(side, 3, 1, false);
+                return (a || b, false);
+            }
+            "courtchange" => {
+                let any = self.state.sides.iter().any(|s| {
+                    s.stealth_rock
+                        || s.spikes > 0
+                        || s.toxic_spikes > 0
+                        || s.sticky_web
+                        || s.reflect > 0
+                        || s.light_screen > 0
+                        || s.aurora_veil > 0
+                        || s.tailwind > 0
+                        || s.safeguard > 0
+                });
+                if !any {
+                    return (false, false);
+                }
+                let (s0, s1) = self.state.sides.split_at_mut(1);
+                let (a, b) = (&mut s0[0], &mut s1[0]);
+                std::mem::swap(&mut a.stealth_rock, &mut b.stealth_rock);
+                std::mem::swap(&mut a.spikes, &mut b.spikes);
+                std::mem::swap(&mut a.toxic_spikes, &mut b.toxic_spikes);
+                std::mem::swap(&mut a.sticky_web, &mut b.sticky_web);
+                std::mem::swap(&mut a.reflect, &mut b.reflect);
+                std::mem::swap(&mut a.light_screen, &mut b.light_screen);
+                std::mem::swap(&mut a.aurora_veil, &mut b.aurora_veil);
+                std::mem::swap(&mut a.tailwind, &mut b.tailwind);
+                std::mem::swap(&mut a.safeguard, &mut b.safeguard);
+                return (true, false);
+            }
+            "teatime" => {
+                let order = self.speed_ordered_sides();
+                let mut targets = Vec::with_capacity(2);
+                for &s in &order {
+                    if let Some(mid) = self.state.sides[s].active[0] {
+                        let m = &self.state.sides[s].pokemon[mid as usize];
+                        if !m.fainted && m.semi_invuln == crate::state::SemiInvuln::None {
+                            let is_berry = self.eff_item_id(m);
+                            if !is_berry.is_empty()
+                                && m.active_item_idx()
+                                    .is_some_and(|i| self.dex.items[i].is_berry)
+                            {
+                                targets.push((s, mid));
+                            }
+                        }
+                    }
+                }
+                if targets.is_empty() {
+                    return (false, false);
+                }
+                for (s, mid) in targets {
+                    let bidx = self.consume_held_item(s, mid);
+                    if let Some(idx) = bidx {
+                        let bname = self.dex.items[idx].id.clone();
+                        self.emit_public(PkAIEvent::RevealItem {
+                            side: pk_side(s),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mid),
+                            item: bname,
+                            state: ItemState::Consumed,
+                        });
+                        self.apply_berry_eat_effect(s, idx, false);
+                    }
+                }
+                return (true, false);
+            }
+            "quickguard" => {
+                self.state.sides[side].quick_guard = true;
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.protect_counter = m.protect_counter.saturating_add(1);
+                m.stall_turns = 2;
+                return (true, false);
+            }
+            "wideguard" => {
+                self.state.sides[side].wide_guard = true;
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.protect_counter = m.protect_counter.saturating_add(1);
+                m.stall_turns = 2;
+                return (true, false);
             }
             _ => {}
         }
@@ -327,8 +653,14 @@ impl BattleEngine {
                     self.is_grounded(m),
                 )
             };
+            let uproar_active = (0..2).any(|s| {
+                self.state.sides[s]
+                    .active_mon(0)
+                    .is_some_and(|am| !am.fainted && am.uproar_turns > 0)
+            });
             let rest_blocked = hp >= max_hp
                 || cur_status == Status::Slp
+                || uproar_active
                 || matches!(
                     ab.as_str(),
                     "insomnia" | "vitalspirit" | "purifyingsalt" | "sweetveil" | "comatose"
@@ -464,6 +796,32 @@ impl BattleEngine {
             self.state.field.gravity = 5;
             self.emit_public(PkAIEvent::FieldEffect {
                 effect: "gravity".to_string(),
+                active: true,
+                duration: None,
+            });
+        } else if mv.pseudo_weather.as_deref() == Some("magicroom") {
+            let active = self.state.field.magic_room == 0;
+            self.state.field.magic_room = if active { 5 } else { 0 };
+            self.emit_public(PkAIEvent::FieldEffect {
+                effect: "magicroom".to_string(),
+                active,
+                duration: None,
+            });
+        } else if mv.pseudo_weather.as_deref() == Some("wonderroom") {
+            let active = self.state.field.wonder_room == 0;
+            self.state.field.wonder_room = if active { 5 } else { 0 };
+            self.emit_public(PkAIEvent::FieldEffect {
+                effect: "wonderroom".to_string(),
+                active,
+                duration: None,
+            });
+        } else if mv.pseudo_weather.as_deref() == Some("fairylock") {
+            if self.state.field.fairy_lock > 0 {
+                return (false, false);
+            }
+            self.state.field.fairy_lock = 2;
+            self.emit_public(PkAIEvent::FieldEffect {
+                effect: "fairylock".to_string(),
                 active: true,
                 duration: None,
             });
@@ -1106,12 +1464,414 @@ impl BattleEngine {
                 });
                 return (true, false);
             }
+            "attract" => {
+                let ok = {
+                    let am = &self.state.sides[side].pokemon[atk_id as usize];
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    let opp_g = matches!(
+                        (am.gender, om.gender),
+                        (crate::pkai::Gender::Male, crate::pkai::Gender::Female)
+                            | (crate::pkai::Gender::Female, crate::pkai::Gender::Male)
+                    );
+                    opp_g
+                        && !om.attracted
+                        && !matches!(self.eff_ability_id(om), "oblivious" | "aromaveil")
+                };
+                if !ok {
+                    return (false, false);
+                }
+                self.state.sides[opp].pokemon[opp_id as usize].attracted = true;
+                self.check_mental_herb(opp);
+                return (true, false);
+            }
+            "conversion2" => {
+                let Some(last_type) =
+                    self.state.sides[opp].pokemon[opp_id as usize].last_move_used_type
+                else {
+                    return (false, false);
+                };
+                // Exact Showdown alphabetical type iteration order (excluding Stellar!)
+                const PS_TYPES: [TypeId; 18] = [
+                    TypeId::Bug,
+                    TypeId::Dark,
+                    TypeId::Dragon,
+                    TypeId::Electric,
+                    TypeId::Fairy,
+                    TypeId::Fighting,
+                    TypeId::Fire,
+                    TypeId::Flying,
+                    TypeId::Ghost,
+                    TypeId::Grass,
+                    TypeId::Ground,
+                    TypeId::Ice,
+                    TypeId::Normal,
+                    TypeId::Poison,
+                    TypeId::Psychic,
+                    TypeId::Rock,
+                    TypeId::Steel,
+                    TypeId::Water,
+                ];
+                let mut elig = [TypeId::Normal; 18];
+                let mut cnt = 0usize;
+                let atk_mon = &self.state.sides[side].pokemon[atk_id as usize];
+                for &t in &PS_TYPES {
+                    if atk_mon.has_type(t) {
+                        continue;
+                    }
+                    let eff = self.dex.type_effectiveness(last_type, [t, t], false);
+                    if eff.is_none() || eff.is_some_and(|e| e < 0) {
+                        elig[cnt] = t;
+                        cnt += 1;
+                    }
+                }
+                if cnt == 0 {
+                    return (false, false);
+                }
+                let chosen = self.rng.sample(&elig[..cnt]);
+                let am = &mut self.state.sides[side].pokemon[atk_id as usize];
+                am.types = [chosen, chosen];
+                am.has_second_type = false;
+                am.added_type = None;
+                return (true, false);
+            }
+            "corrosivegas" => {
+                let can_rem = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    self.item_is_removable(om) && self.eff_ability_id(om) != "stickyhold"
+                };
+                if !can_rem {
+                    return (false, false);
+                }
+                let removed = self.state.sides[opp].pokemon[opp_id as usize]
+                    .item_id(&self.dex)
+                    .to_string();
+                {
+                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                    om.item_consumed = true;
+                    om.choice_locked_slot = None;
+                }
+                self.mark_unburden_if_needed(opp, opp_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: removed,
+                    state: ItemState::Removed,
+                });
+                return (true, false);
+            }
+            "doodle" | "roleplay" => {
+                let new_ab = {
+                    let am = &self.state.sides[side].pokemon[atk_id as usize];
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    if am.ability_idx == om.ability_idx
+                        || self.eff_item_id(am) == "abilityshield"
+                        || am
+                            .ability_idx
+                            .is_some_and(|i| self.dex.abilities[i].cant_suppress)
+                        || om
+                            .ability_idx
+                            .is_none_or(|i| self.dex.abilities[i].fail_roleplay)
+                    {
+                        None
+                    } else {
+                        om.ability_idx
+                    }
+                };
+                let Some(ab_idx) = new_ab else {
+                    return (false, false);
+                };
+                self.state.sides[side].pokemon[atk_id as usize].ability_idx = Some(ab_idx);
+                self.trigger_switch_in_ability(side);
+                return (true, false);
+            }
+            "entrainment" => {
+                let new_ab = {
+                    let am = &self.state.sides[side].pokemon[atk_id as usize];
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    if am.ability_idx == om.ability_idx
+                        || self.eff_item_id(om) == "abilityshield"
+                        || am
+                            .ability_idx
+                            .is_none_or(|i| self.dex.abilities[i].no_entrain)
+                        || om.ability_idx.is_some_and(|i| {
+                            self.dex.abilities[i].cant_suppress
+                                || self.dex.abilities[i].id == "truant"
+                        })
+                    {
+                        None
+                    } else {
+                        am.ability_idx
+                    }
+                };
+                let Some(ab_idx) = new_ab else {
+                    return (false, false);
+                };
+                self.state.sides[opp].pokemon[opp_id as usize].ability_idx = Some(ab_idx);
+                self.trigger_switch_in_ability(opp);
+                return (true, false);
+            }
+            "simplebeam" => {
+                let ok = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    self.eff_item_id(om) != "abilityshield"
+                        && om.ability_idx.is_some_and(|i| {
+                            !self.dex.abilities[i].cant_suppress
+                                && !matches!(self.dex.abilities[i].id.as_str(), "simple" | "truant")
+                        })
+                };
+                if !ok {
+                    return (false, false);
+                }
+                if let Some(sidx) = self.dex.ability_idx("simple") {
+                    self.state.sides[opp].pokemon[opp_id as usize].ability_idx = Some(sidx);
+                    return (true, false);
+                }
+                return (false, false);
+            }
+            "worryseed" => {
+                let ok = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    self.eff_item_id(om) != "abilityshield"
+                        && om.ability_idx.is_some_and(|i| {
+                            !self.dex.abilities[i].cant_suppress
+                                && !matches!(
+                                    self.dex.abilities[i].id.as_str(),
+                                    "insomnia" | "truant"
+                                )
+                        })
+                };
+                if !ok {
+                    return (false, false);
+                }
+                if let Some(iidx) = self.dex.ability_idx("insomnia") {
+                    let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                    om.ability_idx = Some(iidx);
+                    if om.status == Status::Slp {
+                        om.status = Status::None;
+                        om.status_turns = 0;
+                    }
+                    return (true, false);
+                }
+                return (false, false);
+            }
+            "gastroacid" => {
+                let ok = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    !om.gastro_acid
+                        && self.eff_item_id(om) != "abilityshield"
+                        && om
+                            .ability_idx
+                            .is_none_or(|i| !self.dex.abilities[i].cant_suppress)
+                };
+                if !ok {
+                    return (false, false);
+                }
+                self.state.sides[opp].pokemon[opp_id as usize].gastro_acid = true;
+                return (true, false);
+            }
+            "skillswap" => {
+                return (self.skill_swap(side, opp), false);
+            }
+            "transform" => {
+                return (self.transform_mon(side, opp, None), false);
+            }
+            "forestscurse" | "trickortreat" => {
+                let t = if mv.id == "forestscurse" {
+                    TypeId::Grass
+                } else {
+                    TypeId::Ghost
+                };
+                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                if om.has_type(t) {
+                    return (false, false);
+                }
+                om.added_type = Some(t);
+                return (true, false);
+            }
+            "reflecttype" => {
+                let (ot, o2, oa) = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    (om.types, om.has_second_type, om.added_type)
+                };
+                if ot[0] == TypeId::Typeless && !o2 && oa.is_none() {
+                    return (false, false);
+                }
+                let am = &mut self.state.sides[side].pokemon[atk_id as usize];
+                if ot[0] == TypeId::Typeless && !o2 {
+                    am.types = [TypeId::Normal, TypeId::Normal];
+                    am.has_second_type = false;
+                    am.added_type = oa;
+                } else {
+                    am.types = ot;
+                    am.has_second_type = o2;
+                    am.added_type = oa;
+                }
+                return (true, false);
+            }
+            "electrify" => {
+                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                if !has_remaining_move && om.active_turns > 0 {
+                    return (false, false);
+                }
+                om.electrify = true;
+                return (true, false);
+            }
+            "guardsplit" => {
+                let new_def = (self.state.sides[side].pokemon[atk_id as usize].stats[2] as u32
+                    + self.state.sides[opp].pokemon[opp_id as usize].stats[2] as u32)
+                    / 2;
+                let new_spd = (self.state.sides[side].pokemon[atk_id as usize].stats[4] as u32
+                    + self.state.sides[opp].pokemon[opp_id as usize].stats[4] as u32)
+                    / 2;
+                self.state.sides[side].pokemon[atk_id as usize].stats[2] = new_def as u16;
+                self.state.sides[opp].pokemon[opp_id as usize].stats[2] = new_def as u16;
+                self.state.sides[side].pokemon[atk_id as usize].stats[4] = new_spd as u16;
+                self.state.sides[opp].pokemon[opp_id as usize].stats[4] = new_spd as u16;
+                return (true, false);
+            }
+            "powersplit" => {
+                let new_atk = (self.state.sides[side].pokemon[atk_id as usize].stats[1] as u32
+                    + self.state.sides[opp].pokemon[opp_id as usize].stats[1] as u32)
+                    / 2;
+                let new_spa = (self.state.sides[side].pokemon[atk_id as usize].stats[3] as u32
+                    + self.state.sides[opp].pokemon[opp_id as usize].stats[3] as u32)
+                    / 2;
+                self.state.sides[side].pokemon[atk_id as usize].stats[1] = new_atk as u16;
+                self.state.sides[opp].pokemon[opp_id as usize].stats[1] = new_atk as u16;
+                self.state.sides[side].pokemon[atk_id as usize].stats[3] = new_spa as u16;
+                self.state.sides[opp].pokemon[opp_id as usize].stats[3] = new_spa as u16;
+                return (true, false);
+            }
+            "guardswap" => {
+                let a1 = self.state.sides[side].pokemon[atk_id as usize].boosts[1];
+                let a3 = self.state.sides[side].pokemon[atk_id as usize].boosts[3];
+                let o1 = self.state.sides[opp].pokemon[opp_id as usize].boosts[1];
+                let o3 = self.state.sides[opp].pokemon[opp_id as usize].boosts[3];
+                self.state.sides[side].pokemon[atk_id as usize].boosts[1] = o1;
+                self.state.sides[side].pokemon[atk_id as usize].boosts[3] = o3;
+                self.state.sides[opp].pokemon[opp_id as usize].boosts[1] = a1;
+                self.state.sides[opp].pokemon[opp_id as usize].boosts[3] = a3;
+                return (true, false);
+            }
+            "powerswap" => {
+                let a0 = self.state.sides[side].pokemon[atk_id as usize].boosts[0];
+                let a2 = self.state.sides[side].pokemon[atk_id as usize].boosts[2];
+                let o0 = self.state.sides[opp].pokemon[opp_id as usize].boosts[0];
+                let o2 = self.state.sides[opp].pokemon[opp_id as usize].boosts[2];
+                self.state.sides[side].pokemon[atk_id as usize].boosts[0] = o0;
+                self.state.sides[side].pokemon[atk_id as usize].boosts[2] = o2;
+                self.state.sides[opp].pokemon[opp_id as usize].boosts[0] = a0;
+                self.state.sides[opp].pokemon[opp_id as usize].boosts[2] = a2;
+                return (true, false);
+            }
+            "speedswap" => {
+                let aspe = self.state.sides[side].pokemon[atk_id as usize].stats[5];
+                let ospe = self.state.sides[opp].pokemon[opp_id as usize].stats[5];
+                self.state.sides[side].pokemon[atk_id as usize].stats[5] = ospe;
+                self.state.sides[opp].pokemon[opp_id as usize].stats[5] = aspe;
+                return (true, false);
+            }
+            "healpulse" => {
+                let (ohp, omax, ohb) = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    (om.hp, om.max_hp, om.heal_block_turns > 0)
+                };
+                if ohp >= omax || ohb {
+                    return (false, false);
+                }
+                let amt = if self.eff_ability_id(&self.state.sides[side].pokemon[atk_id as usize])
+                    == "megalauncher"
+                {
+                    poke_round_4096(omax as u32, 3072).max(1) as u16
+                } else {
+                    (omax as u32).div_ceil(2).max(1) as u16
+                };
+                self.heal_mon(opp, amt, "healpulse");
+                return (true, false);
+            }
+            "lockon" => {
+                let am = &mut self.state.sides[side].pokemon[atk_id as usize];
+                if am.lock_on_turns > 0 {
+                    return (false, false);
+                }
+                am.lock_on_turns = 2;
+                am.lock_on_target = Some(opp_id);
+                return (true, false);
+            }
+            "octolock" => {
+                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                if om.octolock || om.has_type(TypeId::Ghost) {
+                    return (false, false);
+                }
+                om.octolock = true;
+                return (true, false);
+            }
+            "spite" => {
+                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                let Some(last_idx) = om.last_move_idx else {
+                    return (false, false);
+                };
+                if let Some(ms) = om
+                    .moves_slice_mut()
+                    .iter_mut()
+                    .find(|ms| ms.move_idx == last_idx)
+                {
+                    if ms.pp == 0 {
+                        return (false, false);
+                    }
+                    ms.pp = ms.pp.saturating_sub(4);
+                    return (true, false);
+                }
+                return (false, false);
+            }
+            "torment" => {
+                let blocked = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    om.torment || self.eff_ability_id(om) == "aromaveil"
+                };
+                if blocked {
+                    return (false, false);
+                }
+                self.state.sides[opp].pokemon[opp_id as usize].torment = true;
+                self.check_mental_herb(opp);
+                return (true, false);
+            }
+            "afteryou" | "quash" => {
+                // In 1v1 Singles (`activePerHalf === 1`), After You and Quash always fail in `onHit`!
+                return (false, false);
+            }
+            "instruct" => {
+                let ok = {
+                    let om = &self.state.sides[opp].pokemon[opp_id as usize];
+                    if let Some(lidx) = om.last_move_idx {
+                        let lmv = &self.dex.moves[lidx];
+                        !lmv.fail_instruct
+                            && !lmv.charge
+                            && !lmv.recharge
+                            && om.focus_punch_state == 0
+                            && !om.beak_blast_charging
+                            && om
+                                .moves_slice()
+                                .iter()
+                                .any(|ms| ms.move_idx == lidx && ms.pp > 0)
+                    } else {
+                        false
+                    }
+                };
+                if !ok {
+                    return (false, false);
+                }
+                self.pending_instruct_side = Some(opp);
+                return (true, false);
+            }
             _ => {}
         }
         if mv.force_switch {
             let mold_breaker = matches!(atk_ab, "moldbreaker" | "teravolt" | "turboblaze");
-            let def_ab = self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex);
+            let def_ab = self.eff_ability_id(&self.state.sides[opp].pokemon[opp_id as usize]);
             if self.state.sides[opp].bench_alive_mon_ids().is_empty()
+                || self.state.sides[opp].pokemon[opp_id as usize].ingrain
                 || (!mold_breaker && matches!(def_ab, "suctioncups" | "guarddog"))
             {
                 return (false, false);

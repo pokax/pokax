@@ -13,11 +13,11 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **`PkAI
   - Explicit `SupportStatus` honesty gate (`support_report()`) — zero silent skips or inflated counts:
     - **Moves**: `427 / 520` supported (82.1%)
     - **Items**: `178 / 178` supported (**100.0%**)
-    - **Abilities**: `194 / 236` supported (82.2%)
-  - Verified **600 / 600** bit-exact battles vs pinned Pokémon Showdown (300 structured feature suites + 300 full random-pool fuzz battles across all 304 eligible Reg M-D species, 427 moves, 178 items, and 194 abilities) with **100.0% legal action mask parity** and **100.0% PRNG seed / HP / status / boost / faint / winner parity**.
-  - Rayon-parallel `Singles63VecEnv` (~53,000 env-steps/s at `B=128` on CPU) outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`global`, `pokemon_entities`, `move_entities`, `move_physics`, `event_history`, `preview_mask`, `battle_mask`).
-- **`PkAI v2.0` Protocol in Native Rust** (inspired by `equim-chan/mortal` + AlphaStar):
-  - Multi-mode & multi-ruleset typed Rust protocol supporting Singles, Doubles (`active_slots=2`, joint actions), Champions Mega, SV Terastallization, Illusion `|replace|`, and strict viewer isolation (`p1`, `p2`, `spectator`, `omniscient`).
+    - **Abilities**: `196 / 236` supported (83.1%)
+  - Verified **600+ / 600+** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all 304 eligible Reg M-D species, 427 moves, 178 items, and 196 abilities) with **100.0% legal action mask parity**, **100.0% PRNG seed / HP / status / boost / faint / winner parity**, and **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`).
+  - Rayon-parallel `Singles63VecEnv` (~64,000 env-steps/s at `B=128` on CPU) outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`global[44]`, `pokemon_entities[2,6,49]`, `move_entities[2,6,4,12]`, `move_physics[4,12]`, `event_history[32,10]`, `preview_mask[120]`, `battle_mask[16]`).
+- **`PkAI v2.0` Standalone Pure-Rust Protocol Submodule (`crates/pkai` → `pokax/pkai`)** (inspired by `equim-chan/mortal` + AlphaStar):
+  - Zero-simulator-dependency Rust crate (`serde`, `serde_json`, `zstd`, `flate2` only) mounted as Git submodule at `crates/pkai` — supports Singles, Doubles (`active_slots=2`, joint actions), Champions Mega / Mega-Z, SV Terastallization, Revival Blessing (`Revive`), Transform (`MoveSetChange`), Illusion `|replace|`, and strict viewer isolation (`p1`, `p2`, `spectator`, `omniscient`).
   - Native Rust Zstd/Gzip `.pkai.jsonl.zst` writer & Rayon-parallel `ReplayLoader` pairing every actionable `Request` with its recorded `Choice` for Behavioral Cloning / Offline RL.
   - Native Rust `ShowdownAdapter` + `Tracker` maintaining stable `mon_id ∈ {0..5}` identity invariant to Showdown's swap-on-switch party mutations.
 - **Decoupled Team Preview & In-Battle Policies**:
@@ -29,6 +29,9 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **`PkAI
 ## Quickstart
 
 ```bash
+# 0. Initialize the standalone `pkai` protocol submodule (if cloned without --recursive)
+git submodule update --init --recursive
+
 # 1. Build pinned Pokémon Showdown oracle & export Reg M-D format data
 ./scripts/setup_showdown.sh
 ./scripts/bundle_data.sh
@@ -66,4 +69,4 @@ bot = ShowdownServerBot(
 results = asyncio.run(bot.run(challenge_user=None, max_games=5))
 ```
 
-See [docs/pkai_spec.md](docs/pkai_spec.md) and [docs/architecture.md](docs/architecture.md) for full specifications.
+See [crates/pkai/docs/pkai_spec.md](crates/pkai/docs/pkai_spec.md) and [docs/architecture.md](docs/architecture.md) for full specifications.

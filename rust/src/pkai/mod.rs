@@ -1,25 +1,28 @@
-//! PkAI v2.0 Rust multi-mode & multi-ruleset protocol subsystem
-//! (modeled after Equim-chan/Mortal's `libriichi/src/mjai`).
+//! `pokax` glue over the standalone pure-Rust `pkai` protocol crate (`crates/pkai`).
+//!
+//! Re-exports all `pkai` types/codecs/adapters/I/O and provides `pokax`-specific
+//! `Tracker` + `Dex` bridge helpers (`feed_showdown_to_tracker`, Rayon `ReplayLoader`).
 
-pub mod codec;
-pub mod event;
-pub mod io;
-pub mod ps_adapter;
+pub mod replay_loader;
 
-pub use codec::{
-    decode_singles_battle_action, decode_singles_battle_action_with_gimmick,
-    decode_singles_preview_action, encode_singles_battle_action, is_canonical_preview_60,
-    order_to_preview_index, pkai_to_showdown_choice, preview_index_to_order,
-};
-pub use event::{
-    filter_event_for_viewer, filter_event_for_viewer_with_ruleset, public_hp_fraction,
-    public_hp_fraction_for_ruleset, validate_viewer_isolation, ActionCandidate, EventExt,
-    EventWithCanAct, GimmickChoice, ItemState, Metadata, Phase, PkAIAction, PkAIEvent, PreviewMon,
-    SlotRequest, TargetRef, TargetSlot, Viewer, ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP,
-    ACT_STRUGGLE, ACT_SWITCH_BASE, BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
-};
-pub use io::{
-    load_replay_files_parallel, read_events_file, replay_events_to_samples, write_events_file,
-    ReplaySample,
-};
-pub use ps_adapter::ShowdownAdapter;
+pub use pkai::*;
+pub use replay_loader::{load_replay_files_parallel, replay_events_to_samples, ReplaySample};
+
+use crate::dex::Dex;
+use crate::tracker::Tracker;
+
+/// Zero-JSON-roundtrip glue feeding `pkai::ShowdownAdapter` output directly into `pokax::tracker::Tracker`.
+pub fn feed_showdown_to_tracker(
+    adapter: &mut ShowdownAdapter,
+    tracker: &mut Tracker,
+    dex: &Dex,
+    log_lines: &[String],
+    request_json: Option<&str>,
+) -> Result<ActionCandidate, String> {
+    let events = adapter.parse_protocol(log_lines, request_json)?;
+    let mut last_cand = tracker.action_candidate();
+    for ev in &events {
+        last_cand = tracker.update(ev, dex);
+    }
+    Ok(last_cand)
+}

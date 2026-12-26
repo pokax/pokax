@@ -690,10 +690,14 @@ impl PyShowdownAdapter {
         log_lines: Vec<String>,
         request_json: Option<&str>,
     ) -> PyResult<PyActionCandidate> {
-        let cand = self
-            .inner
-            .feed_tracker(&mut tracker.inner, &tracker.dex, &log_lines, request_json)
-            .map_err(PyValueError::new_err)?;
+        let cand = crate::pkai::feed_showdown_to_tracker(
+            &mut self.inner,
+            &mut tracker.inner,
+            &tracker.dex,
+            &log_lines,
+            request_json,
+        )
+        .map_err(PyValueError::new_err)?;
         Ok(PyActionCandidate { inner: cand })
     }
 

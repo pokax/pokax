@@ -149,7 +149,9 @@ pub struct PokemonState {
     pub is_mega: bool,
     // Volatile / turn-scoped state
     pub protect_counter: u8,
+    pub stall_turns: u8,
     pub protected: bool,
+    pub gem_volatile: bool,
     pub flinched: bool,
     pub confusion_turns: u8,
     pub choice_locked_slot: Option<u8>,
@@ -165,6 +167,11 @@ pub struct PokemonState {
     pub yawn_turns: u8,
     pub roost_grounded: bool,
     pub disguise_busted: bool,
+    pub move_last_turn_result: bool,
+    pub metronome_last_move: Option<String>,
+    pub metronome_count: u8,
+    pub mirror_herb_boosts: [i8; 7],
+    pub mirror_herb_ready: bool,
 }
 
 impl PokemonState {
@@ -247,7 +254,9 @@ impl PokemonState {
             is_active: false,
             is_mega: false,
             protect_counter: 0,
+            stall_turns: 0,
             protected: false,
+            gem_volatile: false,
             flinched: false,
             confusion_turns: 0,
             choice_locked_slot: None,
@@ -262,6 +271,11 @@ impl PokemonState {
             yawn_turns: 0,
             roost_grounded: false,
             disguise_busted: false,
+            move_last_turn_result: false,
+            metronome_last_move: None,
+            metronome_count: 0,
+            mirror_herb_boosts: [0; 7],
+            mirror_herb_ready: false,
         })
     }
 
@@ -298,7 +312,9 @@ impl PokemonState {
     pub fn clear_volatiles_on_switch_out(&mut self) {
         self.boosts = [0; 7];
         self.protect_counter = 0;
+        self.stall_turns = 0;
         self.protected = false;
+        self.gem_volatile = false;
         self.flinched = false;
         self.confusion_turns = 0;
         self.choice_locked_slot = None;
@@ -313,6 +329,11 @@ impl PokemonState {
         self.yawn_turns = 0;
         self.roost_grounded = false;
         self.toxic_counter = 0;
+        self.move_last_turn_result = false;
+        self.metronome_last_move = None;
+        self.metronome_count = 0;
+        self.mirror_herb_boosts = [0; 7];
+        self.mirror_herb_ready = false;
         self.is_active = false;
     }
 

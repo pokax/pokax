@@ -377,3 +377,253 @@ Adamant Nature
 - Earthquake
 """
 
+# M2.2 parity teams exercising all categories of the 52 newly implemented Reg M-D items
+TEAM_ITEMS_1 = """\
+Heatran @ Air Balloon
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Flamethrower
+- Flash Cannon
+- Earth Power
+- Protect
+
+Garchomp @ Yache Berry
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Swords Dance
+- Rock Slide
+
+Latios @ White Herb
+Ability: Levitate
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Draco Meteor
+- Psychic
+- Ice Beam
+- Thunderbolt
+
+Incineroar @ Mental Herb
+Ability: Intimidate
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Flare Blitz
+- Darkest Lariat
+- Parting Shot
+- Taunt
+
+Dragonite @ Mirror Herb
+Ability: Multiscale
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Dragon Claw
+- Earthquake
+- Extreme Speed
+- Dragon Dance
+
+Scizor @ Muscle Band
+Ability: Technician
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Bullet Punch
+- Close Combat
+- U-turn
+- Swords Dance
+"""
+
+TEAM_ITEMS_2 = """\
+Gyarados @ Adrenaline Orb
+Ability: Intimidate
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Waterfall
+- Earthquake
+- Dragon Dance
+- Taunt
+
+Slowbro @ Eject Button
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Surf
+- Ice Beam
+- Psychic
+- Slack Off
+
+Tyranitar @ Red Card
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Crunch
+- Earthquake
+- Rock Slide
+- Ice Beam
+
+Porygon-Z @ Chilan Berry
+Ability: Adaptability
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Dark Pulse
+- Ice Beam
+- Shadow Ball
+- Thunderbolt
+
+Rillaboom @ Grassy Seed
+Ability: Grassy Surge
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Spe
+Adamant Nature
+- Grassy Glide
+- Wood Hammer
+- U-turn
+- Swords Dance
+
+Gholdengo @ Wise Glasses
+Ability: Good as Gold
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Shadow Ball
+- Flash Cannon
+- Thunderbolt
+- Recover
+"""
+
+TEAM_ITEMS_3 = """\
+Pikachu @ Light Ball
+Ability: Static
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Thunderbolt
+- Surf
+- Quick Attack
+- Grass Knot
+
+Snorlax @ Normal Gem
+Ability: Thick Fat
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Body Slam
+- Earthquake
+- Crunch
+- Protect
+
+Venusaur @ Big Root
+Ability: Overgrow
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Giga Drain
+- Sludge Bomb
+- Earth Power
+- Leech Seed
+
+Blastoise @ Shell Bell
+Ability: Torrent
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Surf
+- Ice Beam
+- Dark Pulse
+- Flash Cannon
+
+Excadrill @ Metronome
+Ability: Sand Rush
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Iron Head
+- Rock Slide
+- Swords Dance
+
+Charizard @ Iron Ball
+Ability: Blaze
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Flamethrower
+- Air Slash
+- Earthquake
+- Protect
+"""
+
+TEAM_ITEMS_4 = """\
+Garchomp @ Bright Powder
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Fire Fang
+- Protect
+
+Tyranitar @ Zoom Lens
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Stone Edge
+- Crunch
+- Earthquake
+- Ice Beam
+
+Scizor @ Quick Claw
+Ability: Technician
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Bullet Punch
+- Iron Head
+- Close Combat
+- U-turn
+
+Dragonite @ Focus Band
+Ability: Multiscale
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Dragon Claw
+- Earthquake
+- Iron Head
+- Dragon Dance
+
+Greninja @ King's Rock
+Ability: Torrent
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Surf
+- Ice Beam
+- Dark Pulse
+- Flip Turn
+
+Heatran @ Rawst Berry
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Flamethrower
+- Flash Cannon
+- Earth Power
+- Will-O-Wisp
+"""
+
+

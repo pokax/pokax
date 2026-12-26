@@ -48,6 +48,10 @@ from pokax.singles_63.players import (
     RandomPreviewActor,
 )
 from tests.fixtures import (
+    TEAM_ITEMS_1,
+    TEAM_ITEMS_2,
+    TEAM_ITEMS_3,
+    TEAM_ITEMS_4,
     TEAM_PARITY_1,
     TEAM_PARITY_2,
     TEAM_PIVOT_1,
@@ -462,6 +466,16 @@ def _assert_showdown_parity_games(
 
 def test_m21_pivot_fang_mega_parity_against_showdown() -> None:
     _assert_showdown_parity_games(TEAM_PIVOT_1, TEAM_PIVOT_2, num_games=40, seed_base=501, tag="m21")
+
+
+def test_m22_all_items_and_berries_parity_against_showdown() -> None:
+    env = pokax.make("champions_singles_regmd")
+    rep = env.support_report()
+    assert rep["supported_items"] == rep["total_items"]
+    assert rep["unsupported_items"] == []
+    _assert_showdown_parity_games(TEAM_ITEMS_1, TEAM_ITEMS_2, num_games=35, seed_base=700, tag="m22a")
+    _assert_showdown_parity_games(TEAM_ITEMS_3, TEAM_ITEMS_4, num_games=35, seed_base=800, tag="m22b")
+
 
 
 

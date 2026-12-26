@@ -25,7 +25,7 @@ use crate::pkai::{
     ShowdownAdapter, Viewer, BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
 };
 use crate::rng::Rng;
-use crate::ruleset::RulesetConfig;
+use crate::ruleset::{RulesetConfig, RulesetSpec};
 use crate::tracker::{Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
 
 fn f32_to_bytearray<'py>(py: Python<'py>, data: &[f32]) -> PyResult<Bound<'py, PyByteArray>> {
@@ -178,7 +178,7 @@ impl PyDex {
 }
 
 #[pyclass(name = "ActionCandidate", module = "pokax._core.pkai", frozen)]
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct PyActionCandidate {
     inner: ActionCandidate,
 }
@@ -193,6 +193,16 @@ impl PyActionCandidate {
     #[getter]
     fn turn(&self) -> u16 {
         self.inner.turn
+    }
+
+    #[getter]
+    fn active_slots(&self) -> u8 {
+        self.inner.active_slots
+    }
+
+    #[getter]
+    fn bring_size(&self) -> u8 {
+        self.inner.bring_size
     }
 
     #[getter]
@@ -211,8 +221,18 @@ impl PyActionCandidate {
     }
 
     #[getter]
+    fn can_tera(&self) -> bool {
+        self.inner.can_tera
+    }
+
+    #[getter]
     fn trapped(&self) -> bool {
         self.inner.trapped
+    }
+
+    #[getter]
+    fn legal_switch_mask(&self) -> u8 {
+        self.inner.legal_switch_mask
     }
 
     #[getter]
@@ -233,6 +253,11 @@ impl PyActionCandidate {
     #[getter]
     fn preview_mask_bits(&self) -> u128 {
         self.inner.preview_mask_bits
+    }
+
+    fn slot_requests_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.slot_requests)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn is_legal_preview(&self, idx: usize) -> bool {
@@ -604,15 +629,29 @@ pub struct PyShowdownAdapter {
 #[pymethods]
 impl PyShowdownAdapter {
     #[new]
-    #[pyo3(signature = (viewer_side, format_id="gen9championsbssregmd", open_team_sheets=false, bring_size=3))]
+    #[pyo3(signature = (viewer_side, format_id="gen9championsbssregmd", open_team_sheets=false, bring_size=3, active_slots=1, ruleset_json=None))]
     fn new(
         viewer_side: u8,
         format_id: &str,
         open_team_sheets: bool,
         bring_size: u8,
+        active_slots: u8,
+        ruleset_json: Option<&str>,
     ) -> PyResult<Self> {
-        let inner = ShowdownAdapter::new(viewer_side, format_id, open_team_sheets, bring_size)
-            .map_err(PyValueError::new_err)?;
+        let ruleset: RulesetSpec = match ruleset_json {
+            Some(s) if !s.trim().is_empty() => serde_json::from_str(s)
+                .map_err(|e| PyValueError::new_err(format!("invalid RulesetSpec JSON: {e}")))?,
+            _ => RulesetSpec::default(),
+        };
+        let inner = ShowdownAdapter::new(
+            viewer_side,
+            format_id,
+            open_team_sheets,
+            bring_size,
+            active_slots,
+            ruleset,
+        )
+        .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
 
@@ -712,6 +751,7 @@ impl PyReplayLoader {
             d.set_item("viewer_side", s.viewer_side)?;
             d.set_item("winner", s.winner)?;
             d.set_item("total_events", s.total_events)?;
+            d.set_item("chosen_actions", s.chosen_actions)?;
             let obs_list = PyList::empty(py);
             for ob in &s.decision_obs {
                 obs_list.append(encoded_obs_to_pydict(py, ob)?)?;

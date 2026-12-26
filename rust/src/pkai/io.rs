@@ -1,5 +1,8 @@
 //! Native Rust `.pkai.jsonl`, `.pkai.jsonl.zst`, and `.pkai.jsonl.gz` I/O +
 //! Rayon-parallel `ReplayLoader` (modeled after Mortal's `libriichi/src/dataset/gameplay.rs`).
+//!
+//! Pairs each actionable `Request` with its following private `Choice` event to produce
+//! exact `(decision_obs, chosen_action_index)` trajectories for Behavioral Cloning & Offline RL.
 
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -12,7 +15,9 @@ use rayon::prelude::*;
 
 use crate::dex::Dex;
 use crate::encode::{encode_tracker, EncodedObs};
-use crate::pkai::{EventExt, PkAIEvent};
+use crate::pkai::{
+    encode_singles_battle_action, order_to_preview_index, EventExt, PkAIAction, PkAIEvent,
+};
 use crate::tracker::Tracker;
 
 /// Write typed `PkAIEvent`s to `.pkai.jsonl`, `.pkai.jsonl.zst`, or `.pkai.jsonl.gz` natively in Rust.
@@ -50,7 +55,7 @@ pub fn write_events_file(path: &Path, events: &[PkAIEvent]) -> Result<usize, Str
     }
 }
 
-/// Read and strictly validate `PkAIEvent`s from `.pkai.jsonl`, `.pkai.jsonl.zst`, or `.pkai.jsonl.gz`.
+/// Read and strictly bound-check `PkAIEvent`s from `.pkai.jsonl`, `.pkai.jsonl.zst`, or `.pkai.jsonl.gz`.
 pub fn read_events_file(path: &Path) -> Result<Vec<PkAIEvent>, String> {
     let file = File::open(path).map_err(|e| format!("failed to open {}: {e}", path.display()))?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
@@ -85,10 +90,20 @@ pub struct ReplaySample {
     pub winner: Option<u8>,
     pub total_events: usize,
     pub decision_obs: Vec<EncodedObs>,
+    /// Ground-truth quantized action index paired 1:1 with `decision_obs` (populated from `Choice` events).
+    /// `-1` if no `Choice` event followed (e.g. truncated log).
+    pub chosen_actions: Vec<i32>,
 }
 
-/// Replay a sequence of `PkAIEvent`s for `viewer_side` purely in Rust and extract encoded observations
-/// at every actionable decision point (cf. Mortal's `GameplayLoader::load_events`).
+fn action_to_index(action: &PkAIAction) -> i32 {
+    match action {
+        PkAIAction::TeamSelect { order } => order_to_preview_index(order).map(|x| x as i32).unwrap_or(-1),
+        other => encode_singles_battle_action(other).map(|x| x as i32).unwrap_or(-1),
+    }
+}
+
+/// Replay a sequence of `PkAIEvent`s for `viewer_side` purely in Rust and extract paired
+/// `(decision_obs, chosen_actions)` samples (cf. Mortal's `GameplayLoader::load_events`).
 pub fn replay_events_to_samples(
     events: &[PkAIEvent],
     viewer_side: u8,
@@ -96,9 +111,20 @@ pub fn replay_events_to_samples(
 ) -> ReplaySample {
     let mut tracker = Tracker::new(viewer_side as usize);
     let mut decision_obs = Vec::new();
+    let mut chosen_actions = Vec::new();
     let mut winner = None;
+    let mut awaiting_choice = false;
 
     for ev in events {
+        if let PkAIEvent::Choice { actor, action } = ev {
+            if *actor == viewer_side && awaiting_choice {
+                if let Some(last) = chosen_actions.last_mut() {
+                    *last = action_to_index(action);
+                }
+                awaiting_choice = false;
+            }
+            continue;
+        }
         let cand = tracker.update(ev, dex);
         if let PkAIEvent::EndBattle { winner: w, .. } = ev {
             winner = *w;
@@ -106,6 +132,8 @@ pub fn replay_events_to_samples(
         if matches!(ev, PkAIEvent::Request { actor, .. } if *actor == viewer_side) && cand.can_act()
         {
             decision_obs.push(encode_tracker(&tracker, dex));
+            chosen_actions.push(-1);
+            awaiting_choice = true;
         }
     }
 
@@ -114,6 +142,7 @@ pub fn replay_events_to_samples(
         winner,
         total_events: events.len(),
         decision_obs,
+        chosen_actions,
     }
 }
 

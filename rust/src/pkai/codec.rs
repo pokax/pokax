@@ -1,9 +1,8 @@
-//! Quantized action codecs and Showdown choice translation for `PkAI v1.0`.
-//! Single source of truth in Rust (Python `pokax/singles_63/action.py` delegates here).
+//! Quantized action codecs and multi-mode Showdown choice translation for `PkAI v2.0`.
 
 use super::event::{
-    PkAIAction, TargetSlot, ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE,
-    ACT_SWITCH_BASE, PREVIEW_ACTION_DIM,
+    GimmickChoice, PkAIAction, TargetSlot, ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP,
+    ACT_STRUGGLE, ACT_SWITCH_BASE, PREVIEW_ACTION_DIM,
 };
 
 /// Deterministic lexicographic mapping: preview action id `0..120` -> `[lead, back1, back2]`.
@@ -73,18 +72,27 @@ pub fn decode_singles_preview_action(index: usize) -> Option<PkAIAction> {
 }
 
 /// Decode quantized `singles_63` battle action index `0..16` into canonical `PkAIAction`.
+/// Slots `4..=7` default to `GimmickChoice::Mega` (Champions); use `decode_singles_battle_action_with_gimmick`
+/// for SV Tera formats.
 pub fn decode_singles_battle_action(index: usize) -> Option<PkAIAction> {
+    decode_singles_battle_action_with_gimmick(index, GimmickChoice::Mega)
+}
+
+pub fn decode_singles_battle_action_with_gimmick(
+    index: usize,
+    gimmick: GimmickChoice,
+) -> Option<PkAIAction> {
     match index {
         0..=3 => Some(PkAIAction::Move {
             slot: 0,
             move_slot: index as u8,
-            mega: false,
+            gimmick: GimmickChoice::None,
             target: TargetSlot::None,
         }),
         4..=7 => Some(PkAIAction::Move {
             slot: 0,
             move_slot: (index - ACT_MEGA_MOVE_BASE) as u8,
-            mega: true,
+            gimmick,
             target: TargetSlot::None,
         }),
         8..=13 => Some(PkAIAction::Switch {
@@ -103,10 +111,10 @@ pub fn encode_singles_battle_action(action: &PkAIAction) -> Option<usize> {
         PkAIAction::Move {
             slot: 0,
             move_slot,
-            mega,
+            gimmick,
             ..
         } if *move_slot < 4 => {
-            if *mega {
+            if *gimmick != GimmickChoice::None {
                 Some(ACT_MEGA_MOVE_BASE + *move_slot as usize)
             } else {
                 Some(ACT_MOVE_BASE + *move_slot as usize)
@@ -121,8 +129,7 @@ pub fn encode_singles_battle_action(action: &PkAIAction) -> Option<usize> {
     }
 }
 
-/// Translate canonical `PkAIAction` into Pokémon Showdown choice text,
-/// using `party_order` (Showdown's live 0-indexed `mon_id` list) to resolve `switch` slots.
+/// Translate any `PkAIAction` (Singles, Doubles `Joint`, Mega, Tera) into Pokémon Showdown choice text.
 pub fn pkai_to_showdown_choice(action: &PkAIAction, party_order: &[u8]) -> Result<String, String> {
     match action {
         PkAIAction::TeamSelect { order } => {
@@ -131,7 +138,7 @@ pub fn pkai_to_showdown_choice(action: &PkAIAction, party_order: &[u8]) -> Resul
         }
         PkAIAction::Move {
             move_slot,
-            mega,
+            gimmick,
             target,
             ..
         } => {
@@ -143,8 +150,12 @@ pub fn pkai_to_showdown_choice(action: &PkAIAction, party_order: &[u8]) -> Resul
                 TargetSlot::Ally0 => s.push_str(" -1"),
                 TargetSlot::Ally1 => s.push_str(" -2"),
             }
-            if *mega {
-                s.push_str(" mega");
+            match gimmick {
+                GimmickChoice::None => {}
+                GimmickChoice::Mega => s.push_str(" mega"),
+                GimmickChoice::Tera => s.push_str(" terastallize"),
+                GimmickChoice::Dynamax => s.push_str(" dynamax"),
+                GimmickChoice::Zmove => s.push_str(" zmove"),
             }
             Ok(s)
         }
@@ -191,5 +202,25 @@ mod tests {
             let act = decode_singles_battle_action(idx).unwrap();
             assert_eq!(encode_singles_battle_action(&act), Some(idx));
         }
+    }
+
+    #[test]
+    fn doubles_and_tera_showdown_formatting() {
+        let party = [0, 1, 2, 3];
+        let act = PkAIAction::Joint {
+            slot_actions: vec![
+                PkAIAction::Move {
+                    slot: 0,
+                    move_slot: 2,
+                    gimmick: GimmickChoice::Tera,
+                    target: TargetSlot::Opp1,
+                },
+                PkAIAction::Switch { slot: 1, to_mon: 3 },
+            ],
+        };
+        assert_eq!(
+            pkai_to_showdown_choice(&act, &party).unwrap(),
+            "move 3 +2 terastallize, switch 4"
+        );
     }
 }

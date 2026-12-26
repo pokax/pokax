@@ -10,6 +10,7 @@ from pokax._core.pkai import (
 from pokax.pkai.io import read_pkai_jsonl, write_pkai_jsonl
 from pokax.pkai.ps_adapter import ShowdownToPkAIAdapter, pkai_action_to_showdown
 from pokax.pkai.schema import (
+    action_joint,
     action_move,
     action_noop,
     action_struggle,
@@ -24,6 +25,7 @@ __all__ = [
     "ReplayLoader",
     "ShowdownAdapter",
     "ShowdownToPkAIAdapter",
+    "action_joint",
     "action_move",
     "action_noop",
     "action_struggle",

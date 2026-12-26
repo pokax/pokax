@@ -7,9 +7,9 @@ use std::sync::Arc;
 use crate::dex::{Dex, MoveCategory, MoveData, MultiHit, TeamSet, TypeId};
 use crate::pkai::{
     decode_singles_battle_action, filter_event_for_viewer, pkai_to_showdown_choice,
-    preview_index_to_order, Phase, PkAIAction, PkAIEvent, Viewer, ACT_MEGA_MOVE_BASE,
-    ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE, ACT_SWITCH_BASE, BATTLE_ACTION_DIM, PKAI_VERSION,
-    PREVIEW_ACTION_DIM,
+    preview_index_to_order, GimmickChoice, ItemState, Phase, PkAIAction, PkAIEvent, SlotRequest,
+    TargetRef, Viewer, ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE, ACT_SWITCH_BASE,
+    BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, StatusRuleset};
@@ -161,6 +161,7 @@ impl BattleEngine {
                 team_size: self.config.shape.team_size,
                 bring_size: self.config.shape.bring_size,
                 open_team_sheets: self.config.open_team_sheets,
+                ruleset: self.config.to_spec(),
                 viewer,
                 seed: if viewer == Viewer::Omniscient { seed_opt.clone() } else { None },
             };
@@ -327,17 +328,45 @@ impl BattleEngine {
                 .filter(|p| p.brought)
                 .map(|p| p.mon_id)
                 .collect();
+            let bmask = self.legal_battle_mask(side);
+            let mut legal_move_mask = 0u8;
+            for ms in 0..4 {
+                if bmask[ACT_MOVE_BASE + ms] {
+                    legal_move_mask |= 1u8 << ms;
+                }
+            }
+            let mut legal_switch_mask = 0u8;
+            for mid in 0..6 {
+                if bmask[ACT_SWITCH_BASE + mid] {
+                    legal_switch_mask |= 1u8 << mid;
+                }
+            }
             let can_mega = self.state.sides[side]
                 .active_mon(0)
                 .and_then(|p| p.can_mega_evolve(&self.dex, self.state.sides[side].mega_used, &self.config))
                 .is_some();
+            let slot_requests = if self.state.phase == Phase::TeamPreview {
+                Vec::new()
+            } else {
+                vec![SlotRequest {
+                    slot: 0,
+                    mon_id: self.state.sides[side].active[0],
+                    force_switch: self.state.sides[side].pending_force_switch,
+                    can_mega,
+                    can_tera: false,
+                    trapped: false,
+                    legal_move_mask,
+                    can_struggle: bmask[ACT_STRUGGLE],
+                }]
+            };
             let req = PkAIEvent::Request {
                 turn: self.state.field.turn,
                 phase: self.state.phase,
                 actor: side as u8,
                 needs_action: self.needs_action(side),
-                can_mega,
-                trapped: false,
+                active_slots: self.config.shape.active_slots,
+                slot_requests,
+                legal_switch_mask,
                 active_mon_ids,
                 brought_mon_ids,
                 legal_actions: self.legal_pkai_actions(side),
@@ -397,6 +426,20 @@ impl BattleEngine {
 
     /// Step with canonical `PkAIAction` pair `[a0, a1]`.
     pub fn step_actions(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+        if self.state.phase == Phase::Terminal {
+            return Ok(());
+        }
+        // Record private Choice events strictly for own viewer & omniscient replay (never opponent!)
+        for side in 0..2 {
+            if self.needs_action(side) {
+                let ev = PkAIEvent::Choice {
+                    actor: side as u8,
+                    action: actions[side].clone(),
+                };
+                self.emit_to(side, ev.clone());
+                self.emit_to(3, ev);
+            }
+        }
         match self.state.phase {
             Phase::Terminal => Ok(()),
             Phase::TeamPreview => self.resolve_team_preview(actions),
@@ -505,8 +548,8 @@ impl BattleEngine {
                         kind: QueuedKind::Switch { to_mon: *to_mon },
                     });
                 }
-                PkAIAction::Move { move_slot, mega, .. } => {
-                    if *mega {
+                PkAIAction::Move { move_slot, gimmick, .. } => {
+                    if *gimmick == GimmickChoice::Mega {
                         if let Some(mon) = self.state.sides[side].active_mon(0) {
                             if let Some(mega_sp) =
                                 mon.can_mega_evolve(&self.dex, self.state.sides[side].mega_used, &self.config)
@@ -1265,9 +1308,8 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: side as u8,
-                target_slot: 0,
-                miss: false,
+                targets: vec![TargetRef { side: side as u8, slot: 0 }],
+                spread: false,
                 failed: !succeeded,
             });
             let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -1289,9 +1331,8 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
+                targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                spread: false,
                 failed: true,
             });
             return false;
@@ -1311,9 +1352,8 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
+                targets: Vec::new(),
+                spread: false,
                 failed: true,
             });
             return false;
@@ -1324,9 +1364,8 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
+                targets: Vec::new(),
+                spread: false,
                 failed: true,
             });
             return false;
@@ -1342,10 +1381,15 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
+                targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                spread: false,
                 failed: true,
+            });
+            self.emit_public(PkAIEvent::Activate {
+                side: opp as u8,
+                slot: 0,
+                mon_id: opp_id,
+                effect: "psychicterrain".to_string(),
             });
             return false;
         }
@@ -1357,10 +1401,15 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
-                failed: true,
+                targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                spread: false,
+                failed: false,
+            });
+            self.emit_public(PkAIEvent::Activate {
+                side: opp as u8,
+                slot: 0,
+                mon_id: opp_id,
+                effect: "protect".to_string(),
             });
             return false;
         }
@@ -1445,10 +1494,15 @@ impl BattleEngine {
                     slot: 0,
                     mon_id,
                     move_id: mv.id.clone(),
-                    target_side: opp as u8,
-                    target_slot: 0,
-                    miss: false,
-                    failed: true,
+                    targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                    spread: false,
+                    failed: false,
+                });
+                self.emit_public(PkAIEvent::Immune {
+                    side: opp as u8,
+                    slot: 0,
+                    mon_id: opp_id,
+                    reason: def_ab,
                 });
                 return false;
             }
@@ -1462,10 +1516,15 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 move_id: mv.id.clone(),
-                target_side: opp as u8,
-                target_slot: 0,
-                miss: false,
-                failed: true,
+                targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                spread: false,
+                failed: false,
+            });
+            self.emit_public(PkAIEvent::Immune {
+                side: opp as u8,
+                slot: 0,
+                mon_id: opp_id,
+                reason: "type".to_string(),
             });
             return false;
         }
@@ -1497,10 +1556,17 @@ impl BattleEngine {
                     slot: 0,
                     mon_id,
                     move_id: mv.id.clone(),
+                    targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+                    spread: false,
+                    failed: false,
+                });
+                self.emit_public(PkAIEvent::Miss {
+                    side: side as u8,
+                    slot: 0,
+                    mon_id,
                     target_side: opp as u8,
                     target_slot: 0,
-                    miss: true,
-                    failed: false,
+                    move_id: mv.id.clone(),
                 });
                 return false;
             }
@@ -1511,9 +1577,8 @@ impl BattleEngine {
             slot: 0,
             mon_id,
             move_id: mv.id.clone(),
-            target_side: opp as u8,
-            target_slot: 0,
-            miss: false,
+            targets: vec![TargetRef { side: opp as u8, slot: 0 }],
+            spread: false,
             failed: false,
         });
 
@@ -1604,7 +1669,7 @@ impl BattleEngine {
                     slot: 0,
                     mon_id,
                     item: "lifeorb".to_string(),
-                    consumed: false,
+                    state: ItemState::Held,
                 });
                 self.apply_direct_damage(side, dmg, "lifeorb", false, 0);
             }
@@ -1631,7 +1696,7 @@ impl BattleEngine {
                     slot: 0,
                     mon_id: opp_id,
                     item: removed,
-                    consumed: true,
+                    state: ItemState::Removed,
                 });
             }
         }
@@ -1659,9 +1724,8 @@ impl BattleEngine {
             slot: 0,
             mon_id,
             move_id: mv.id.clone(),
-            target_side: side as u8,
-            target_slot: 0,
-            miss: false,
+            targets: vec![TargetRef { side: side as u8, slot: 0 }],
+            spread: false,
             failed: false,
         });
 
@@ -2219,7 +2283,7 @@ impl BattleEngine {
                         slot: 0,
                         mon_id: def_id,
                         item: "focussash".to_string(),
-                        consumed: true,
+                        state: ItemState::Consumed,
                     });
                 }
             }
@@ -2271,7 +2335,7 @@ impl BattleEngine {
                     slot: 0,
                     mon_id: def_id,
                     item: "weaknesspolicy".to_string(),
-                    consumed: true,
+                    state: ItemState::Consumed,
                 });
                 self.apply_stat_boost(def_side, 0, 2, false);
                 self.apply_stat_boost(def_side, 2, 2, false);
@@ -2286,7 +2350,7 @@ impl BattleEngine {
                     slot: 0,
                     mon_id: def_id,
                     item: "sitrusberry".to_string(),
-                    consumed: true,
+                    state: ItemState::Consumed,
                 });
                 self.heal_mon(def_side, (max_hp / 4).max(1), "sitrusberry");
             }
@@ -2311,7 +2375,7 @@ impl BattleEngine {
                     slot: 0,
                     mon_id: def_id,
                     item: "rockyhelmet".to_string(),
-                    consumed: false,
+                    state: ItemState::Held,
                 });
                 self.apply_direct_damage(atk_side, (atk_max / 6).max(1), "rockyhelmet", false, 0);
             }
@@ -2518,7 +2582,7 @@ impl BattleEngine {
                 slot: 0,
                 mon_id,
                 item: "lumberry".to_string(),
-                consumed: true,
+                state: ItemState::Consumed,
             });
             self.emit_public(PkAIEvent::CureStatus {
                 side: side as u8,

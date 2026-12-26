@@ -17,8 +17,14 @@ from pokax.arena import Arena, SplitActor
 from pokax.common.constants import ViewerIdx
 from pokax.common.ps_bridge import ShowdownRefClient, run_pkai_match_on_showdown
 from pokax.pkai import (
+    PKAI_VERSION,
     ActionCandidate,
     ReplayLoader,
+    ShowdownAdapter,
+    action_joint,
+    action_move,
+    action_switch,
+    pkai_action_to_showdown,
     read_pkai_jsonl,
     validate_viewer_isolation,
     write_pkai_jsonl,
@@ -268,7 +274,109 @@ def test_rust_pkai_mortal_style_bound_checks_action_candidate_and_rayon_replay_l
     for ep in episodes:
         assert ep["total_events"] > 10
         assert len(ep["decision_obs"]) >= 2
+        assert len(ep["chosen_actions"]) == len(ep["decision_obs"])
+        # Every actionable request must be paired with a valid recorded Choice index (>= 0)!
+        assert all(a >= 0 for a in ep["chosen_actions"])
         first_obs = decode_single_obs(ep["decision_obs"][0])
         assert first_obs["pokemon_entities"].shape == (2, 6, 36)
         assert int(first_obs["preview_mask"].sum()) == 120
+
+
+def test_pkai_v2_multi_mode_doubles_tera_illusion_and_ruleset_header() -> None:
+    assert PKAI_VERSION == "2.0"
+    env = pokax.make("champions_singles_regmd")
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=1)
+    p1_evs = env.drain_pkai_events(int(ViewerIdx.P1))
+    assert p1_evs[0]["pkai_version"] == "2.0"
+    assert p1_evs[0]["ruleset"]["stat_system"] == "champions_sp"
+    assert p1_evs[0]["ruleset"]["gimmick"] == "mega_only"
+
+    # Test Doubles (active_slots=2) + SV Terastallization + Spread Move + Ally Switch + Illusion Replace
+    doubles_ruleset = json.dumps(
+        {
+            "stat_system": "mainline_ev_iv",
+            "status_ruleset": "gen9_mainline",
+            "gimmick": "tera_only",
+            "pp_ruleset": "standard",
+            "level_cap": 50,
+            "best_of": 3,
+            "game_index": 2,
+        }
+    )
+    adapter = ShowdownAdapter(
+        0,
+        format_id="gen9vgc2026regh",
+        open_team_sheets=True,
+        bring_size=4,
+        active_slots=2,
+        ruleset_json=doubles_ruleset,
+    )
+    tracker = Tracker(env.dex, 0)
+    doubles_req = {
+        "active": [
+            {
+                "moves": [{"id": "heatwave", "disabled": False}, {"id": "protect", "disabled": False}],
+                "canTerastallize": "Fire",
+            },
+            {
+                "moves": [{"id": "surf", "disabled": False}, {"id": "protect", "disabled": False}],
+                "canTerastallize": "Water",
+            },
+        ],
+        "side": {
+            "pokemon": [
+                {"ident": "p1: Charizard", "details": "Charizard, L50, M", "condition": "155/155", "active": True, "teraType": "Fire", "moves": ["heatwave", "protect"], "stats": {"atk": 93, "def": 98, "spa": 161, "spd": 107, "spe": 167}},
+                {"ident": "p1: Blastoise", "details": "Blastoise, L50, F", "condition": "186/186", "active": True, "teraType": "Water", "moves": ["surf", "protect"], "stats": {"atk": 90, "def": 122, "spa": 150, "spd": 125, "spe": 98}},
+                {"ident": "p1: Latios", "details": "Latios, L50, M", "condition": "157/157", "active": False, "teraType": "Dragon", "moves": ["psychic"], "stats": {"atk": 90, "def": 100, "spa": 182, "spd": 130, "spe": 178}},
+                {"ident": "p1: Scizor", "details": "Scizor, L50, F", "condition": "177/177", "active": False, "teraType": "Steel", "moves": ["bulletpunch"], "stats": {"atk": 200, "def": 122, "spa": 60, "spd": 100, "spe": 85}},
+            ]
+        },
+    }
+    doubles_logs = [
+        "|poke|p1|Charizard, L50, M",
+        "|poke|p1|Blastoise, L50, F",
+        "|poke|p1|Latios, L50, M",
+        "|poke|p1|Scizor, L50, F",
+        "|poke|p2|Heatran, L50, M",
+        "|poke|p2|Garchomp, L50, F",
+        "|poke|p2|Zoroark-Hisui, L50, M",
+        "|poke|p2|Tyranitar, L50, M",
+        "|teampreview|4",
+        "|switch|p1a: Charizard|Charizard, L50, M|155/155",
+        "|switch|p1b: Blastoise|Blastoise, L50, F|186/186",
+        "|switch|p2a: Heatran|Heatran, L50, M|100/100",
+        "|switch|p2b: Garchomp|Garchomp, L50, F|100/100",
+        "|turn|1",
+        "|-terastallize|p1a: Charizard|Fire",
+        "|move|p1a: Charizard|Heat Wave|p2a: Heatran|[spread] p2a,p2b",
+        "|-immune|p2a: Heatran|[from] ability: Flash Fire",
+        "|-miss|p1a: Charizard|p2b: Garchomp",
+        "|swap|p1a: Charizard|1",
+        "|replace|p2b: Zoroark|Zoroark-Hisui, L50, M|100/100",
+    ]
+    cand = adapter.feed_tracker(tracker, doubles_logs, json.dumps(doubles_req))
+    assert cand.active_slots == 2
+    assert cand.can_tera is True
+    assert cand.can_act is True
+
+    # Valid Doubles Joint action: slot 0 Tera + move 0 targeting opp_1, slot 1 switches to mon 2
+    valid_joint = action_joint(
+        [
+            action_move(0, gimmick="tera", slot=0, target="opp_1"),
+            action_switch(2, slot=1),
+        ]
+    )
+    cand.validate_action_json(json.dumps(valid_joint))
+    assert pkai_action_to_showdown(valid_joint, adapter.own_party_order) == "move 1 +2 terastallize, switch 3"
+
+    # Invalid Doubles Joint action: double Tera in the same turn MUST be rejected by Rust
+    bad_double_tera = action_joint(
+        [
+            action_move(0, gimmick="tera", slot=0, target="opp_0"),
+            action_move(0, gimmick="tera", slot=1, target="opp_1"),
+        ]
+    )
+    with pytest.raises(ValueError):
+        cand.validate_action_json(json.dumps(bad_double_tera))
+
 

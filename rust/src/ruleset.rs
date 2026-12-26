@@ -36,41 +36,90 @@ impl FormatShape {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatSystem {
     /// Pokémon Champions: 66 total Stat Points, max 32/stat, no IVs.
+    #[default]
     ChampionsSp,
     /// Mainline Gen 9: 510 total EVs, max 252/stat, 0..=31 IVs.
     MainlineEvIv,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatusRuleset {
     /// Pokémon Champions: par 1/8, slp [2,3,3], frz 1/4 & turn-3 guaranteed thaw, salt cure halved.
+    #[default]
     Champions,
     /// Mainline Gen 9: par 1/4, slp [2,3,4], frz 1/5 unlimited turns.
     Gen9Mainline,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GimmickRule {
     /// Pokémon Champions: 1 Mega Evolution per battle, persists after fainting, no Tera.
+    #[default]
     MegaOnly,
     /// Mainline SV: 1 Terastallization per battle.
     TeraOnly,
+    /// Mixed / National Dex formats supporting both Mega Evolution and Terastallization.
+    MegaAndTera,
     None,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PpRuleset {
     /// Pokémon Champions: base PP capped at 20, max PP = (min(pp, 20)/5 + 1) * 4 unless noPPBoosts.
+    #[default]
     ChampionsCap20,
     /// Standard Gen 9: pp * 8 / 5 unless noPPBoosts.
     Standard,
+}
+
+/// Self-describing ruleset block embedded into `PkAIEvent::StartBattle`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RulesetSpec {
+    #[serde(default)]
+    pub stat_system: StatSystem,
+    #[serde(default)]
+    pub status_ruleset: StatusRuleset,
+    #[serde(default)]
+    pub gimmick: GimmickRule,
+    #[serde(default)]
+    pub pp_ruleset: PpRuleset,
+    #[serde(default = "default_level_cap")]
+    pub level_cap: u8,
+    #[serde(default = "default_true")]
+    pub species_clause: bool,
+    #[serde(default = "default_true")]
+    pub item_clause: bool,
+    #[serde(default = "default_one")]
+    pub best_of: u8,
+    #[serde(default = "default_one")]
+    pub game_index: u8,
+}
+
+const fn default_level_cap() -> u8 { 50 }
+const fn default_true() -> bool { true }
+const fn default_one() -> u8 { 1 }
+
+impl Default for RulesetSpec {
+    fn default() -> Self {
+        Self {
+            stat_system: StatSystem::ChampionsSp,
+            status_ruleset: StatusRuleset::Champions,
+            gimmick: GimmickRule::MegaOnly,
+            pp_ruleset: PpRuleset::ChampionsCap20,
+            level_cap: 50,
+            species_clause: true,
+            item_clause: true,
+            best_of: 1,
+            game_index: 1,
+        }
+    }
 }
 
 /// Complete compile/instantiation-time ruleset configuration.
@@ -126,6 +175,21 @@ impl RulesetConfig {
             species_clause: true,
             item_clause: true,
             max_turns: 200,
+        }
+    }
+
+    /// Extract self-describing `RulesetSpec` for embedding in `PkAIEvent::StartBattle`.
+    pub fn to_spec(&self) -> RulesetSpec {
+        RulesetSpec {
+            stat_system: self.stat_system,
+            status_ruleset: self.status_ruleset,
+            gimmick: self.gimmick,
+            pp_ruleset: self.pp_ruleset,
+            level_cap: self.level_cap,
+            species_clause: self.species_clause,
+            item_clause: self.item_clause,
+            best_of: 1,
+            game_index: 1,
         }
     }
 

@@ -328,6 +328,9 @@ impl PokemonState {
                 item: self.item_idx.map(|i| dex.items[i].id.clone()),
                 nature: Some(self.nature_id.clone()),
                 sp: Some(self.sp),
+                evs: None,
+                ivs: None,
+                tera_type: None,
                 stats: Some(self.stats),
                 moves: Some(
                     self.moves
@@ -346,6 +349,9 @@ impl PokemonState {
                 item: None,
                 nature: None,
                 sp: None,
+                evs: None,
+                ivs: None,
+                tera_type: None,
                 stats: None,
                 moves: None,
             }

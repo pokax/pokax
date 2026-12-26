@@ -41,7 +41,7 @@ class RulesetConfig:
     shape: FormatShape = SINGLES_63_SHAPE
     stat_system: Literal["champions_sp", "mainline_ev_iv"] = "champions_sp"
     status_ruleset: Literal["champions", "gen9_mainline"] = "champions"
-    gimmick: Literal["mega_only", "tera_only", "none"] = "mega_only"
+    gimmick: Literal["mega_only", "tera_only", "mega_and_tera", "none"] = "mega_only"
     pp_ruleset: Literal["champions_cap20", "standard"] = "champions_cap20"
     open_team_sheets: bool = False
     level_cap: int = 50

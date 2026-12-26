@@ -1,99 +1,71 @@
-# PkAI v1.0 Protocol Specification
+# PkAI v2.0 Protocol Specification (Multi-Mode & Multi-Ruleset)
 
-`PkAI` (Pokémon AI Protocol) is a canonical, strongly typed, viewer-isolated event and action protocol for Pokémon battles. It is inspired by **MJAI** (Mahjong AI), **Pokémon Showdown's battle protocol**, **OpenSpiel**, and **StarCraft II / AlphaStar entity interfaces**.
+`PkAI` (Pokémon AI Protocol) is a canonical, strongly typed, viewer-isolated event and action protocol implemented purely in Rust (`rust/src/pkai/` → `pokax._core.pkai`), modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, **Pokémon Showdown**, **OpenSpiel**, and **AlphaStar**.
 
-## 1. Design Goals
-
-1. **Single Canonical Bus**: The Rust simulator (`pokax_core`), local Pokémon Showdown private servers (`ps_adapter`), offline replay datasets (`.pkai.jsonl` / `.pkai.jsonl.zst`), and RL/search agents all communicate exclusively in `PkAI`.
-2. **Zero Hidden-Information Leakage by Schema**: Every `PkAI` stream is scoped to an explicit `viewer` (`"p1" | "p2" | "spectator" | "omniscient"`). Under Closed Team Sheets (CTS), a player's stream never contains opponent unrevealed items, abilities, moves, or Stat Points (SP).
-3. **No Ambiguous Implicit Passes (Fixing MJAI's Decode Gap)**: Unlike MJAI where declined calls leave no event trace, `PkAI` emits explicit `request` events at every decision point with exact phase, `needs_action`, and legal action sets.
-4. **Stable Entity Identity (`mon_id`)**: Every Pokémon on a 6-mon roster keeps a fixed `mon_id ∈ {0, 1, 2, 3, 4, 5}` from Team Preview through battle end. Unlike Pokémon Showdown's party array (which swaps slots on every switch), `mon_id` never shifts—enabling permutation-equivariant neural networks and pointer-aligned switch actions.
-5. **Format-Agnostic Schema (`singles_63` now, `doubles_64` next)**: Actions carry `slot` (`0` in singles; `0 | 1` in doubles) and optional `target` (`"none" | "opp_0" | "opp_1" | "ally_0" | "ally_1"`).
-
----
-
-## 2. Wire & Archive Format
-
-- **Streaming / RPC**: Newline-delimited UTF-8 JSON (`NDJSON` / `.pkai.jsonl`), one event or action object per line.
-- **Offline Replay Archives**: Zstandard-compressed `.pkai.jsonl.zst` (mirroring Mahjax `.mjai.json.zst`), optionally storing paired `p1`, `p2`, and `omniscient` records for supervised BeliefNet / Behavioral Cloning training.
-- Every event object carries `"type": "<event_name>"` and optional `"seq": <int>` (monotonic per battle).
+`PkAI v2.0` is explicitly designed to express complete, lossless battles across **all competitive formats and rulesets** without breaking changes:
+- **6-choose-3 Singles** (Pokémon Champions Ranked Reg M-D, SV Battle Stadium Singles)
+- **6-choose-4 Doubles** (Pokémon Champions VGC Reg M-D Bo1/Bo3, SV VGC)
+- **6-choose-6 Singles / Doubles** (Smogon OU / DOU)
+- **Closed Team Sheets (CTS) & Open Team Sheets (OTS)**
+- **Multi-generation gimmicks** (Champions Mega Evolution, SV Terastallization, mixed/none)
 
 ---
 
-## 3. Core Identifiers
+## 1. Core Design Guarantees
 
-- `side`: `0` (Player 1 / `p1`) or `1` (Player 2 / `p2`).
-- `mon_id`: `0..5` (fixed roster index from Team Preview).
-- `slot`: active battlefield position (`0` in Singles; `0 | 1` in Doubles).
-- `move_slot`: `0..3` (index within a Pokémon's 4 moveset slots).
-- `target`: `"none"` (singles / self / spread / field) or `"opp_0" | "opp_1" | "ally_0" | "ally_1"` (doubles).
-- `viewer`: `"p1" | "p2" | "spectator" | "omniscient"`.
+1. **Self-Describing Ruleset Header**: `start_battle` embeds a full `ruleset` object (`stat_system`, `status_ruleset`, `gimmick`, `pp_ruleset`, `level_cap`, `species_clause`, `item_clause`, `best_of`, `game_index`), so any `.pkai.jsonl(.zst|.gz)` replay or live client knows the exact rules from line 1.
+2. **Deserialization-Time Bound Validation (Mortal Pattern)**: Rust `serde` strictly rejects out-of-range `side ∉ 0..=1`, `slot ∉ 0..=1`, `mon_id ∉ 0..=5`, `move_slot ∉ 0..=3`, `boost delta ∉ -6..=6`, and invalid `gimmick`/`target` tokens at parse time.
+3. **Zero Hidden-Information Leakage by Construction**:
+   - Every stream has an explicit `viewer` (`"p1" | "p2" | "spectator" | "omniscient"`).
+   - Under CTS, opponent `ability`/`item`/`nature`/`sp`/`evs`/`ivs`/`stats`/`moves`/`tera_type` are `null`, opponent HP is quantized to `0..100 / 100`, RNG `seed` is `null`, and `choice` events of opponent are NEVER emitted.
+   - Under `Illusion` (Zoroark / Zoroark-Hisui), `switch` carries the disguised apparent `mon_id`/`species`; only when Illusion breaks does `replace` reveal `true_mon_id`.
+4. **100% Self-Contained Offline RL / BC Replays (`choice` Event)**:
+   - Unlike MJAI (where every chosen action immediately becomes public), Pokémon is simultaneous-move: a slower Pokémon's chosen move can be cancelled by faint, flinch, sleep, freeze, or paralysis before `move` ever fires.
+   - `PkAI v2.0` emits `choice { actor, action }` **strictly to `viewer == actor` and `viewer == omniscient`**, giving `ReplayLoader` exact ground-truth `(obs, action, mask)` pairs at EVERY decision point (including Team Preview and cancelled turns) with zero opponent leakage.
+5. **Native Multi-Slot Doubles Representation**:
+   - `request` carries per-slot `slot_requests: [SlotRequest]` (`slot`, `mon_id`, `force_switch`, `can_mega`, `can_tera`, `trapped`, `legal_move_mask`, `can_struggle`) plus `legal_switch_mask`, cleanly representing asymmetric slot trapping, single-slot force switches, and joint constraints (no double-Mega, no switching both slots to the same bench mon).
+   - `move` carries `targets: [{side, slot}]` and `spread: bool`; per-target outcomes (`damage`, `heal`, `miss`, `immune`, `activate`) are atomic events targeting a specific `(side, slot, mon_id)`.
+   - Doubles positional/state mechanics are first-class: `swap_positions` (`Ally Switch`), `slot_condition` (`Wish` / `Future Sight`), `forme_change`, `type_change`, `ability_change`, `set_boosts` (`Haze` / `Belly Drum` / `Mirror Herb`), `replace` (`Illusion`), `revive` (`Revival Blessing`), `pp_change`.
 
 ---
 
-## 4. Event Schema (Engine / Server → Agent / Logger)
+## 2. Event Schema (`PkAI v2.0`)
 
-### 4.1 Lifecycle & Team Preview
+### 2.1 Match Header & Team Preview
 
 #### `start_battle`
-Emitted once at battle start.
 ```json
 {
   "type": "start_battle",
-  "pkai_version": "1.0",
+  "pkai_version": "2.0",
   "format_id": "gen9championsbssregmd",
   "game_type": "singles",
   "active_slots": 1,
   "team_size": 6,
   "bring_size": 3,
   "open_team_sheets": false,
+  "ruleset": {
+    "stat_system": "champions_sp",
+    "status_ruleset": "champions",
+    "gimmick": "mega_only",
+    "pp_ruleset": "champions_cap20",
+    "level_cap": 50,
+    "species_clause": true,
+    "item_clause": true,
+    "best_of": 1,
+    "game_index": 1
+  },
   "viewer": "p1",
   "seed": null
 }
 ```
-> `seed` is populated ONLY when `viewer == "omniscient"`.
 
 #### `team_preview`
-Emitted right after `start_battle`.
-- `own_team`: full known sets for `viewer` (`p1` or `p2`), length `team_size`.
-- `opp_team`: under CTS, ONLY `mon_id`, `species`, `forme`, `level`, `gender` (`item`/`ability`/`moves`/`stats` are `null`). Under OTS (or `omniscient`), full visible fields are populated.
-```json
-{
-  "type": "team_preview",
-  "own_side": 0,
-  "own_team": [
-    {
-      "mon_id": 0,
-      "species": "fluttermane",
-      "level": 50,
-      "gender": "N",
-      "ability": "protosynthesis",
-      "item": "choicespecs",
-      "nature": "timid",
-      "sp": [4, 0, 0, 32, 0, 30],
-      "stats": [131, 54, 75, 187, 155, 203],
-      "moves": ["moonblast", "shadowball", "mysticalfire", "protect"]
-    }
-  ],
-  "opp_team": [
-    {
-      "mon_id": 0,
-      "species": "heatran",
-      "level": 50,
-      "gender": "M",
-      "ability": null,
-      "item": null,
-      "moves": null,
-      "stats": null
-    }
-  ]
-}
-```
+`PreviewMon` supports both Champions SP (`sp`) and Mainline SV (`evs`, `ivs`, `tera_type`), all hidden (`null`) on `opp_team` under CTS.
 
-### 4.2 Decision Request (Explicit Action Gate)
+### 2.2 Decision Gate & Private Action Record
 
 #### `request`
-Emitted whenever the engine or PS server awaits input from `actor` (or at phase boundaries).
 ```json
 {
   "type": "request",
@@ -101,120 +73,75 @@ Emitted whenever the engine or PS server awaits input from `actor` (or at phase 
   "phase": "turn",
   "actor": 0,
   "needs_action": true,
-  "can_mega": true,
-  "trapped": false,
-  "active_mon_ids": [2],
-  "brought_mon_ids": [2, 0, 5],
-  "legal_actions": [
-    {"type": "move", "slot": 0, "move_slot": 0, "mega": false, "target": "none"},
-    {"type": "move", "slot": 0, "move_slot": 0, "mega": true, "target": "none"},
-    {"type": "switch", "slot": 0, "to_mon": 0}
-  ]
+  "active_slots": 2,
+  "slot_requests": [
+    {"slot": 0, "mon_id": 0, "force_switch": false, "can_mega": true, "can_tera": false, "trapped": false, "legal_move_mask": 15, "can_struggle": false},
+    {"slot": 1, "mon_id": 2, "force_switch": false, "can_mega": false, "can_tera": false, "trapped": true, "legal_move_mask": 15, "can_struggle": false}
+  ],
+  "legal_switch_mask": 40,
+  "active_mon_ids": [0, 2],
+  "brought_mon_ids": [0, 2, 3, 5],
+  "legal_actions": []
 }
 ```
-Phases:
-- `"team_preview"`: choose `bring_size` Pokémon in order (`[lead, back1, back2]` for 63 Singles).
-- `"turn"`: normal simultaneous turn action (`move`, `move+mega`, `switch`, or `struggle`).
-- `"force_switch"`: replacement after faint or pivot (`U-turn`, `Volt Switch`, `Flip Turn`, `Parting Shot`, `Eject Button`, etc.).
-- `"terminal"`: battle finished (`needs_action: false`).
+> In Singles, `legal_actions` is populated explicitly; in Doubles, `slot_requests` + `legal_switch_mask` compactly specify the full joint legal action set without bloating logs.
 
-### 4.3 Turn & Public Battle Events
+#### `choice` (Private to `actor` and `omniscient` ONLY)
+```json
+{"type": "choice", "actor": 0, "action": {"type": "move", "slot": 0, "move_slot": 1, "gimmick": "mega", "target": "none"}}
+```
 
-| Event `type` | Required Fields | Viewer Filtering Rule |
+### 2.3 Complete Atomic Battle Events
+
+| Event `type` | Key Fields | Purpose / Multi-Mode Coverage |
 |---|---|---|
-| `turn` | `turn: int` | Public |
-| `switch` | `side`, `slot`, `mon_id`, `species`, `hp_num`, `hp_den`, `status`, `reason` (`"lead" \| "switch" \| "drag" \| "pivot"`) | Opponent HP quantized to `0..100 / 100` (PS percent), exact HP for own side & `omniscient` |
-| `mega` | `side`, `slot`, `mon_id`, `new_species`, `item` | Public (also reveals Mega Stone) |
-| `move` | `side`, `slot`, `mon_id`, `move`, `target_side`, `target_slot`, `miss`, `failed` | Public (reveals move in opponent's known moveset) |
-| `damage` | `side`, `slot`, `mon_id`, `hp_num`, `hp_den`, `source` (`"move" \| "burn" \| "poison" \| "sandstorm" \| "stealthrock" \| "recoil" \| "lifeorb" \| ...`), `crit`, `effectiveness` | Own exact HP; opp `0..100/100` |
-| `heal` | `side`, `slot`, `mon_id`, `hp_num`, `hp_den`, `source` | Own exact HP; opp `0..100/100` |
-| `status` | `side`, `slot`, `mon_id`, `status` (`"brn" \| "par" \| "psn" \| "tox" \| "slp" \| "frz"`), `source` | Public |
-| `cure_status` | `side`, `slot`, `mon_id`, `status`, `source` | Public |
-| `cant` | `side`, `slot`, `mon_id`, `reason` (`"par" \| "slp" \| "frz" \| "flinch" \| "recharge" \| ...`) | Public |
-| `boost` | `side`, `slot`, `mon_id`, `stat` (`"atk" \| "def" \| "spa" \| "spd" \| "spe" \| "acc" \| "eva"`), `delta` (`-6..+6`) | Public |
-| `weather` | `weather` (`"none" \| "sun" \| "rain" \| "sand" \| "snow"`), `source` | Public |
-| `terrain` | `terrain` (`"none" \| "electric" \| "grassy" \| "misty" \| "psychic"`), `source` | Public |
-| `field_effect` | `effect` (`"trickroom" \| "gravity" \| ...`), `active: bool` | Public |
-| `side_condition` | `side`, `condition` (`"stealthrock" \| "spikes" \| "toxicspikes" \| "stickyweb" \| "reflect" \| "lightscreen" \| "auroraveil" \| "tailwind"`), `layers: int` | Public |
-| `volatile` | `side`, `slot`, `mon_id`, `volatile`, `active: bool` | Public |
-| `reveal_ability` | `side`, `slot`, `mon_id`, `ability` | Public |
-| `reveal_item` | `side`, `slot`, `mon_id`, `item`, `consumed: bool` | Public |
-| `faint` | `side`, `slot`, `mon_id` | Public |
-| `end_battle` | `winner: 0 \| 1 \| null`, `turns: int`, `reason` (`"ko" \| "forfeit" \| "tie" \| "turn_limit"`) | Public |
+| `turn` | `turn` | Turn boundary |
+| `switch` | `side`, `slot`, `mon_id`, `species`, `hp_num`, `hp_den`, `status`, `reason` | Lead / switch / pivot / drag (apparent mon under Illusion) |
+| `replace` | `side`, `slot`, `true_mon_id`, `species`, `hp_num`, `hp_den`, `status` | Illusion break (Zoroark / Zoroark-Hisui) |
+| `swap_positions` | `side`, `slot_a`, `slot_b` | Doubles `Ally Switch` |
+| `mega` | `side`, `slot`, `mon_id`, `new_species`, `item` | Mega Evolution (Champions / NatDex) |
+| `terastallize` | `side`, `slot`, `mon_id`, `tera_type` | Terastallization (SV Mainline / VGC) |
+| `forme_change` | `side`, `slot`, `mon_id`, `new_species`, `permanent` | Battle Bond, Disguise, Palafin, Transform, Aegislash |
+| `type_change` | `side`, `slot`, `mon_id`, `types` | Protean, Libero, Color Change, Soak |
+| `ability_change` | `side`, `slot`, `mon_id`, `ability`, `old_ability` | Skill Swap, Trace, Mummy, Entrainment |
+| `move` | `side`, `slot`, `mon_id`, `move`, `targets: [{side, slot}]`, `spread`, `failed` | Single-target, ally-target, and spread moves |
+| `miss` | `side`, `slot`, `mon_id`, `target_side`, `target_slot`, `move` | Per-target miss (essential for Doubles spread moves) |
+| `immune` | `side`, `slot`, `mon_id`, `reason` | Per-target type / ability immunity |
+| `activate` | `side`, `slot`, `mon_id`, `effect` | Protect, Substitute, Focus Sash, Sturdy, Commander, etc. |
+| `damage` / `heal` | `side`, `slot`, `mon_id`, `hp_num`, `hp_den`, `source`, (`crit`, `effectiveness`) | Exact HP for self/omniscient; `0..100/100` for opp |
+| `status` / `cure_status` | `side`, `slot`, `mon_id`, `status`, `source` | Major status transitions |
+| `cant` | `side`, `slot`, `mon_id`, `reason` | Par, Slp, Frz, Flinch, Recharge, Taunt |
+| `boost` | `side`, `slot`, `mon_id`, `stat`, `delta (-6..=6)` | Incremental stat stage delta |
+| `set_boosts` | `side`, `slot`, `mon_id`, `boosts: [i8; 7]`, `source` | Absolute stat reset/copy (`Haze`, `Clear Smog`, `Belly Drum`, `Heart Swap`) |
+| `weather` / `terrain` | `weather`/`terrain`, `source` | Field weather & terrain |
+| `field_effect` | `effect`, `active` | Trick Room, Gravity, Magic Room, Wonder Room |
+| `side_condition` | `side`, `condition`, `layers` | Hazards, Screens, Tailwind, Wide/Quick Guard |
+| `slot_condition` | `side`, `slot`, `condition`, `active` | Wish, Future Sight, Healing Wish |
+| `volatile` | `side`, `slot`, `mon_id`, `volatile`, `active` | Substitute, Taunt, Encore, Disable, Leech Seed, Flash Fire, Commanding |
+| `reveal_ability` | `side`, `slot`, `mon_id`, `ability` | Ability reveal |
+| `reveal_item` | `side`, `slot`, `mon_id`, `item`, `state` (`held \| consumed \| removed \| tricked \| restored`) | Item reveal & ownership mutation |
+| `pp_change` | `side`, `slot`, `mon_id`, `move`, `delta` | Spite, Eerie Spell, Pressure deductions |
+| `revive` | `side`, `mon_id`, `hp_num`, `hp_den` | Revival Blessing |
+| `faint` | `side`, `slot`, `mon_id` | Knockout |
+| `end_battle` | `winner`, `turns`, `reason` | Match termination |
 
 ---
 
-## 5. Action Schema (Agent → Engine / PS Server)
+## 3. Action Schema (`PkAIAction`)
 
-### 5.1 Canonical Typed `PkAIAction`
-
-- **Team Selection**:
-  ```json
-  {"type": "team_select", "order": [2, 0, 5]}
-  ```
-  `order` is a list of `bring_size` distinct `mon_id`s (`0..5`), with `order[0]` as lead (and `order[0..2]` as leads in Doubles).
-- **Use Move**:
-  ```json
-  {"type": "move", "slot": 0, "move_slot": 1, "mega": false, "target": "none"}
-  ```
-- **Switch**:
-  ```json
-  {"type": "switch", "slot": 0, "to_mon": 4}
-  ```
-- **Struggle**:
-  ```json
-  {"type": "struggle", "slot": 0}
-  ```
-- **No-op** (valid ONLY when `needs_action == false` in simultaneous batched steps):
-  ```json
-  {"type": "noop"}
-  ```
-- **Doubles Joint Action (Forward-Compatible Extension)**:
-  ```json
-  {"type": "joint", "slot_actions": [action_slot_0, action_slot_1]}
-  ```
-
-### 5.2 Quantized Action Spaces for `singles_63`
-
-To keep neural networks clean, decoupled, and permutation-aligned, `singles_63` separates **Preview Actions** and **Battle Actions**:
-
-#### A. Team Preview Space (`PREVIEW_ACTION_DIM = 120`, Canonical Subset `60`)
-- Full ordered 3-permutations `P(6, 3) = 120`: lexicographically ordered `(lead, back1, back2)` with `0 <= lead, back1, back2 < 6` distinct.
-  - Preserves exact party ordering needed by `Illusion` (Zoroark disguises as last party member) and Showdown `team xyz`.
-- Canonical unordered-back subset (`60` picks): restricts to `back1 < back2` when Illusion order is irrelevant; trivially exposed via `CANONICAL_60_MASK`.
-
-#### B. Battle Action Space (`BATTLE_ACTION_DIM = 16`)
-| Index | Action | Semantics |
-|---|---|---|
-| `0..3` | `MOVE_0 .. MOVE_3` | Active mon uses `move_slot = idx` |
-| `4..7` | `MEGA_MOVE_0 .. MEGA_MOVE_3` | Active mon Mega Evolves + uses `move_slot = idx - 4` |
-| `8..13` | `SWITCH_0 .. SWITCH_5` | Switch to stable `mon_id = idx - 8` (pointer-aligned to `pokemon_entities[me, 0..5]`) |
-| `14` | `STRUGGLE` | Forced Struggle when no move is usable |
-| `15` | `NOOP` | Legal **iff** `needs_action == false` |
+- `{"type": "team_select", "order": [2, 0, 5]}` (length `bring_size`: 3 for 63 Singles, 4 for 64 Doubles, 6 for 66 Singles)
+- `{"type": "move", "slot": 0, "move_slot": 1, "gimmick": "none" | "mega" | "tera" | "dynamax" | "zmove", "target": "none" | "opp_0" | "opp_1" | "ally_0" | "ally_1"}`
+- `{"type": "switch", "slot": 0, "to_mon": 4}`
+- `{"type": "struggle", "slot": 0}`
+- `{"type": "noop"}` (pass / empty slot / inactive side)
+- `{"type": "joint", "slot_actions": [action_slot_0, action_slot_1]}` (Doubles simultaneous per-slot pair)
 
 ---
 
-## 6. Showdown Bidirectional Mapping (`ps_adapter`)
+## 4. Implementation Architecture (Single Source of Truth in Rust)
 
-| `PkAIAction` | Showdown Choice Text | Translation Note |
-|---|---|---|
-| `{"type": "team_select", "order": [2, 0, 5]}` | `team 316` | 0-based `mon_id` → 1-based Showdown team slot |
-| `{"type": "move", "slot": 0, "move_slot": 1, "mega": false}` | `move 2` | 1-based move slot (`+1`/`+2`/`-1`/`-2` appended in doubles) |
-| `{"type": "move", "slot": 0, "move_slot": 1, "mega": true}` | `move 2 mega` | |
-| `{"type": "switch", "slot": 0, "to_mon": 4}` | `switch <cur_ps_slot>` | Looked up dynamically from `mon_id → current PS party index` (handles Showdown's swap-on-switch transparently!) |
-| `{"type": "struggle", "slot": 0}` | `move 1` (or `default`) | When Showdown request marks only Struggle available |
-
-This guarantees that an agent trained purely on `pokax` via `PkAI` can connect directly to a local Pokémon Showdown private server with **zero observation or action skew**.
-
----
-
-## 7. Implementation Architecture (Single Source of Truth in Rust)
-
-Modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, 100% of the `PkAI` protocol implementation lives in Rust (`rust/src/pkai/`) and is exposed to Python via the PyO3 submodule `pokax._core.pkai`:
-
-- `rust/src/pkai/event.rs`: `PkAIEvent`, `PkAIAction`, `EventExt`/`Metadata`, `ActionCandidate` bitmask, serde deserialization-time bound checks (`side ∈ 0..=1`, `mon_id ∈ 0..=5`, `move_slot ∈ 0..=3`, `delta ∈ -6..=6`), and `validate_viewer_isolation`.
-- `rust/src/pkai/codec.rs`: Canonical 120/60 preview & 16 battle action codecs and Showdown choice formatter.
-- `rust/src/pkai/ps_adapter.rs`: Native Rust `ShowdownAdapter` translating Showdown protocol + `|request|` JSON directly into Rust `PkAIEvent`s and feeding `Tracker` with zero Python JSON round-trips.
-- `rust/src/pkai/io.rs`: Native Rust `.pkai.jsonl`, `.pkai.jsonl.zst` (`zstd`), and `.pkai.jsonl.gz` (`flate2`) streaming I/O plus Rayon-parallel `ReplayLoader` (GIL released).
-- `pokax/pkai/`: Thin Python façade re-exporting `pokax._core.pkai` with zero duplicated parsing or serialization logic.
-
+Modeled after **Equim-chan/Mortal (`libriichi/src/mjai`)**, 100% of `PkAI v2.0` lives in Rust (`rust/src/pkai/`) and is exposed via `pokax._core.pkai`:
+- `rust/src/pkai/event.rs`: All typed events/actions, `RulesetSpec`, `SlotRequest`, `ActionCandidate` (multi-slot + fast Singles bitmasks), `EventExt`/`Metadata`, serde bound validation, and `validate_viewer_isolation` (strictly blocking opponent `choice`, secret `PreviewMon` fields, RNG seed, and exact opp HP).
+- `rust/src/pkai/codec.rs`: Canonical `singles_63` (120/60 preview + 16 battle) and multi-mode `pkai_to_showdown_choice` (Mega, Tera, Doubles targets, Joint pairs).
+- `rust/src/pkai/ps_adapter.rs`: Native Rust `ShowdownAdapter` supporting both Singles (`active_slots=1`) and Doubles (`active_slots=2`, `p1a`/`p1b`/`p2a`/`p2b`).
+- `rust/src/pkai/io.rs`: Native Rust `.pkai.jsonl`/`.zst`/`.gz` I/O and Rayon-parallel `ReplayLoader` extracting `(decision_obs, chosen_action_index)` directly from `request` + `choice` streams!

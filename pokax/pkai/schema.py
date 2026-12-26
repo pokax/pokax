@@ -1,4 +1,4 @@
-"""Thin PkAI v1.0 schema helpers delegating validation strictly to Rust `pokax._core.pkai`."""
+"""Thin PkAI v2.0 schema helpers delegating validation strictly to Rust `pokax._core.pkai`."""
 
 from __future__ import annotations
 
@@ -16,14 +16,16 @@ def action_move(
     move_slot: int,
     *,
     mega: bool = False,
+    gimmick: str = "none",
     slot: int = 0,
     target: str = "none",
 ) -> Dict[str, Any]:
+    resolved_gimmick = "mega" if mega and gimmick == "none" else gimmick
     return {
         "type": "move",
         "slot": int(slot),
         "move_slot": int(move_slot),
-        "mega": bool(mega),
+        "gimmick": resolved_gimmick,
         "target": target,
     }
 
@@ -40,20 +42,23 @@ def action_noop() -> Dict[str, Any]:
     return {"type": "noop"}
 
 
+def action_joint(slot_actions: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """Simultaneous multi-slot action pair for Doubles formats (e.g. 64 VGC)."""
+    return {"type": "joint", "slot_actions": list(slot_actions)}
+
+
 def validate_viewer_isolation(
     events: Iterable[Union[str, Dict[str, Any]]],
     viewer: str,
 ) -> List[str]:
-    """Audit a PkAI event stream for CTS hidden-information leakage inside Rust.
-
-    Accepts either raw JSON strings (preferred, zero re-encoding) or dicts.
-    """
+    """Audit a PkAI event stream for CTS hidden-information leakage inside Rust."""
     lines = [ev if isinstance(ev, str) else json.dumps(ev, separators=(",", ":")) for ev in events]
     return list(validate_viewer_isolation_json(lines, viewer))
 
 
 __all__ = [
     "PKAI_VERSION",
+    "action_joint",
     "action_move",
     "action_noop",
     "action_struggle",

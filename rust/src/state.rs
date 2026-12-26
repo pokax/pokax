@@ -159,6 +159,7 @@ pub struct PokemonState {
     /// Flash Fire boost: per Reg M-D v1.3, persists across Mega Evolution (Mega Heatran).
     pub flash_fire_boost: bool,
     pub first_turn_active: bool,
+    pub active_turns: u8,
     pub moved_this_turn: bool,
     pub last_move_idx: Option<usize>,
     pub taunt_turns: u8,
@@ -167,6 +168,15 @@ pub struct PokemonState {
     pub yawn_turns: u8,
     pub roost_grounded: bool,
     pub disguise_busted: bool,
+    pub ice_face_busted: bool,
+    pub bond_triggered: bool,
+    pub syrup_triggered: bool,
+    pub unburden: bool,
+    pub protean_used: bool,
+    pub slow_start_turns: u8,
+    pub charged: bool,
+    pub opportunist_boosts: [i8; 7],
+    pub opportunist_ready: bool,
     pub move_last_turn_result: bool,
     pub metronome_last_move: Option<String>,
     pub metronome_count: u8,
@@ -263,6 +273,7 @@ impl PokemonState {
             substitute_hp: 0,
             flash_fire_boost: false,
             first_turn_active: false,
+            active_turns: 0,
             moved_this_turn: false,
             last_move_idx: None,
             taunt_turns: 0,
@@ -271,6 +282,15 @@ impl PokemonState {
             yawn_turns: 0,
             roost_grounded: false,
             disguise_busted: false,
+            ice_face_busted: false,
+            bond_triggered: false,
+            syrup_triggered: false,
+            unburden: false,
+            protean_used: false,
+            slow_start_turns: 0,
+            charged: false,
+            opportunist_boosts: [0; 7],
+            opportunist_ready: false,
             move_last_turn_result: false,
             metronome_last_move: None,
             metronome_count: 0,
@@ -321,6 +341,7 @@ impl PokemonState {
         self.substitute_hp = 0;
         self.flash_fire_boost = false;
         self.first_turn_active = false;
+        self.active_turns = 0;
         self.moved_this_turn = false;
         self.last_move_idx = None;
         self.taunt_turns = 0;
@@ -329,6 +350,12 @@ impl PokemonState {
         self.yawn_turns = 0;
         self.roost_grounded = false;
         self.toxic_counter = 0;
+        self.unburden = false;
+        self.protean_used = false;
+        self.slow_start_turns = 0;
+        self.charged = false;
+        self.opportunist_boosts = [0; 7];
+        self.opportunist_ready = false;
         self.move_last_turn_result = false;
         self.metronome_last_move = None;
         self.metronome_count = 0;
@@ -453,6 +480,7 @@ pub struct SideState {
     pub light_screen: u8,
     pub aurora_veil: u8,
     pub tailwind: u8,
+    pub total_fainted: u8,
     pub pending_force_switch: bool,
 }
 
@@ -471,6 +499,7 @@ impl SideState {
             light_screen: 0,
             aurora_veil: 0,
             tailwind: 0,
+            total_fainted: 0,
             pending_force_switch: false,
         }
     }

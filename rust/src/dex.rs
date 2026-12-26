@@ -59,6 +59,30 @@ impl TypeId {
         let idx = self as usize;
         if idx < NUM_TYPES { Some(idx) } else { None }
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "Normal",
+            Self::Fighting => "Fighting",
+            Self::Flying => "Flying",
+            Self::Poison => "Poison",
+            Self::Ground => "Ground",
+            Self::Rock => "Rock",
+            Self::Bug => "Bug",
+            Self::Ghost => "Ghost",
+            Self::Steel => "Steel",
+            Self::Fire => "Fire",
+            Self::Water => "Water",
+            Self::Grass => "Grass",
+            Self::Electric => "Electric",
+            Self::Psychic => "Psychic",
+            Self::Ice => "Ice",
+            Self::Dragon => "Dragon",
+            Self::Dark => "Dark",
+            Self::Fairy => "Fairy",
+            Self::Typeless => "Typeless",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -585,6 +609,115 @@ pub fn is_implemented_ability(id: &str) -> bool {
             | "download"
             | "goodasgold"
             | "wellbakedbody"
+            // M2.3: Champions/Z-A Mega & high-impact Reg M-D abilities
+            | "dragonize"
+            | "eelevate"
+            | "firemane"
+            | "megasol"
+            | "piercingdrill"
+            | "spicyspray"
+            | "auraguard"
+            | "aerilate"
+            | "pixilate"
+            | "refrigerate"
+            | "liquidvoice"
+            | "megalauncher"
+            | "punkrock"
+            | "transistor"
+            | "dragonsmaw"
+            | "steelyspirit"
+            | "waterbubble"
+            | "fluffy"
+            | "analytic"
+            | "sniper"
+            | "superluck"
+            | "hustle"
+            | "sandforce"
+            | "solarpower"
+            | "toxicboost"
+            | "marvelscale"
+            | "quickfeet"
+            | "supremeoverlord"
+            | "stakeout"
+            | "rivalry"
+            | "merciless"
+            | "unseenfist"
+            | "longreach"
+            | "fairyaura"
+            | "simple"
+            | "armortail"
+            | "queenlymajesty"
+            | "bulletproof"
+            | "soundproof"
+            | "overcoat"
+            | "shielddust"
+            | "damp"
+            | "cloudnine"
+            | "motordrive"
+            | "justified"
+            | "rattled"
+            | "stamina"
+            | "weakarmor"
+            | "berserk"
+            | "thermalexchange"
+            | "unburden"
+            | "disguise"
+            | "iceface"
+            | "battlebond"
+            | "poisonpoint"
+            | "poisontouch"
+            | "gooey"
+            | "aftermath"
+            | "innardsout"
+            | "toxicdebris"
+            | "seedsower"
+            | "sandspit"
+            | "screencleaner"
+            | "raindish"
+            | "icebody"
+            | "shedskin"
+            | "hydration"
+            | "leafguard"
+            | "owntempo"
+            | "oblivious"
+            | "bigpecks"
+            | "keeneye"
+            | "illuminate"
+            | "sweetveil"
+            | "aromaveil"
+            | "shadowtag"
+            | "runaway"
+            | "protean"
+            | "libero"
+            | "mirrorarmor"
+            | "opportunist"
+            | "synchronize"
+            | "unnerve"
+            | "gluttony"
+            | "cheekpouch"
+            | "heavymetal"
+            | "lightmetal"
+            | "slowstart"
+            | "stall"
+            | "stickyhold"
+            | "suctioncups"
+            | "guarddog"
+            | "sandveil"
+            | "snowcloak"
+            | "tangledfeet"
+            | "grasspelt"
+            | "corrosion"
+            | "liquidooze"
+            | "angerpoint"
+            | "steadfast"
+            | "stench"
+            | "quickdraw"
+            | "supersweetsyrup"
+            | "electromorphosis"
+            | "embodyaspectcornerstone"
+            | "embodyaspecthearthflame"
+            | "embodyaspectteal"
+            | "embodyaspectwellspring"
     )
 }
 

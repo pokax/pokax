@@ -626,4 +626,254 @@ Modest Nature
 - Will-O-Wisp
 """
 
+# M2.3 parity teams exercising ~24 Champions/Z-A Mega & high-impact Reg M-D abilities
+TEAM_ABILITIES_1 = """\
+Mimikyu @ Life Orb
+Ability: Disguise
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Shadow Claw
+- Play Rough
+- Shadow Sneak
+- Swords Dance
+
+Kingambit @ Black Glasses
+Ability: Supreme Overlord
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Kowtow Cleave
+- Iron Head
+- Swords Dance
+- Low Kick
+
+Cinderace @ Focus Sash
+Ability: Libero
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Pyro Ball
+- U-turn
+- Gunk Shot
+- Zen Headbutt
+
+Farigiraf @ Sitrus Berry
+Ability: Armor Tail
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Psychic
+- Hyper Voice
+- Dazzling Gleam
+- Protect
+
+Archaludon @ Assault Vest
+Ability: Stamina
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Flash Cannon
+- Draco Meteor
+- Aura Sphere
+- Thunderbolt
+
+Feraligatr @ Feraligite
+Ability: Sheer Force
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Liquidation
+- Crunch
+- Body Slam
+- Dragon Dance
+"""
+
+TEAM_ABILITIES_2 = """\
+Corviknight @ Leftovers
+Ability: Mirror Armor
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Brave Bird
+- Iron Head
+- U-turn
+- Roost
+
+Espathra @ Focus Sash
+Ability: Opportunist
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Psychic
+- Dazzling Gleam
+- Shadow Ball
+- Protect
+
+Sylveon @ Choice Specs
+Ability: Pixilate
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Hyper Voice
+- Quick Attack
+- Shadow Ball
+- Psyshock
+
+Glimmora @ Air Balloon
+Ability: Toxic Debris
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Power Gem
+- Sludge Wave
+- Earth Power
+- Stealth Rock
+
+Baxcalibur @ Life Orb
+Ability: Thermal Exchange
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Icicle Crash
+- Dragon Claw
+- Earthquake
+- Dragon Dance
+
+Excadrill @ Excadrite
+Ability: Sand Rush
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Iron Head
+- Rock Slide
+- Swords Dance
+"""
+
+TEAM_ABILITIES_3 = """\
+Lucario @ Lucarionite Z
+Ability: Justified
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Aura Sphere
+- Flash Cannon
+- Vacuum Wave
+- Dark Pulse
+
+Toxtricity @ Choice Specs
+Ability: Punk Rock
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Overdrive
+- Boomburst
+- Sludge Bomb
+- Volt Switch
+
+Araquanid @ Mystic Water
+Ability: Water Bubble
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Liquidation
+- Leech Life
+- Crunch
+- Sticky Web
+
+Drampa @ Sitrus Berry
+Ability: Berserk
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Hyper Voice
+- Draco Meteor
+- Flamethrower
+- Ice Beam
+
+Sneasler @ Grassy Seed
+Ability: Poison Touch
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Close Combat
+- Poison Jab
+- U-turn
+- Swords Dance
+
+Arboliva @ Leftovers
+Ability: Seed Sower
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Giga Drain
+- Hyper Voice
+- Earth Power
+- Protect
+"""
+
+TEAM_ABILITIES_4 = """\
+Blastoise @ Blastoisinite
+Ability: Torrent
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Water Pulse
+- Aura Sphere
+- Dark Pulse
+- Ice Beam
+
+Chesnaught @ Rocky Helmet
+Ability: Bulletproof
+Level: 50
+EVs: 32 HP / 32 Def / 2 Atk
+Impish Nature
+- Wood Hammer
+- Drain Punch
+- Earthquake
+- Spikes
+
+Primarina @ Assault Vest
+Ability: Liquid Voice
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Hyper Voice
+- Moonblast
+- Ice Beam
+- Flip Turn
+
+Houndstone @ Leftovers
+Ability: Fluffy
+Level: 50
+EVs: 32 HP / 32 Def / 2 Atk
+Impish Nature
+- Play Rough
+- Body Press
+- Crunch
+- Will-O-Wisp
+
+Sceptile @ Normal Gem
+Ability: Unburden
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Quick Attack
+- Leaf Blade
+- Acrobatics
+- Earthquake
+
+Porygon-Z @ Choice Scarf
+Ability: Analytic
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Ice Beam
+- Thunderbolt
+- Shadow Ball
+- Dark Pulse
+"""
+
+
 

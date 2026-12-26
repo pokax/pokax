@@ -18,11 +18,11 @@ use crate::encode::{
 use crate::engine::BattleEngine;
 use crate::physics::MOVE_PHYSICS_DIM;
 use crate::pkai::{
-    decode_singles_battle_action, decode_singles_preview_action, encode_singles_battle_action,
-    is_canonical_preview_60, load_replay_files_parallel, order_to_preview_index,
-    pkai_to_showdown_choice, preview_index_to_order, read_events_file, validate_viewer_isolation,
-    write_events_file, ActionCandidate, Phase, PkAIAction, PkAIEvent, ShowdownAdapter, Viewer,
-    BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
+    codec::singles_63, decode_singles_preview_action, is_canonical_preview_60,
+    load_replay_files_parallel, order_to_preview_index, pkai_to_showdown_choice,
+    preview_index_to_order, read_events_file, validate_viewer_isolation, write_events_file,
+    ActionCandidate, FormatShape, GimmickRule, MonId, Phase, PkAIAction, PkAIEvent,
+    ShowdownAdapter, Side, Viewer, BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, RulesetSpec};
@@ -205,12 +205,12 @@ impl PyActionCandidate {
 
     #[getter]
     fn active_slots(&self) -> u8 {
-        self.inner.active_slots
+        self.inner.shape.active_slots
     }
 
     #[getter]
     fn bring_size(&self) -> u8 {
-        self.inner.bring_size
+        self.inner.shape.bring_size
     }
 
     #[getter]
@@ -225,17 +225,17 @@ impl PyActionCandidate {
 
     #[getter]
     fn can_mega(&self) -> bool {
-        self.inner.can_mega
+        self.inner.can_mega()
     }
 
     #[getter]
     fn can_tera(&self) -> bool {
-        self.inner.can_tera
+        self.inner.can_tera()
     }
 
     #[getter]
     fn trapped(&self) -> bool {
-        self.inner.trapped
+        self.inner.any_trapped()
     }
 
     #[getter]
@@ -255,12 +255,12 @@ impl PyActionCandidate {
 
     #[getter]
     fn battle_mask_bits(&self) -> u16 {
-        self.inner.battle_mask_bits
+        self.inner.singles_63_battle_mask_bits()
     }
 
     #[getter]
     fn preview_mask_bits(&self) -> u128 {
-        self.inner.preview_mask_bits
+        self.inner.singles_63_preview_mask_bits()
     }
 
     fn slot_requests_json(&self) -> PyResult<String> {
@@ -269,11 +269,11 @@ impl PyActionCandidate {
     }
 
     fn is_legal_preview(&self, idx: usize) -> bool {
-        self.inner.is_legal_preview(idx)
+        self.inner.is_legal_singles_63_preview(idx)
     }
 
     fn is_legal_battle(&self, idx: usize) -> bool {
-        self.inner.is_legal_battle(idx)
+        self.inner.is_legal_singles_63_battle(idx)
     }
 
     fn validate_action_json(&self, action_json: &str) -> PyResult<()> {
@@ -281,7 +281,7 @@ impl PyActionCandidate {
             serde_json::from_str(action_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
         self.inner
             .validate_action(&act)
-            .map_err(PyValueError::new_err)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn __repr__(&self) -> String {
@@ -290,8 +290,8 @@ impl PyActionCandidate {
             self.inner.phase,
             self.inner.turn,
             self.inner.can_act(),
-            self.inner.can_mega,
-            self.inner.battle_mask_bits
+            self.inner.can_mega(),
+            self.inner.singles_63_battle_mask_bits()
         )
     }
 }
@@ -420,7 +420,8 @@ impl PyBattleEngine {
     /// Save the recorded omniscient PkAI log directly to `.pkai.jsonl` / `.zst` / `.gz` in Rust
     /// (zero Python JSON round-trips!).
     fn save_pkai_log(&self, path: &str) -> PyResult<usize> {
-        write_events_file(Path::new(path), &self.inner.full_log).map_err(PyValueError::new_err)
+        write_events_file(Path::new(path), &self.inner.full_log)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn observe_raw<'py>(&self, py: Python<'py>, side: usize) -> PyResult<Bound<'py, PyDict>> {
@@ -538,7 +539,8 @@ impl PyTracker {
 
     /// Load & replay an entire `.pkai.jsonl` / `.zst` / `.gz` file directly inside Rust!
     fn feed_pkai_file(&mut self, path: &str) -> PyResult<PyActionCandidate> {
-        let events = read_events_file(Path::new(path)).map_err(PyValueError::new_err)?;
+        let events =
+            read_events_file(Path::new(path)).map_err(|e| PyValueError::new_err(e.to_string()))?;
         let mut cand = self.inner.action_candidate();
         for ev in &events {
             cand = self.inner.update(ev, &self.dex);
@@ -654,21 +656,24 @@ impl PyShowdownAdapter {
                 .map_err(|e| PyValueError::new_err(format!("invalid RulesetSpec JSON: {e}")))?,
             _ => RulesetSpec::default(),
         };
-        let inner = ShowdownAdapter::new(
-            viewer_side,
-            format_id,
-            open_team_sheets,
-            bring_size,
+        let side = Side::new(viewer_side).map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let shape = FormatShape {
             active_slots,
-            ruleset,
-        )
-        .map_err(PyValueError::new_err)?;
+            team_size: 6,
+            bring_size,
+        };
+        let inner = ShowdownAdapter::new(side, format_id, open_team_sheets, shape, ruleset)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         Ok(Self { inner })
     }
 
     #[getter]
     fn own_party_order(&self) -> Vec<u8> {
-        self.inner.own_party_order.clone()
+        self.inner
+            .own_party_order
+            .iter()
+            .map(|m| m.as_u8())
+            .collect()
     }
 
     #[getter]
@@ -686,7 +691,7 @@ impl PyShowdownAdapter {
         let events = self
             .inner
             .parse_protocol(&log_lines, request_json)
-            .map_err(PyValueError::new_err)?;
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
         events
             .iter()
             .map(|e| serde_json::to_string(e).map_err(|err| PyValueError::new_err(err.to_string())))
@@ -722,13 +727,14 @@ impl PyShowdownAdapter {
         };
         self.inner
             .index_to_showdown(ph, action_index)
-            .map_err(PyValueError::new_err)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
     fn action_json_to_showdown(&self, action_json: &str) -> PyResult<String> {
         let act: PkAIAction =
             serde_json::from_str(action_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-        pkai_to_showdown_choice(&act, &self.inner.own_party_order).map_err(PyValueError::new_err)
+        pkai_to_showdown_choice(&act, &self.inner.own_party_order)
+            .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 }
 
@@ -805,7 +811,7 @@ fn decode_preview_action_json(index: usize) -> PyResult<String> {
 
 #[pyfunction]
 fn decode_battle_action_json(index: usize) -> PyResult<String> {
-    let act = decode_singles_battle_action(index)
+    let act = singles_63::decode_battle_action(index, GimmickRule::MegaOnly)
         .ok_or_else(|| PyValueError::new_err(format!("battle index out of range: {index}")))?;
     serde_json::to_string(&act).map_err(|e| PyValueError::new_err(e.to_string()))
 }
@@ -814,7 +820,7 @@ fn decode_battle_action_json(index: usize) -> PyResult<String> {
 fn encode_battle_action_json(action_json: &str) -> PyResult<usize> {
     let act: PkAIAction =
         serde_json::from_str(action_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    encode_singles_battle_action(&act)
+    singles_63::encode_battle_action(&act, GimmickRule::MegaOnly)
         .ok_or_else(|| PyValueError::new_err(format!("cannot encode battle action: {action_json}")))
 }
 
@@ -822,12 +828,16 @@ fn encode_battle_action_json(action_json: &str) -> PyResult<usize> {
 fn action_json_to_showdown(action_json: &str, party_order: Vec<u8>) -> PyResult<String> {
     let act: PkAIAction =
         serde_json::from_str(action_json).map_err(|e| PyValueError::new_err(e.to_string()))?;
-    pkai_to_showdown_choice(&act, &party_order).map_err(PyValueError::new_err)
+    let order: Vec<MonId> = party_order
+        .into_iter()
+        .map(|m| MonId::new(m).map_err(|e| PyValueError::new_err(e.to_string())))
+        .collect::<PyResult<_>>()?;
+    pkai_to_showdown_choice(&act, &order).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
 fn validate_viewer_isolation_json(event_jsons: Vec<String>, viewer: &str) -> PyResult<Vec<String>> {
-    let v = Viewer::from_str_name(viewer).map_err(PyValueError::new_err)?;
+    let v = Viewer::from_str_name(viewer).map_err(|e| PyValueError::new_err(e.to_string()))?;
     let mut events = Vec::with_capacity(event_jsons.len());
     for (i, s) in event_jsons.iter().enumerate() {
         let ev: PkAIEvent = serde_json::from_str(s)
@@ -845,12 +855,13 @@ fn write_pkai_file(path: &str, event_jsons: Vec<String>) -> PyResult<usize> {
             .map_err(|e| PyValueError::new_err(format!("invalid PkAIEvent[{i}]: {e}")))?;
         events.push(ev);
     }
-    write_events_file(Path::new(path), &events).map_err(PyValueError::new_err)
+    write_events_file(Path::new(path), &events).map_err(|e| PyValueError::new_err(e.to_string()))
 }
 
 #[pyfunction]
 fn read_pkai_file(path: &str) -> PyResult<Vec<String>> {
-    let events = read_events_file(Path::new(path)).map_err(PyValueError::new_err)?;
+    let events =
+        read_events_file(Path::new(path)).map_err(|e| PyValueError::new_err(e.to_string()))?;
     events
         .iter()
         .map(|e| serde_json::to_string(e).map_err(|err| PyValueError::new_err(err.to_string())))

@@ -5,7 +5,8 @@
 use serde::{Deserialize, Serialize};
 
 pub use pkai::ruleset::{
-    FormatShape, GimmickRule, PpRuleset, RulesetSpec, StatSystem, StatusRuleset,
+    FormatShape, GimmickRule, HpRounding, PpRuleset, PrngAlgorithm, RulesetSpec, StatSystem,
+    StatusRuleset,
 };
 
 /// Complete compile/instantiation-time ruleset configuration for `pokax`.
@@ -66,16 +67,28 @@ impl RulesetConfig {
 
     /// Extract self-describing `RulesetSpec` for embedding in `PkAIEvent::StartBattle`.
     pub fn to_spec(&self) -> RulesetSpec {
+        let hp_rounding = HpRounding::for_status_ruleset(self.status_ruleset);
+        let prng = match self.status_ruleset {
+            StatusRuleset::Champions => PrngAlgorithm::ChampionsSodium,
+            _ => PrngAlgorithm::ShowdownLcrng,
+        };
         RulesetSpec {
+            generation: 9,
             stat_system: self.stat_system,
             status_ruleset: self.status_ruleset,
+            hp_rounding,
             gimmick: self.gimmick,
             pp_ruleset: self.pp_ruleset,
+            prng,
             level_cap: self.level_cap,
+            has_team_preview: true,
             species_clause: self.species_clause,
             item_clause: self.item_clause,
+            sleep_clause: false,
             best_of: 1,
             game_index: 1,
+            series_score: [0, 0],
+            match_id: None,
         }
     }
 

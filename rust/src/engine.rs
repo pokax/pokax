@@ -6,10 +6,11 @@ use std::sync::Arc;
 
 use crate::dex::{Dex, MoveCategory, MoveData, MultiHit, TeamSet, TypeId};
 use crate::pkai::{
-    decode_singles_battle_action, filter_event_for_viewer_with_ruleset, pkai_to_showdown_choice,
-    preview_index_to_order, GimmickChoice, ItemState, Phase, PkAIAction, PkAIEvent, SlotRequest,
-    TargetRef, Viewer, ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE, ACT_SWITCH_BASE,
-    BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
+    codec::singles_63, filter_event_for_viewer, pkai_to_showdown_choice, preview_index_to_order,
+    BoostStage, EndReason, GimmickChoice, HpRounding, ItemState, MajorStatus, MonId, Phase,
+    PkAIAction, PkAIEvent, PokeType, Side, Slot, SlotRequest, StatStage, TargetRef, Viewer,
+    ACT_MEGA_MOVE_BASE, ACT_MOVE_BASE, ACT_NOOP, ACT_STRUGGLE, ACT_SWITCH_BASE, BATTLE_ACTION_DIM,
+    PKAI_VERSION, PREVIEW_ACTION_DIM,
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, StatusRuleset};
@@ -18,6 +19,83 @@ use crate::state::{
     Weather,
 };
 use crate::tracker::Tracker;
+
+#[inline]
+fn pk_side(side: usize) -> Side {
+    if side == 0 {
+        Side::P1
+    } else {
+        Side::P2
+    }
+}
+
+#[inline]
+fn pk_mon(mon_id: u8) -> MonId {
+    MonId::new(mon_id.min(5)).unwrap_or_default()
+}
+
+#[inline]
+fn pk_boosts(arr: [i8; 7]) -> [BoostStage; 7] {
+    [
+        BoostStage::clamped(arr[0]),
+        BoostStage::clamped(arr[1]),
+        BoostStage::clamped(arr[2]),
+        BoostStage::clamped(arr[3]),
+        BoostStage::clamped(arr[4]),
+        BoostStage::clamped(arr[5]),
+        BoostStage::clamped(arr[6]),
+    ]
+}
+
+#[inline]
+fn pk_status_opt(st: &str) -> Option<MajorStatus> {
+    MajorStatus::parse_opt(st).ok().flatten()
+}
+
+#[inline]
+fn pk_status(st: &str) -> MajorStatus {
+    pk_status_opt(st).unwrap_or(MajorStatus::Brn)
+}
+
+#[inline]
+fn pk_weather(w: Weather) -> crate::pkai::Weather {
+    match w {
+        Weather::None => crate::pkai::Weather::None,
+        Weather::Sun => crate::pkai::Weather::Sun,
+        Weather::Rain => crate::pkai::Weather::Rain,
+        Weather::Sand => crate::pkai::Weather::Sand,
+        Weather::Snow => crate::pkai::Weather::Snow,
+    }
+}
+
+#[inline]
+fn pk_terrain(t: Terrain) -> crate::pkai::Terrain {
+    match t {
+        Terrain::None => crate::pkai::Terrain::None,
+        Terrain::Electric => crate::pkai::Terrain::Electric,
+        Terrain::Grassy => crate::pkai::Terrain::Grassy,
+        Terrain::Misty => crate::pkai::Terrain::Misty,
+        Terrain::Psychic => crate::pkai::Terrain::Psychic,
+    }
+}
+
+#[inline]
+fn pk_stat(idx: usize) -> StatStage {
+    match idx {
+        0 => StatStage::Atk,
+        1 => StatStage::Def,
+        2 => StatStage::Spa,
+        3 => StatStage::Spd,
+        4 => StatStage::Spe,
+        5 => StatStage::Acc,
+        _ => StatStage::Eva,
+    }
+}
+
+#[inline]
+fn pk_type(t: TypeId) -> PokeType {
+    PokeType::from_showdown_id(t.as_str()).unwrap_or(PokeType::Normal)
+}
 
 /// Exact Showdown 4096-scale pokeround (`Battle.modify`).
 #[inline]
@@ -177,67 +255,41 @@ impl BattleEngine {
             Viewer::Spectator,
             Viewer::Omniscient,
         ];
-        let sr = self.config.status_ruleset;
+        let hp_rounding = HpRounding::for_status_ruleset(self.config.status_ruleset);
+        let ots = self.config.open_team_sheets;
         for (vi, v) in viewers.iter().enumerate() {
-            let filtered = filter_event_for_viewer_with_ruleset(&ev, *v, sr);
-            self.emit_to(vi, filtered);
+            if let Some(filtered) = filter_event_for_viewer(&ev, *v, hp_rounding, ots) {
+                self.emit_to(vi, filtered);
+            }
         }
     }
 
     fn emit_initial_events(&mut self) {
-        let viewers = [
-            Viewer::P1,
-            Viewer::P2,
-            Viewer::Spectator,
-            Viewer::Omniscient,
-        ];
-        let seed_opt = self.rng.showdown_seed();
-        for (vi, &viewer) in viewers.iter().enumerate() {
-            let start_ev = PkAIEvent::StartBattle {
-                pkai_version: PKAI_VERSION.to_string(),
-                format_id: self.config.format_id.clone(),
-                game_type: if self.config.shape.is_singles() {
-                    "singles".to_string()
-                } else {
-                    "doubles".to_string()
-                },
-                active_slots: self.config.shape.active_slots,
-                team_size: self.config.shape.team_size,
-                bring_size: self.config.shape.bring_size,
-                open_team_sheets: self.config.open_team_sheets,
-                ruleset: self.config.to_spec(),
-                viewer,
-                seed: if viewer == Viewer::Omniscient {
-                    seed_opt.clone()
-                } else {
-                    None
-                },
-            };
-            self.emit_to(vi, start_ev);
+        let omniscient_start = PkAIEvent::StartBattle {
+            pkai_version: PKAI_VERSION.to_string(),
+            format_id: self.config.format_id.clone(),
+            game_type: self.config.shape.game_type(),
+            shape: self.config.shape,
+            open_team_sheets: self.config.open_team_sheets,
+            ruleset: self.config.to_spec(),
+            viewer: Viewer::Omniscient,
+            seed: self.rng.showdown_seed(),
+        };
+        self.emit_public(omniscient_start);
 
-            let own_side = viewer.side_index().unwrap_or(0);
-            let opp_side = 1 - own_side;
-            let show_own = viewer == Viewer::Omniscient || viewer.side_index().is_some();
-            let show_opp = viewer == Viewer::Omniscient || self.config.open_team_sheets;
-            let own_team = self.state.sides[own_side]
-                .pokemon
-                .iter()
-                .map(|p| p.to_preview_mon(&self.dex, show_own))
-                .collect();
-            let opp_team = self.state.sides[opp_side]
-                .pokemon
-                .iter()
-                .map(|p| p.to_preview_mon(&self.dex, show_opp))
-                .collect();
-            self.emit_to(
-                vi,
-                PkAIEvent::TeamPreview {
-                    own_side: own_side as u8,
-                    own_team,
-                    opp_team,
-                },
-            );
-        }
+        let p1_team = self.state.sides[0]
+            .pokemon
+            .iter()
+            .map(|p| p.to_preview_mon(&self.dex, true))
+            .collect();
+        let p2_team = self.state.sides[1]
+            .pokemon
+            .iter()
+            .map(|p| p.to_preview_mon(&self.dex, true))
+            .collect();
+        self.emit_public(PkAIEvent::TeamPreview {
+            teams: [p1_team, p2_team],
+        });
         self.emit_requests();
     }
 
@@ -420,7 +472,7 @@ impl BattleEngine {
                 if ok {
                     let ord = preview_index_to_order(idx).unwrap();
                     out.push(PkAIAction::TeamSelect {
-                        order: ord.to_vec(),
+                        order: ord.into_iter().map(pk_mon).collect(),
                     });
                 }
             }
@@ -429,7 +481,7 @@ impl BattleEngine {
         let mask = self.legal_battle_mask(side);
         for (idx, &ok) in mask.iter().enumerate() {
             if ok {
-                if let Some(act) = decode_singles_battle_action(idx) {
+                if let Some(act) = singles_63::decode_battle_action(idx, self.config.gimmick) {
                     out.push(act);
                 }
             }
@@ -442,16 +494,16 @@ impl BattleEngine {
             return;
         }
         for side in 0..2 {
-            let active_mon_ids: Vec<u8> = self.state.sides[side]
+            let active_mon_ids: Vec<MonId> = self.state.sides[side]
                 .active
                 .iter()
-                .filter_map(|x| *x)
+                .filter_map(|x| x.map(pk_mon))
                 .collect();
-            let brought_mon_ids: Vec<u8> = self.state.sides[side]
+            let brought_mon_ids: Vec<MonId> = self.state.sides[side]
                 .pokemon
                 .iter()
                 .filter(|p| p.brought)
-                .map(|p| p.mon_id)
+                .map(|p| pk_mon(p.mon_id))
                 .collect();
             let bmask = self.legal_battle_mask(side);
             let mut legal_move_mask = 0u8;
@@ -478,15 +530,15 @@ impl BattleEngine {
                     && self.trackers[side].sides[0].mons[p.mon_id as usize].known_stats
                         != Some(p.stats)
                 {
-                    own_stats.push((p.mon_id, p.stats));
+                    own_stats.push((pk_mon(p.mon_id), p.stats));
                 }
             }
             let slot_requests = if self.state.phase == Phase::TeamPreview {
                 Vec::new()
             } else {
                 vec![SlotRequest {
-                    slot: 0,
-                    mon_id: self.state.sides[side].active[0],
+                    slot: Slot::A,
+                    mon_id: self.state.sides[side].active[0].map(pk_mon),
                     force_switch: self.state.sides[side].pending_force_switch,
                     can_mega,
                     can_tera: false,
@@ -494,14 +546,15 @@ impl BattleEngine {
                     legal_move_mask,
                     can_struggle: bmask[ACT_STRUGGLE],
                     can_revive: false,
+                    ..Default::default()
                 }]
             };
             let req = PkAIEvent::Request {
                 turn: self.state.field.turn,
                 phase: self.state.phase,
-                actor: side as u8,
+                actor: pk_side(side),
                 needs_action: self.needs_action(side),
-                active_slots: self.config.shape.active_slots,
+                shape: self.config.shape,
                 slot_requests,
                 legal_switch_mask,
                 legal_revive_mask: 0,
@@ -509,6 +562,7 @@ impl BattleEngine {
                 brought_mon_ids,
                 legal_actions: self.legal_pkai_actions(side),
                 own_stats,
+                own_move_pp: Vec::new(),
             };
             self.emit_to(side, req.clone());
             self.emit_to(3, req);
@@ -522,7 +576,13 @@ impl BattleEngine {
 
     /// Translate a quantized action for `side` into Showdown choice text using current `party_order`.
     pub fn action_to_showdown(&self, side: usize, action: &PkAIAction) -> Result<String, String> {
-        pkai_to_showdown_choice(action, &self.state.sides[side].party_order)
+        let order: Vec<MonId> = self.state.sides[side]
+            .party_order
+            .iter()
+            .copied()
+            .map(pk_mon)
+            .collect();
+        pkai_to_showdown_choice(action, &order).map_err(|e| e.to_string())
     }
 
     /// Step with quantized integer actions `[a0, a1]`:
@@ -532,7 +592,7 @@ impl BattleEngine {
         match self.state.phase {
             Phase::Terminal => Ok(()),
             Phase::TeamPreview => {
-                let mut orders = [Vec::new(), Vec::new()];
+                let mut orders: [Vec<MonId>; 2] = [Vec::new(), Vec::new()];
                 for side in 0..2 {
                     let mask = self.legal_preview_mask(side);
                     if actions[side] >= PREVIEW_ACTION_DIM || !mask[actions[side]] {
@@ -541,7 +601,11 @@ impl BattleEngine {
                             actions[side], side
                         ));
                     }
-                    orders[side] = preview_index_to_order(actions[side]).unwrap().to_vec();
+                    orders[side] = preview_index_to_order(actions[side])
+                        .unwrap()
+                        .into_iter()
+                        .map(pk_mon)
+                        .collect();
                 }
                 self.step_actions([
                     PkAIAction::TeamSelect {
@@ -567,7 +631,8 @@ impl BattleEngine {
                             act_i, side, self.state.phase
                         ));
                     }
-                    parsed[side] = decode_singles_battle_action(act_i).unwrap();
+                    parsed[side] =
+                        singles_63::decode_battle_action(act_i, self.config.gimmick).unwrap();
                 }
                 self.step_actions(parsed)
             }
@@ -583,7 +648,7 @@ impl BattleEngine {
         for (side, action) in actions.iter().enumerate() {
             if self.needs_action(side) {
                 let ev = PkAIEvent::Choice {
-                    actor: side as u8,
+                    actor: pk_side(side),
                     action: action.clone(),
                 };
                 self.emit_to(side, ev.clone());
@@ -601,8 +666,8 @@ impl BattleEngine {
     fn resolve_team_preview(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
         let bring = self.config.shape.bring_size as usize;
         for (side, action) in actions.iter().enumerate() {
-            let order = match action {
-                PkAIAction::TeamSelect { order } => order,
+            let order: Vec<u8> = match action {
+                PkAIAction::TeamSelect { order } => order.iter().map(|m| m.as_u8()).collect(),
                 other => {
                     return Err(format!(
                         "expected TeamSelect for side {side}, got {other:?}"
@@ -617,7 +682,7 @@ impl BattleEngine {
             }
             let team_len = self.state.sides[side].pokemon.len();
             let mut seen = [false; 6];
-            for &mid in order {
+            for &mid in &order {
                 if (mid as usize) >= team_len || seen[mid as usize] {
                     return Err(format!(
                         "invalid or duplicate mon_id {mid} in side {side} order"
@@ -630,7 +695,7 @@ impl BattleEngine {
                 p.is_active = false;
             }
             self.state.sides[side].party_order = order.clone();
-            for &mid in order {
+            for &mid in &order {
                 self.state.sides[side].pokemon[mid as usize].brought = true;
             }
         }
@@ -696,7 +761,7 @@ impl BattleEngine {
                 continue;
             }
             let to_mon = match action {
-                PkAIAction::Switch { to_mon, .. } => *to_mon,
+                PkAIAction::Switch { to_mon, .. } => to_mon.as_u8(),
                 other => return Err(format!("expected Switch for side {side}, got {other:?}")),
             };
             let valid = self.state.sides[side]
@@ -806,10 +871,10 @@ impl BattleEngine {
         // Bench Regenerator / Natural Cure updates are private to `side` (matching Showdown `|request|`)
         if let Some((mid, old_st)) = private_cure {
             let ev = PkAIEvent::CureStatus {
-                side: side as u8,
-                slot: 0,
-                mon_id: mid,
-                status: old_st,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mid),
+                status: pk_status(&old_st),
                 source: "naturalcure".to_string(),
             };
             self.emit_to(side, ev.clone());
@@ -817,9 +882,9 @@ impl BattleEngine {
         }
         if let Some((mid, hp_n, hp_d)) = private_heal {
             let ev = PkAIEvent::Heal {
-                side: side as u8,
-                slot: 0,
-                mon_id: mid,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mid),
                 hp_num: hp_n,
                 hp_den: hp_d,
                 source: "regenerator".to_string(),
@@ -860,12 +925,15 @@ impl BattleEngine {
                         priority: 0,
                         fractional_priority: 0,
                         speed,
-                        kind: QueuedKind::Switch { to_mon: *to_mon },
+                        kind: QueuedKind::Switch {
+                            to_mon: to_mon.as_u8(),
+                        },
                     });
                 }
                 PkAIAction::Move {
                     move_slot, gimmick, ..
                 } => {
+                    let move_slot = move_slot.as_u8();
                     if *gimmick == GimmickChoice::Mega {
                         if let Some(mon) = self.state.sides[side].active_mon(0) {
                             if let Some(mega_sp) = mon.can_mega_evolve(
@@ -887,14 +955,14 @@ impl BattleEngine {
                             }
                         }
                     }
-                    let prio = self.move_priority(side, Some(*move_slot));
+                    let prio = self.move_priority(side, Some(move_slot));
                     let mut frac_prio = 0i8;
                     // Exact Showdown battle-queue.ts:249: Quick Claw / Quick Draw / Stall `onFractionalPriority`
                     // Quick Draw runs on non-Status moves (30%), Quick Claw runs on all moves (20%), Stall returns -0.1
                     let (ab_id, item_id, is_status_mv) = self.state.sides[side]
                         .active_mon(0)
                         .map(|p| {
-                            let is_st = p.moves.get(*move_slot as usize).is_some_and(|ms| {
+                            let is_st = p.moves.get(move_slot as usize).is_some_and(|ms| {
                                 self.dex.moves[ms.move_idx].category == MoveCategory::Status
                             });
                             (
@@ -913,9 +981,9 @@ impl BattleEngine {
                         frac_prio = 1;
                         if let Some(mid) = self.state.sides[side].active[0] {
                             self.emit_public(PkAIEvent::RevealItem {
-                                side: side as u8,
-                                slot: 0,
-                                mon_id: mid,
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
                                 item: "quickclaw".to_string(),
                                 state: ItemState::Held,
                             });
@@ -930,7 +998,7 @@ impl BattleEngine {
                         speed,
                         kind: QueuedKind::Move {
                             mon_id: queued_mid,
-                            move_slot: Some(*move_slot),
+                            move_slot: Some(move_slot),
                             is_struggle: false,
                         },
                     });
@@ -938,7 +1006,7 @@ impl BattleEngine {
                     if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
                         if mon
                             .moves
-                            .get(*move_slot as usize)
+                            .get(move_slot as usize)
                             .is_some_and(|ms| self.dex.moves[ms.move_idx].id == "chillyreception")
                         {
                             mon.chilly_reception_vol = true;
@@ -1235,9 +1303,9 @@ impl BattleEngine {
         self.state.end_reason = Some(reason.to_string());
         self.state.phase = Phase::Terminal;
         self.emit_public(PkAIEvent::EndBattle {
-            winner: w,
+            winner: w.map(|s| pk_side(s as usize)),
             turns: self.state.field.turn,
-            reason: reason.to_string(),
+            reason: EndReason::parse(reason),
         });
     }
 
@@ -1438,22 +1506,26 @@ impl BattleEngine {
             )
         };
         self.emit_public(PkAIEvent::Switch {
-            side: side as u8,
-            slot: 0,
-            mon_id: to_mon,
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(to_mon),
+            disguised_as: None,
             species: sp_id,
             hp_num: hp,
             hp_den: max_hp,
-            status: status_str,
+            status: pk_status_opt(&status_str),
             reason: reason.to_string(),
         });
         if shed_sub > 0 {
             self.emit_public(PkAIEvent::Volatile {
-                side: side as u8,
-                slot: 0,
-                mon_id: to_mon,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(to_mon),
                 volatile: "substitute".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
         }
         // Showdown `switchIn` caches the incoming Pokémon's speed BEFORE `runSwitch` hazards (Sticky Web)!
@@ -1519,9 +1591,10 @@ impl BattleEngine {
             if is_poison {
                 self.state.sides[side].toxic_spikes = 0;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: side as u8,
+                    side: pk_side(side),
                     condition: "toxicspikes".to_string(),
                     layers: 0,
+                    duration: None,
                 });
             } else {
                 let st = if tspikes >= 2 {
@@ -1578,10 +1651,12 @@ impl BattleEngine {
         if needs_heal {
             self.state.sides[side].healing_wish = false;
             self.emit_public(PkAIEvent::SlotCondition {
-                side: side as u8,
-                slot: 0,
+                side: pk_side(side),
+                slot: Slot::A,
                 condition: "healingwish".to_string(),
                 active: false,
+                source_mon: None,
+                duration: None,
             });
             self.heal_mon(side, max_hp, "healingwish");
             if old_status != Status::None {
@@ -1590,10 +1665,10 @@ impl BattleEngine {
                 m.status_turns = 0;
                 m.toxic_counter = 0;
                 self.emit_public(PkAIEvent::CureStatus {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
-                    status: old_status.as_str().to_string(),
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    status: pk_status(old_status.as_str()),
                     source: "healingwish".to_string(),
                 });
             }
@@ -1614,9 +1689,9 @@ impl BattleEngine {
         match ab.as_str() {
             "intimidate" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 if let Some(oid) = self.state.sides[opp].active[0] {
@@ -1647,9 +1722,9 @@ impl BattleEngine {
                                         true;
                                     self.mark_unburden_if_needed(opp, oid);
                                     self.emit_public(PkAIEvent::RevealItem {
-                                        side: opp as u8,
-                                        slot: 0,
-                                        mon_id: oid,
+                                        side: pk_side(opp),
+                                        slot: Slot::A,
+                                        mon_id: pk_mon(oid),
                                         item: "adrenalineorb".to_string(),
                                         state: ItemState::Consumed,
                                     });
@@ -1662,9 +1737,9 @@ impl BattleEngine {
             }
             "drought" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 let turns = if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
@@ -1678,9 +1753,9 @@ impl BattleEngine {
             }
             "drizzle" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 let turns = if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
@@ -1694,9 +1769,9 @@ impl BattleEngine {
             }
             "sandstream" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 let turns = if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
@@ -1710,9 +1785,9 @@ impl BattleEngine {
             }
             "snowwarning" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 let turns = if self.state.sides[side].pokemon[mon_id as usize].item_id(&self.dex)
@@ -1726,36 +1801,36 @@ impl BattleEngine {
             }
             "electricsurge" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 self.set_terrain(Terrain::Electric, 5, "electricsurge");
             }
             "grassysurge" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 self.set_terrain(Terrain::Grassy, 5, "grassysurge");
             }
             "mistysurge" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 self.set_terrain(Terrain::Misty, 5, "mistysurge");
             }
             "psychicsurge" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 self.set_terrain(Terrain::Psychic, 5, "psychicsurge");
@@ -1763,9 +1838,9 @@ impl BattleEngine {
             "specialorder" => {
                 // Mega Tatsugiri (Reg M-D): +1 SpA on entry / Mega Evolution
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 self.apply_stat_boost(side, 2, 1, false);
@@ -1819,17 +1894,17 @@ impl BattleEngine {
                     let chosen = self.rng.sample(&[opp_idx]);
                     self.state.sides[side].pokemon[mon_id as usize].ability_idx = Some(chosen);
                     self.emit_public(PkAIEvent::AbilityChange {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         ability: opp_ab_name.clone(),
                         old_ability: Some("trace".to_string()),
                     });
                     if let Some(oid) = self.state.sides[opp].active[0] {
                         self.emit_public(PkAIEvent::RevealAbility {
-                            side: opp as u8,
-                            slot: 0,
-                            mon_id: oid,
+                            side: pk_side(opp),
+                            slot: Slot::A,
+                            mon_id: pk_mon(oid),
                             ability: opp_ab_name,
                         });
                     }
@@ -1847,9 +1922,9 @@ impl BattleEngine {
                 });
                 if let Some(stat_i) = boost_stat {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         ability: ab,
                     });
                     self.apply_stat_boost(side, stat_i, 1, false);
@@ -1857,34 +1932,37 @@ impl BattleEngine {
             }
             "screencleaner" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
                 for s in 0..2 {
                     if self.state.sides[s].reflect > 0 {
                         self.state.sides[s].reflect = 0;
                         self.emit_public(PkAIEvent::SideCondition {
-                            side: s as u8,
+                            side: pk_side(s),
                             condition: "reflect".to_string(),
                             layers: 0,
+                            duration: None,
                         });
                     }
                     if self.state.sides[s].light_screen > 0 {
                         self.state.sides[s].light_screen = 0;
                         self.emit_public(PkAIEvent::SideCondition {
-                            side: s as u8,
+                            side: pk_side(s),
                             condition: "lightscreen".to_string(),
                             layers: 0,
+                            duration: None,
                         });
                     }
                     if self.state.sides[s].aurora_veil > 0 {
                         self.state.sides[s].aurora_veil = 0;
                         self.emit_public(PkAIEvent::SideCondition {
-                            side: s as u8,
+                            side: pk_side(s),
                             condition: "auroraveil".to_string(),
                             layers: 0,
+                            duration: None,
                         });
                     }
                 }
@@ -1892,9 +1970,9 @@ impl BattleEngine {
             "slowstart" => {
                 self.state.sides[side].pokemon[mon_id as usize].slow_start_turns = 5;
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
             }
@@ -1902,9 +1980,9 @@ impl BattleEngine {
                 if !self.state.sides[side].pokemon[mon_id as usize].syrup_triggered {
                     self.state.sides[side].pokemon[mon_id as usize].syrup_triggered = true;
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         ability: ab,
                     });
                     if let Some(oid) = self.state.sides[opp].active[0] {
@@ -1922,9 +2000,9 @@ impl BattleEngine {
             "unnerve" | "fairyaura" | "darkaura" | "cloudnine" | "airlock" | "pressure"
             | "moldbreaker" | "teravolt" | "turboblaze" | "comatose" | "anticipation" => {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab,
                 });
             }
@@ -1965,9 +2043,9 @@ impl BattleEngine {
         // `formeChange` refreshes cached `pokemon.speed` immediately before `runAction`'s `eachEvent('Update')`
         self.cached_speed[side] = self.effective_action_speed(side);
         self.emit_public(PkAIEvent::Mega {
-            side: side as u8,
-            slot: 0,
-            mon_id,
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
             new_species: new_species_id,
             item: item_id,
         });
@@ -1982,8 +2060,9 @@ impl BattleEngine {
         self.state.field.weather = w;
         self.state.field.weather_turns = turns;
         self.emit_public(PkAIEvent::Weather {
-            weather: w.as_str().to_string(),
+            weather: pk_weather(w),
             source: source.to_string(),
+            duration: None,
         });
         // Exact Showdown `Field.setWeather`: calls `this.battle.eachEvent('WeatherChange')`!
         self.each_event_update();
@@ -2021,9 +2100,9 @@ impl BattleEngine {
             m.ice_face_busted = false;
             m.stats[1..6].copy_from_slice(&new_stats[1..6]);
             self.emit_public(PkAIEvent::FormeChange {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 new_species: "eiscue".to_string(),
                 permanent: true,
             });
@@ -2037,8 +2116,9 @@ impl BattleEngine {
         self.state.field.terrain = t;
         self.state.field.terrain_turns = turns;
         self.emit_public(PkAIEvent::Terrain {
-            terrain: t.as_str().to_string(),
+            terrain: pk_terrain(t),
             source: source.to_string(),
+            duration: None,
         });
         // Exact Showdown `Field.setTerrain`: calls `this.battle.eachEvent('TerrainChange')`!
         self.each_event_update();
@@ -2070,9 +2150,9 @@ impl BattleEngine {
             m.move_last_turn_failed = false;
             m.active_move_actions = m.active_move_actions.saturating_add(1);
             self.emit_public(PkAIEvent::Cant {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 reason: "recharge".to_string(),
             });
             return [false; 2];
@@ -2239,10 +2319,10 @@ impl BattleEngine {
                 if rem == 0 {
                     self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
                     self.emit_public(PkAIEvent::CureStatus {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
-                        status: "slp".to_string(),
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status("slp"),
                         source: "wake".to_string(),
                     });
                 } else {
@@ -2252,9 +2332,9 @@ impl BattleEngine {
                     m.locked_move_turns = 0;
                     m.locked_move_slot = None;
                     self.emit_public(PkAIEvent::Cant {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         reason: "slp".to_string(),
                     });
                     return [false; 2];
@@ -2265,10 +2345,10 @@ impl BattleEngine {
                     self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
                     self.state.sides[side].pokemon[mon_id as usize].status_turns = 0;
                     self.emit_public(PkAIEvent::CureStatus {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
-                        status: "frz".to_string(),
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        status: pk_status("frz"),
                         source: "defrost".to_string(),
                     });
                 } else {
@@ -2283,16 +2363,18 @@ impl BattleEngine {
                             // `if (time <= 0 || randomChance(1, 4))`
                             rem == 0 || self.rng.chance(1, 4)
                         }
-                        StatusRuleset::Gen9Mainline => self.rng.chance(1, 5),
+                        StatusRuleset::Gen9Mainline
+                        | StatusRuleset::Gen7Mainline
+                        | StatusRuleset::Gen5Mainline => self.rng.chance(1, 5),
                     };
                     if thawed {
                         self.state.sides[side].pokemon[mon_id as usize].status = Status::None;
                         self.state.sides[side].pokemon[mon_id as usize].status_turns = 0;
                         self.emit_public(PkAIEvent::CureStatus {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
-                            status: "frz".to_string(),
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            status: pk_status("frz"),
                             source: "thaw".to_string(),
                         });
                     } else {
@@ -2302,9 +2384,9 @@ impl BattleEngine {
                         m.locked_move_turns = 0;
                         m.locked_move_slot = None;
                         self.emit_public(PkAIEvent::Cant {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
                             reason: "frz".to_string(),
                         });
                         return [false; 2];
@@ -2322,9 +2404,9 @@ impl BattleEngine {
             m.locked_move_turns = 0;
             m.locked_move_slot = None;
             self.emit_public(PkAIEvent::Cant {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 reason: "flinch".to_string(),
             });
             if self.state.sides[side].pokemon[mon_id as usize].ability_id(&self.dex) == "steadfast"
@@ -2360,9 +2442,9 @@ impl BattleEngine {
                 m.locked_move_turns = 0;
                 m.locked_move_slot = None;
                 self.emit_public(PkAIEvent::Cant {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     reason: reason.to_string(),
                 });
                 return [false; 2];
@@ -2378,11 +2460,14 @@ impl BattleEngine {
             };
             if rem == 0 {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "confusion".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             } else if self.rng.chance(33, 100) {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -2401,7 +2486,9 @@ impl BattleEngine {
         if self.state.sides[side].pokemon[mon_id as usize].status == Status::Par {
             let den = match self.config.status_ruleset {
                 StatusRuleset::Champions => 8,
-                StatusRuleset::Gen9Mainline => 4,
+                StatusRuleset::Gen9Mainline
+                | StatusRuleset::Gen7Mainline
+                | StatusRuleset::Gen5Mainline => 4,
             };
             if self.rng.chance(1, den) {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -2410,9 +2497,9 @@ impl BattleEngine {
                 m.locked_move_turns = 0;
                 m.locked_move_slot = None;
                 self.emit_public(PkAIEvent::Cant {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     reason: "par".to_string(),
                 });
                 return [false; 2];
@@ -2470,9 +2557,9 @@ impl BattleEngine {
                 // offset `Tracker::Move`'s -1 PP privately for own side (matches Showdown `|request|`).
                 let delta = if opp_pressure { 2i8 } else { 1i8 };
                 let ev = PkAIEvent::PpChange {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     move_id: mv.id.clone(),
                     delta,
                 };
@@ -2497,13 +2584,13 @@ impl BattleEngine {
                 self.rng.chance(1, den)
             };
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: side as u8,
-                    slot: 0,
+                    side: pk_side(side),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: !succeeded,
@@ -2573,13 +2660,13 @@ impl BattleEngine {
             m.move_last_turn_result = false;
             m.move_last_turn_failed = true;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: true,
@@ -2602,9 +2689,9 @@ impl BattleEngine {
                 m.move_last_turn_result = false;
                 m.move_last_turn_failed = true;
                 self.emit_public(PkAIEvent::Cant {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     reason: "damp".to_string(),
                 });
                 return [false; 2];
@@ -2637,13 +2724,13 @@ impl BattleEngine {
                 m.move_last_turn_result = false;
                 m.move_last_turn_failed = true;
                 self.emit_public(PkAIEvent::Move {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     move_id: mv.id.clone(),
                     targets: vec![TargetRef {
-                        side: side as u8,
-                        slot: 0,
+                        side: pk_side(side),
+                        slot: Slot::A,
                     }],
                     spread: false,
                     failed: true,
@@ -2672,16 +2759,17 @@ impl BattleEngine {
                 m.has_second_type = false;
                 m.protean_used = true;
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: ab_name,
                 });
                 self.emit_public(PkAIEvent::TypeChange {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
-                    types: vec![mv.move_type.as_str().to_string()],
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    types: vec![pk_type(mv.move_type)],
+                    added: false,
                 });
             }
         }
@@ -2692,9 +2780,9 @@ impl BattleEngine {
             m.move_last_turn_result = false;
             m.move_last_turn_failed = true;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: Vec::new(),
                 spread: false,
@@ -2736,9 +2824,9 @@ impl BattleEngine {
         let Some(opp_id) = self.state.sides[opp].active[0] else {
             self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: Vec::new(),
                 spread: false,
@@ -2749,9 +2837,9 @@ impl BattleEngine {
         if self.state.sides[opp].pokemon[opp_id as usize].fainted {
             self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: Vec::new(),
                 spread: false,
@@ -2775,21 +2863,21 @@ impl BattleEngine {
         {
             self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: true,
             });
             self.emit_public(PkAIEvent::Activate {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 effect: def_ab_pre,
             });
             return [false; 2];
@@ -2800,21 +2888,21 @@ impl BattleEngine {
         {
             self.state.sides[side].pokemon[mon_id as usize].move_last_turn_result = false;
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: true,
             });
             self.emit_public(PkAIEvent::Activate {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 effect: "psychicterrain".to_string(),
             });
             return [false; 2];
@@ -2847,21 +2935,21 @@ impl BattleEngine {
             m.move_last_turn_failed = true;
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: false,
             });
             self.emit_public(PkAIEvent::Activate {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 effect: "protect".to_string(),
             });
             // Contact retaliation from Spiky Shield / King's Shield / Baneful Bunker
@@ -2917,30 +3005,32 @@ impl BattleEngine {
             m.move_last_turn_failed = true;
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: false,
             });
             if ability_flag_blocked {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     ability: def_ab.clone(),
                 });
             }
             self.emit_public(PkAIEvent::Immune {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 reason,
+                move_id: None,
+                attacker: None,
             });
             self.apply_move_fail_recoil(side, mon_id, &mv);
             return [false; 2];
@@ -2952,18 +3042,18 @@ impl BattleEngine {
                     if mv.category != MoveCategory::Status && self.state.field.gravity == 0 =>
                 {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     true
                 }
                 ("motordrive", TypeId::Electric) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(opp, 4, 1, false);
@@ -2972,17 +3062,20 @@ impl BattleEngine {
                 ("flashfire", TypeId::Fire) => {
                     self.state.sides[opp].pokemon[opp_id as usize].flash_fire_boost = true;
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     self.emit_public(PkAIEvent::Volatile {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         volatile: "flashfire".to_string(),
                         active: true,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
                     });
                     true
                 }
@@ -2990,9 +3083,9 @@ impl BattleEngine {
                 | ("voltabsorb", TypeId::Electric)
                 | ("eartheater", TypeId::Ground) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     let max_hp = self.state.sides[opp].pokemon[opp_id as usize].max_hp;
@@ -3001,9 +3094,9 @@ impl BattleEngine {
                 }
                 ("stormdrain", TypeId::Water) | ("lightningrod", TypeId::Electric) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(opp, 2, 1, false);
@@ -3011,9 +3104,9 @@ impl BattleEngine {
                 }
                 ("sapsipper", TypeId::Grass) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(opp, 0, 1, false);
@@ -3021,9 +3114,9 @@ impl BattleEngine {
                 }
                 ("wellbakedbody", TypeId::Fire) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(opp, 1, 2, false);
@@ -3037,22 +3130,24 @@ impl BattleEngine {
                 m.move_last_turn_failed = true;
                 self.finish_locked_move_on_abort(side, mon_id, &mv);
                 self.emit_public(PkAIEvent::Move {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     move_id: mv.id.clone(),
                     targets: vec![TargetRef {
-                        side: opp as u8,
-                        slot: 0,
+                        side: pk_side(opp),
+                        slot: Slot::A,
                     }],
                     spread: false,
                     failed: false,
                 });
                 self.emit_public(PkAIEvent::Immune {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     reason: def_ab,
+                    move_id: None,
+                    attacker: None,
                 });
                 self.apply_move_fail_recoil(side, mon_id, &mv);
                 return [false; 2];
@@ -3080,22 +3175,24 @@ impl BattleEngine {
             m.move_last_turn_failed = true;
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: false,
             });
             self.emit_public(PkAIEvent::Immune {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 reason: "type".to_string(),
+                move_id: None,
+                attacker: None,
             });
             self.apply_move_fail_recoil(side, mon_id, &mv);
             return [false; 2];
@@ -3183,23 +3280,23 @@ impl BattleEngine {
             m.move_last_turn_failed = true;
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 move_id: mv.id.clone(),
                 targets: vec![TargetRef {
-                    side: opp as u8,
-                    slot: 0,
+                    side: pk_side(opp),
+                    slot: Slot::A,
                 }],
                 spread: false,
                 failed: false,
             });
             self.emit_public(PkAIEvent::Miss {
-                side: side as u8,
-                slot: 0,
-                mon_id,
-                target_side: opp as u8,
-                target_slot: 0,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                target_side: pk_side(opp),
+                target_slot: Slot::A,
                 move_id: mv.id.clone(),
             });
             self.apply_move_fail_recoil(side, mon_id, &mv);
@@ -3207,13 +3304,13 @@ impl BattleEngine {
         }
 
         self.emit_public(PkAIEvent::Move {
-            side: side as u8,
-            slot: 0,
-            mon_id,
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
             move_id: mv.id.clone(),
             targets: vec![TargetRef {
-                side: opp as u8,
-                slot: 0,
+                side: pk_side(opp),
+                slot: Slot::A,
             }],
             spread: false,
             failed: false,
@@ -3244,25 +3341,28 @@ impl BattleEngine {
             if sd.reflect > 0 {
                 sd.reflect = 0;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: opp as u8,
+                    side: pk_side(opp),
                     condition: "reflect".to_string(),
                     layers: 0,
+                    duration: None,
                 });
             }
             if self.state.sides[opp].light_screen > 0 {
                 self.state.sides[opp].light_screen = 0;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: opp as u8,
+                    side: pk_side(opp),
                     condition: "lightscreen".to_string(),
                     layers: 0,
+                    duration: None,
                 });
             }
             if self.state.sides[opp].aurora_veil > 0 {
                 self.state.sides[opp].aurora_veil = 0;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: opp as u8,
+                    side: pk_side(opp),
                     condition: "auroraveil".to_string(),
                     layers: 0,
+                    duration: None,
                 });
             }
         }
@@ -3278,9 +3378,9 @@ impl BattleEngine {
             self.mark_unburden_if_needed(side, mon_id);
             gem_active = true;
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "normalgem".to_string(),
                 state: ItemState::Consumed,
             });
@@ -3439,11 +3539,14 @@ impl BattleEngine {
         {
             self.state.sides[side].pokemon[mon_id as usize].glaive_rush = true;
             self.emit_public(PkAIEvent::Volatile {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 volatile: "glaiverush".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
         }
         // Recharge volatile (`Hyper Beam`, `Giga Impact`, `Blast Burn`, `Frenzy Plant`, `Hydro Cannon`, `Rock Wrecker`, `Meteor Assault`)
@@ -3470,11 +3573,14 @@ impl BattleEngine {
                         self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
                             self.rng.random_range(2, 6) as u8;
                         self.emit_public(PkAIEvent::Volatile {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
                             volatile: "confusion".to_string(),
                             active: true,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
                         });
                         self.check_confusion_berries(side);
                     }
@@ -3514,11 +3620,14 @@ impl BattleEngine {
             om.partially_trapped_turns = dur;
             om.partially_trapped_band = band;
             self.emit_public(PkAIEvent::Volatile {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 volatile: "partiallytrapped".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
         }
         {
@@ -3559,9 +3668,9 @@ impl BattleEngine {
             if mon.item_id(&self.dex) == "lifeorb" && ab != "magicguard" && !atk_sheer_suppressed {
                 let dmg = (mon.max_hp / 10).max(1);
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     item: "lifeorb".to_string(),
                     state: ItemState::Held,
                 });
@@ -3588,20 +3697,26 @@ impl BattleEngine {
             };
             if had_ls {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "leechseed".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if had_pt {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "partiallytrapped".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
         }
@@ -3624,16 +3739,18 @@ impl BattleEngine {
                 self.state.sides[opp].spikes += 1;
                 let l = self.state.sides[opp].spikes;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: opp as u8,
+                    side: pk_side(opp),
                     condition: "spikes".to_string(),
                     layers: l,
+                    duration: None,
                 });
             } else if mv.id == "stoneaxe" && !self.state.sides[opp].stealth_rock {
                 self.state.sides[opp].stealth_rock = true;
                 self.emit_public(PkAIEvent::SideCondition {
-                    side: opp as u8,
+                    side: pk_side(opp),
                     condition: "stealthrock".to_string(),
                     layers: 1,
+                    duration: None,
                 });
             }
         }
@@ -3646,10 +3763,10 @@ impl BattleEngine {
         {
             self.state.sides[opp].pokemon[opp_id as usize].boosts = [0; 7];
             self.emit_public(PkAIEvent::SetBoosts {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
-                boosts: [0; 7],
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                boosts: pk_boosts([0; 7]),
                 source: "clearsmog".to_string(),
             });
         }
@@ -3666,10 +3783,10 @@ impl BattleEngine {
             self.state.sides[opp].pokemon[opp_id as usize].status = Status::None;
             self.state.sides[opp].pokemon[opp_id as usize].status_turns = 0;
             self.emit_public(PkAIEvent::CureStatus {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
-                status: "brn".to_string(),
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                status: pk_status("brn"),
                 source: "sparklingaria".to_string(),
             });
         }
@@ -3721,16 +3838,16 @@ impl BattleEngine {
                 atk_m.item_idx = stolen_idx;
                 atk_m.item_consumed = false;
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     item: stolen_id.clone(),
                     state: ItemState::Removed,
                 });
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     item: stolen_id,
                     state: ItemState::Held,
                 });
@@ -3771,9 +3888,9 @@ impl BattleEngine {
                     self.mark_unburden_if_needed(opp, opp_id);
                 }
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     item: removed,
                     state: ItemState::Removed,
                 });
@@ -3789,11 +3906,14 @@ impl BattleEngine {
         {
             self.state.sides[opp].pokemon[opp_id as usize].salt_cure = true;
             self.emit_public(PkAIEvent::Volatile {
-                side: opp as u8,
-                slot: 0,
-                mon_id: opp_id,
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
                 volatile: "saltcure".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
         }
 
@@ -3872,9 +3992,9 @@ impl BattleEngine {
             {
                 self.state.sides[opp].pokemon[opp_id as usize].item_consumed = true;
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     item: "ejectbutton".to_string(),
                     state: ItemState::Consumed,
                 });
@@ -3885,9 +4005,9 @@ impl BattleEngine {
             {
                 self.state.sides[opp].pokemon[opp_id as usize].item_consumed = true;
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     item: "redcard".to_string(),
                     state: ItemState::Consumed,
                 });
@@ -3910,9 +4030,9 @@ impl BattleEngine {
             if needs_heal {
                 let heal = (total_damage / 8).max(1) as u16;
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     item: "shellbell".to_string(),
                     state: ItemState::Held,
                 });
@@ -3974,13 +4094,13 @@ impl BattleEngine {
     ) -> (bool, bool) {
         let opp = 1 - side;
         self.emit_public(PkAIEvent::Move {
-            side: side as u8,
-            slot: 0,
-            mon_id,
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
             move_id: mv.id.clone(),
             targets: vec![TargetRef {
-                side: side as u8,
-                slot: 0,
+                side: pk_side(side),
+                slot: Slot::A,
             }],
             spread: false,
             failed: false,
@@ -3995,10 +4115,10 @@ impl BattleEngine {
                         if alive {
                             self.state.sides[s].pokemon[mid as usize].boosts = [0; 7];
                             self.emit_public(PkAIEvent::SetBoosts {
-                                side: s as u8,
-                                slot: 0,
-                                mon_id: mid,
-                                boosts: [0; 7],
+                                side: pk_side(s),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
+                                boosts: pk_boosts([0; 7]),
                                 source: "haze".to_string(),
                             });
                         }
@@ -4013,11 +4133,14 @@ impl BattleEngine {
                         if had_sub {
                             self.state.sides[s].pokemon[mid as usize].substitute_hp = 0;
                             self.emit_public(PkAIEvent::Volatile {
-                                side: s as u8,
-                                slot: 0,
-                                mon_id: mid,
+                                side: pk_side(s),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
                                 volatile: "substitute".to_string(),
                                 active: false,
+                                detail: None,
+                                duration: None,
+                                sub_hp: None,
                             });
                         }
                     }
@@ -4067,11 +4190,14 @@ impl BattleEngine {
                 }
                 self.state.sides[side].pokemon[mon_id as usize].focus_energy = true;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "focusenergy".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4099,10 +4225,10 @@ impl BattleEngine {
                         m.status_turns = 0;
                         m.toxic_counter = 0;
                         self.emit_public(PkAIEvent::CureStatus {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id: mid,
-                            status: old_st.as_str().to_string(),
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mid),
+                            status: pk_status(old_st.as_str()),
                             source: "healbell".to_string(),
                         });
                         any = true;
@@ -4136,11 +4262,14 @@ impl BattleEngine {
                 };
                 if had_pt {
                     self.emit_public(PkAIEvent::Volatile {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         volatile: "partiallytrapped".to_string(),
                         active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
                     });
                 }
                 self.state.sides[side].pending_shed_tail_sub = max_hp / 4;
@@ -4154,10 +4283,12 @@ impl BattleEngine {
                 self.state.sides[side].wish_turns = 2;
                 self.state.sides[side].wish_hp = (max_hp / 2).max(1);
                 self.emit_public(PkAIEvent::SlotCondition {
-                    side: side as u8,
-                    slot: 0,
+                    side: pk_side(side),
+                    slot: Slot::A,
                     condition: "wish".to_string(),
                     active: true,
+                    source_mon: None,
+                    duration: None,
                 });
                 return (true, false);
             }
@@ -4169,21 +4300,26 @@ impl BattleEngine {
                 self.apply_direct_damage(side, cur_hp, "healingwish", false, 0);
                 self.state.sides[side].healing_wish = true;
                 self.emit_public(PkAIEvent::SlotCondition {
-                    side: side as u8,
-                    slot: 0,
+                    side: pk_side(side),
+                    slot: Slot::A,
                     condition: "healingwish".to_string(),
                     active: true,
+                    source_mon: None,
+                    duration: None,
                 });
                 return (true, false);
             }
             "destinybond" => {
                 self.state.sides[side].pokemon[mon_id as usize].destiny_bond = true;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "destinybond".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4200,11 +4336,14 @@ impl BattleEngine {
                         if ok {
                             self.state.sides[s].pokemon[mid as usize].perish_turns = 4;
                             self.emit_public(PkAIEvent::Volatile {
-                                side: s as u8,
-                                slot: 0,
-                                mon_id: mid,
+                                side: pk_side(s),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
                                 volatile: "perish3".to_string(),
                                 active: true,
+                                detail: None,
+                                duration: None,
+                                sub_hp: None,
                             });
                             any = true;
                         }
@@ -4281,7 +4420,9 @@ impl BattleEngine {
             // and draws sleep duration RNG), then overwrites `statusState.time = 3` and heals to full!
             let _ = match self.config.status_ruleset {
                 StatusRuleset::Champions => self.rng.sample(&[2u8, 3, 3]),
-                StatusRuleset::Gen9Mainline => self.rng.random_range(2, 5) as u8,
+                StatusRuleset::Gen9Mainline
+                | StatusRuleset::Gen7Mainline
+                | StatusRuleset::Gen5Mainline => self.rng.random_range(2, 5) as u8,
             };
             {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -4291,16 +4432,17 @@ impl BattleEngine {
                 m.hp = max_hp;
             }
             self.emit_public(PkAIEvent::Status {
-                side: side as u8,
-                slot: 0,
-                mon_id,
-                status: "slp".to_string(),
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                status: pk_status("slp"),
                 source: "rest".to_string(),
+                duration: None,
             });
             self.emit_public(PkAIEvent::Heal {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 hp_num: max_hp,
                 hp_den: max_hp,
                 source: "rest".to_string(),
@@ -4326,29 +4468,36 @@ impl BattleEngine {
                 (mon.hp, mon.max_hp, pt)
             };
             self.emit_public(PkAIEvent::Damage {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 hp_num: new_hp,
                 hp_den: mhp,
                 source: "substitute".to_string(),
+                source_ref: None,
                 crit: false,
                 effectiveness: 0,
             });
             self.emit_public(PkAIEvent::Volatile {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 volatile: "substitute".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
             if had_pt {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "partiallytrapped".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
         }
@@ -4388,6 +4537,7 @@ impl BattleEngine {
             self.emit_public(PkAIEvent::FieldEffect {
                 effect: "trickroom".to_string(),
                 active,
+                duration: None,
             });
         } else if mv.pseudo_weather.as_deref() == Some("gravity") {
             if self.state.field.gravity > 0 {
@@ -4397,6 +4547,7 @@ impl BattleEngine {
             self.emit_public(PkAIEvent::FieldEffect {
                 effect: "gravity".to_string(),
                 active: true,
+                duration: None,
             });
         }
         // Side conditions (screens, tailwind, safeguard, hazards — never refresh if already active!)
@@ -4411,9 +4562,10 @@ impl BattleEngine {
                     }
                     self.state.sides[side].reflect = screen_turns;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "reflect".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "lightscreen" => {
@@ -4422,9 +4574,10 @@ impl BattleEngine {
                     }
                     self.state.sides[side].light_screen = screen_turns;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "lightscreen".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "auroraveil" => {
@@ -4435,9 +4588,10 @@ impl BattleEngine {
                     }
                     self.state.sides[side].aurora_veil = screen_turns;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "auroraveil".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "tailwind" => {
@@ -4446,9 +4600,10 @@ impl BattleEngine {
                     }
                     self.state.sides[side].tailwind = 4;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "tailwind".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "safeguard" => {
@@ -4457,9 +4612,10 @@ impl BattleEngine {
                     }
                     self.state.sides[side].safeguard = 5;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "safeguard".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "stealthrock" => {
@@ -4468,9 +4624,10 @@ impl BattleEngine {
                     }
                     self.state.sides[opp].stealth_rock = true;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "stealthrock".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 "spikes" => {
@@ -4480,9 +4637,10 @@ impl BattleEngine {
                     self.state.sides[opp].spikes += 1;
                     let l = self.state.sides[opp].spikes;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "spikes".to_string(),
                         layers: l,
+                        duration: None,
                     });
                 }
                 "toxicspikes" => {
@@ -4492,9 +4650,10 @@ impl BattleEngine {
                     self.state.sides[opp].toxic_spikes += 1;
                     let l = self.state.sides[opp].toxic_spikes;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "toxicspikes".to_string(),
                         layers: l,
+                        duration: None,
                     });
                 }
                 "stickyweb" => {
@@ -4503,9 +4662,10 @@ impl BattleEngine {
                     }
                     self.state.sides[opp].sticky_web = true;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "stickyweb".to_string(),
                         layers: 1,
+                        duration: None,
                     });
                 }
                 _ => {}
@@ -4548,33 +4708,37 @@ impl BattleEngine {
                 if self.state.sides[opp].reflect > 0 {
                     self.state.sides[opp].reflect = 0;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "reflect".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
                 if self.state.sides[opp].light_screen > 0 {
                     self.state.sides[opp].light_screen = 0;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "lightscreen".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
                 if self.state.sides[opp].aurora_veil > 0 {
                     self.state.sides[opp].aurora_veil = 0;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "auroraveil".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
                 if self.state.sides[opp].safeguard > 0 {
                     self.state.sides[opp].safeguard = 0;
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: opp as u8,
+                        side: pk_side(opp),
                         condition: "safeguard".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
                 self.apply_stat_boost(opp, 6, -1, true);
@@ -4593,11 +4757,14 @@ impl BattleEngine {
                         3
                     };
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "taunt".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4609,11 +4776,14 @@ impl BattleEngine {
                 }
                 self.state.sides[opp].pokemon[opp_id as usize].leech_seed = true;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "leechseed".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4634,11 +4804,14 @@ impl BattleEngine {
                 self.apply_direct_damage(side, cost, "curse", false, 0);
                 self.state.sides[opp].pokemon[opp_id as usize].cursed = true;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "curse".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4651,20 +4824,21 @@ impl BattleEngine {
                 self.state.sides[opp].pokemon[opp_id as usize].hp = hp2_new;
                 if hp2_new < hp2_old {
                     self.emit_public(PkAIEvent::Damage {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         hp_num: hp2_new,
                         hp_den: m2_max,
                         source: "painsplit".to_string(),
+                        source_ref: None,
                         crit: false,
                         effectiveness: 0,
                     });
                 } else {
                     self.emit_public(PkAIEvent::Heal {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         hp_num: hp2_new,
                         hp_den: m2_max,
                         source: "painsplit".to_string(),
@@ -4675,20 +4849,21 @@ impl BattleEngine {
                 self.state.sides[side].pokemon[atk_id as usize].hp = hp1_new;
                 if hp1_new < hp1_old {
                     self.emit_public(PkAIEvent::Damage {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id: atk_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(atk_id),
                         hp_num: hp1_new,
                         hp_den: m1_max,
                         source: "painsplit".to_string(),
+                        source_ref: None,
                         crit: false,
                         effectiveness: 0,
                     });
                 } else {
                     self.emit_public(PkAIEvent::Heal {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id: atk_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(atk_id),
                         hp_num: hp1_new,
                         hp_den: m1_max,
                         source: "painsplit".to_string(),
@@ -4741,11 +4916,14 @@ impl BattleEngine {
                 }
                 self.state.sides[opp].pokemon[opp_id as usize].yawn_turns = 2;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "yawn".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4756,19 +4934,22 @@ impl BattleEngine {
                 am.boosts = opp_boosts;
                 am.focus_energy = opp_fe;
                 self.emit_public(PkAIEvent::SetBoosts {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id: atk_id,
-                    boosts: opp_boosts,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
+                    boosts: pk_boosts(opp_boosts),
                     source: "psychup".to_string(),
                 });
                 if opp_fe {
                     self.emit_public(PkAIEvent::Volatile {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id: atk_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(atk_id),
                         volatile: "focusenergy".to_string(),
                         active: true,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
                     });
                 }
                 return (true, false);
@@ -4785,10 +4966,10 @@ impl BattleEngine {
                 let new_boosts = om.boosts;
                 if any {
                     self.emit_public(PkAIEvent::SetBoosts {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
-                        boosts: new_boosts,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
+                        boosts: pk_boosts(new_boosts),
                         source: "topsyturvy".to_string(),
                     });
                 }
@@ -4842,34 +5023,34 @@ impl BattleEngine {
                 }
                 if let Some(ref an) = a_name {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         item: an.clone(),
                         state: ItemState::Tricked,
                     });
                 } else if let Some(ref on) = o_name {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: opp_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(opp_id),
                         item: on.clone(),
                         state: ItemState::Removed,
                     });
                 }
                 if let Some(ref on) = o_name {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id: atk_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(atk_id),
                         item: on.clone(),
                         state: ItemState::Tricked,
                     });
                 } else if let Some(ref an) = a_name {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id: atk_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(atk_id),
                         item: an.clone(),
                         state: ItemState::Removed,
                     });
@@ -4897,10 +5078,11 @@ impl BattleEngine {
                 om.types = [TypeId::Water, TypeId::Water];
                 om.has_second_type = false;
                 self.emit_public(PkAIEvent::TypeChange {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
-                    types: vec!["Water".to_string()],
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    types: vec![PokeType::Water],
+                    added: false,
                 });
                 return (true, false);
             }
@@ -4912,10 +5094,11 @@ impl BattleEngine {
                 om.types = [TypeId::Psychic, TypeId::Psychic];
                 om.has_second_type = false;
                 self.emit_public(PkAIEvent::TypeChange {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
-                    types: vec!["Psychic".to_string()],
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    types: vec![PokeType::Psychic],
+                    added: false,
                 });
                 return (true, false);
             }
@@ -4950,11 +5133,14 @@ impl BattleEngine {
                 om_mut.encore_turns = dur;
                 om_mut.encore_move_idx = Some(last_idx);
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "encore".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -4981,11 +5167,14 @@ impl BattleEngine {
                 om_mut.disable_turns = dur;
                 om_mut.disable_move_idx = Some(last_idx);
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "disable".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 return (true, false);
             }
@@ -5043,11 +5232,14 @@ impl BattleEngine {
                 self.state.sides[opp].pokemon[opp_id as usize].confusion_turns =
                     self.rng.random_range(2, 6) as u8;
                 self.emit_public(PkAIEvent::Volatile {
-                    side: opp as u8,
-                    slot: 0,
-                    mon_id: opp_id,
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
                     volatile: "confusion".to_string(),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 self.check_confusion_berries(opp);
                 any_effect = true;
@@ -5065,33 +5257,37 @@ impl BattleEngine {
         if sd.stealth_rock {
             sd.stealth_rock = false;
             self.emit_public(PkAIEvent::SideCondition {
-                side: side as u8,
+                side: pk_side(side),
                 condition: "stealthrock".to_string(),
                 layers: 0,
+                duration: None,
             });
         }
         if self.state.sides[side].spikes > 0 {
             self.state.sides[side].spikes = 0;
             self.emit_public(PkAIEvent::SideCondition {
-                side: side as u8,
+                side: pk_side(side),
                 condition: "spikes".to_string(),
                 layers: 0,
+                duration: None,
             });
         }
         if self.state.sides[side].toxic_spikes > 0 {
             self.state.sides[side].toxic_spikes = 0;
             self.emit_public(PkAIEvent::SideCondition {
-                side: side as u8,
+                side: pk_side(side),
                 condition: "toxicspikes".to_string(),
                 layers: 0,
+                duration: None,
             });
         }
         if self.state.sides[side].sticky_web {
             self.state.sides[side].sticky_web = false;
             self.emit_public(PkAIEvent::SideCondition {
-                side: side as u8,
+                side: pk_side(side),
                 condition: "stickyweb".to_string(),
                 layers: 0,
+                duration: None,
             });
         }
     }
@@ -5776,9 +5972,9 @@ impl BattleEngine {
                     self.state.sides[opp].pokemon[def_id as usize].item_consumed = true;
                     self.mark_unburden_if_needed(opp, def_id);
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: opp as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(opp),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         item: def_item,
                         state: ItemState::Consumed,
                     });
@@ -5884,11 +6080,14 @@ impl BattleEngine {
             *sub -= absorbed;
             if *sub == 0 {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     volatile: "substitute".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             // Air Balloon pops even when Substitute absorbs a Move hit (`onAfterSubDamage`)!
@@ -5898,9 +6097,9 @@ impl BattleEngine {
             {
                 self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     item: "airballoon".to_string(),
                     state: ItemState::Removed,
                 });
@@ -5935,15 +6134,15 @@ impl BattleEngine {
                     m.disguise_busted = true;
                 }
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: "disguise".to_string(),
                 });
                 self.emit_public(PkAIEvent::FormeChange {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     new_species: busted_id.to_string(),
                     permanent: true,
                 });
@@ -5973,15 +6172,15 @@ impl BattleEngine {
                     m.stats[1..6].copy_from_slice(&new_stats[1..6]);
                 }
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: "iceface".to_string(),
                 });
                 self.emit_public(PkAIEvent::FormeChange {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     new_species: "eiscuenoice".to_string(),
                     permanent: true,
                 });
@@ -6006,9 +6205,9 @@ impl BattleEngine {
                 } else if !mold_breaker && hp_now == max_hp_now && def_ab_now == "sturdy" {
                     dmg = hp_now - 1;
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: "sturdy".to_string(),
                     });
                 } else if hp_now == max_hp_now && def_item_now == "focussash" {
@@ -6016,9 +6215,9 @@ impl BattleEngine {
                     self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
                     self.mark_unburden_if_needed(def_side, def_id);
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         item: "focussash".to_string(),
                         state: ItemState::Consumed,
                     });
@@ -6051,10 +6250,10 @@ impl BattleEngine {
             self.state.sides[def_side].pokemon[def_id as usize].status = Status::None;
             self.state.sides[def_side].pokemon[def_id as usize].status_turns = 0;
             self.emit_public(PkAIEvent::CureStatus {
-                side: def_side as u8,
-                slot: 0,
-                mon_id: def_id,
-                status: "frz".to_string(),
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
+                status: pk_status("frz"),
                 source: mv.id.clone(),
             });
         }
@@ -6095,9 +6294,9 @@ impl BattleEngine {
                 self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
                 self.mark_unburden_if_needed(def_side, def_id);
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     item: "airballoon".to_string(),
                     state: ItemState::Removed,
                 });
@@ -6105,9 +6304,9 @@ impl BattleEngine {
             // Anger Point on crit
             if is_crit && def_ab == "angerpoint" {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: def_ab.clone(),
                 });
                 self.apply_stat_boost(def_side, 0, 12, false);
@@ -6116,45 +6315,45 @@ impl BattleEngine {
             match def_ab.as_str() {
                 "watercompaction" if mv.move_type == TypeId::Water => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 1, 2, false);
                 }
                 "justified" if mv.move_type == TypeId::Dark => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 0, 1, false);
                 }
                 "rattled" if matches!(mv.move_type, TypeId::Dark | TypeId::Bug | TypeId::Ghost) => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 4, 1, false);
                 }
                 "stamina" => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 1, 1, false);
                 }
                 "weakarmor" if mv.category == MoveCategory::Physical => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 1, -1, false);
@@ -6162,18 +6361,18 @@ impl BattleEngine {
                 }
                 "thermalexchange" if mv.move_type == TypeId::Fire => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.apply_stat_boost(def_side, 0, 1, false);
                 }
                 "electromorphosis" => {
                     self.emit_public(PkAIEvent::RevealAbility {
-                        side: def_side as u8,
-                        slot: 0,
-                        mon_id: def_id,
+                        side: pk_side(def_side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(def_id),
                         ability: def_ab.clone(),
                     });
                     self.state.sides[def_side].pokemon[def_id as usize].charged = true;
@@ -6185,9 +6384,9 @@ impl BattleEngine {
                 self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
                 self.mark_unburden_if_needed(def_side, def_id);
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     item: "weaknesspolicy".to_string(),
                     state: ItemState::Consumed,
                 });
@@ -6199,9 +6398,9 @@ impl BattleEngine {
         // Triggers that fire even if defender fainted (Seed Sower, Sand Spit, Toxic Debris, Spicy Spray, Innards Out, Aftermath)
         if def_ab == "seedsower" {
             self.emit_public(PkAIEvent::RevealAbility {
-                side: def_side as u8,
-                slot: 0,
-                mon_id: def_id,
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
                 ability: def_ab.clone(),
             });
             let dur = if def_item == "terrainextender" { 8 } else { 5 };
@@ -6209,9 +6408,9 @@ impl BattleEngine {
         }
         if def_ab == "sandspit" {
             self.emit_public(PkAIEvent::RevealAbility {
-                side: def_side as u8,
-                slot: 0,
-                mon_id: def_id,
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
                 ability: def_ab.clone(),
             });
             let dur = if def_item == "smoothrock" { 8 } else { 5 };
@@ -6222,17 +6421,18 @@ impl BattleEngine {
             && self.state.sides[atk_side].toxic_spikes < 2
         {
             self.emit_public(PkAIEvent::RevealAbility {
-                side: def_side as u8,
-                slot: 0,
-                mon_id: def_id,
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
                 ability: def_ab.clone(),
             });
             self.state.sides[atk_side].toxic_spikes += 1;
             let l = self.state.sides[atk_side].toxic_spikes;
             self.emit_public(PkAIEvent::SideCondition {
-                side: atk_side as u8,
+                side: pk_side(atk_side),
                 condition: "toxicspikes".to_string(),
                 layers: l,
+                duration: None,
             });
         }
         if def_ab == "spicyspray"
@@ -6240,9 +6440,9 @@ impl BattleEngine {
             && self.try_inflict_status(atk_side, Status::Brn, "spicyspray")
         {
             self.emit_public(PkAIEvent::RevealAbility {
-                side: def_side as u8,
-                slot: 0,
-                mon_id: def_id,
+                side: pk_side(def_side),
+                slot: Slot::A,
+                mon_id: pk_mon(def_id),
                 ability: def_ab.clone(),
             });
         }
@@ -6251,9 +6451,9 @@ impl BattleEngine {
                 == "magicguard";
             if def_ab == "innardsout" && !atk_mg && actual_damage > 0 {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: def_ab.clone(),
                 });
                 self.apply_direct_damage(atk_side, actual_damage, "innardsout", false, 0);
@@ -6269,18 +6469,18 @@ impl BattleEngine {
             let atk_mg = atk_ab == "magicguard";
             if !atk_mg && matches!(def_ab.as_str(), "roughskin" | "ironbarbs") {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: def_ab.clone(),
                 });
                 self.apply_direct_damage(atk_side, (atk_max / 8).max(1), &def_ab, false, 0);
             }
             if def_fainted && def_ab == "aftermath" && !atk_mg && atk_ab != "damp" {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     ability: def_ab.clone(),
                 });
                 self.apply_direct_damage(atk_side, (atk_max / 4).max(1), "aftermath", false, 0);
@@ -6290,9 +6490,9 @@ impl BattleEngine {
                 && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted
             {
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
+                    side: pk_side(def_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(def_id),
                     item: "rockyhelmet".to_string(),
                     state: ItemState::Held,
                 });
@@ -6303,9 +6503,9 @@ impl BattleEngine {
                     "flamebody" if self.rng.chance(3, 10) => {
                         if self.try_inflict_status(atk_side, Status::Brn, "flamebody") {
                             self.emit_public(PkAIEvent::RevealAbility {
-                                side: def_side as u8,
-                                slot: 0,
-                                mon_id: def_id,
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
                                 ability: def_ab.clone(),
                             });
                         }
@@ -6313,9 +6513,9 @@ impl BattleEngine {
                     "static" if self.rng.chance(3, 10) => {
                         if self.try_inflict_status(atk_side, Status::Par, "static") {
                             self.emit_public(PkAIEvent::RevealAbility {
-                                side: def_side as u8,
-                                slot: 0,
-                                mon_id: def_id,
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
                                 ability: def_ab.clone(),
                             });
                         }
@@ -6323,18 +6523,18 @@ impl BattleEngine {
                     "poisonpoint" if self.rng.chance(3, 10) => {
                         if self.try_inflict_status(atk_side, Status::Psn, "poisonpoint") {
                             self.emit_public(PkAIEvent::RevealAbility {
-                                side: def_side as u8,
-                                slot: 0,
-                                mon_id: def_id,
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
                                 ability: def_ab.clone(),
                             });
                         }
                     }
                     "gooey" => {
                         self.emit_public(PkAIEvent::RevealAbility {
-                            side: def_side as u8,
-                            slot: 0,
-                            mon_id: def_id,
+                            side: pk_side(def_side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(def_id),
                             ability: def_ab.clone(),
                         });
                         self.apply_stat_boost(atk_side, 4, -1, true);
@@ -6351,9 +6551,9 @@ impl BattleEngine {
                 && self.try_inflict_status(def_side, Status::Psn, "poisontouch")
             {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: atk_side as u8,
-                    slot: 0,
-                    mon_id: atk_id,
+                    side: pk_side(atk_side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(atk_id),
                     ability: atk_ab,
                 });
             }
@@ -6433,11 +6633,14 @@ impl BattleEngine {
                                 self.state.sides[def_side].pokemon[def_id as usize]
                                     .confusion_turns = self.rng.random_range(2, 6) as u8;
                                 self.emit_public(PkAIEvent::Volatile {
-                                    side: def_side as u8,
-                                    slot: 0,
-                                    mon_id: def_id,
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
                                     volatile: "confusion".to_string(),
                                     active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
                                 });
                                 self.check_confusion_berries(def_side);
                             }
@@ -6473,9 +6676,9 @@ impl BattleEngine {
                             };
                             if let Some((mid_str, delta)) = pp_ev {
                                 self.emit_public(PkAIEvent::PpChange {
-                                    side: def_side as u8,
-                                    slot: 0,
-                                    mon_id: def_id,
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
                                     move_id: mid_str,
                                     delta,
                                 });
@@ -6503,11 +6706,14 @@ impl BattleEngine {
                             };
                             if added {
                                 self.emit_public(PkAIEvent::Volatile {
-                                    side: def_side as u8,
-                                    slot: 0,
-                                    mon_id: def_id,
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
                                     volatile: "throatchop".to_string(),
                                     active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
                                 });
                             }
                         }
@@ -6534,11 +6740,14 @@ impl BattleEngine {
                             };
                             if added {
                                 self.emit_public(PkAIEvent::Volatile {
-                                    side: def_side as u8,
-                                    slot: 0,
-                                    mon_id: def_id,
+                                    side: pk_side(def_side),
+                                    slot: Slot::A,
+                                    mon_id: pk_mon(def_id),
                                     volatile: "healblock".to_string(),
                                     active: true,
+                                    detail: None,
+                                    duration: None,
+                                    sub_hp: None,
                                 });
                             }
                         } else if vs == "confusion"
@@ -6551,11 +6760,14 @@ impl BattleEngine {
                             self.state.sides[def_side].pokemon[def_id as usize].confusion_turns =
                                 self.rng.random_range(min_c, 6) as u8;
                             self.emit_public(PkAIEvent::Volatile {
-                                side: def_side as u8,
-                                slot: 0,
-                                mon_id: def_id,
+                                side: pk_side(def_side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(def_id),
                                 volatile: "confusion".to_string(),
                                 active: true,
+                                detail: None,
+                                duration: None,
+                                sub_hp: None,
                             });
                             self.check_confusion_berries(def_side);
                         }
@@ -6621,9 +6833,9 @@ impl BattleEngine {
                 if proc_band && dmg >= hp_now && source == "move" {
                     dmg = hp_now.saturating_sub(1);
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         item: "focusband".to_string(),
                         state: ItemState::Held,
                     });
@@ -6654,12 +6866,13 @@ impl BattleEngine {
             (actual, mon.hp, mon.max_hp, died)
         };
         self.emit_public(PkAIEvent::Damage {
-            side: side as u8,
-            slot: 0,
-            mon_id,
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
             hp_num: hp,
             hp_den: max_hp,
             source: source.to_string(),
+            source_ref: None,
             crit,
             effectiveness,
         });
@@ -6673,9 +6886,9 @@ impl BattleEngine {
                 opp_mon.partially_trapped_band = false;
             }
             self.emit_public(PkAIEvent::Faint {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
             });
         }
         actual
@@ -6696,9 +6909,9 @@ impl BattleEngine {
         };
         if healed {
             self.emit_public(PkAIEvent::Heal {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 hp_num: hp,
                 hp_den: max_hp,
                 source: source.to_string(),
@@ -6784,11 +6997,15 @@ impl BattleEngine {
         let turns = match st {
             Status::Slp => match self.config.status_ruleset {
                 StatusRuleset::Champions => self.rng.sample(&[2u8, 3, 3]),
-                StatusRuleset::Gen9Mainline => self.rng.random_range(2, 5) as u8,
+                StatusRuleset::Gen9Mainline
+                | StatusRuleset::Gen7Mainline
+                | StatusRuleset::Gen5Mainline => self.rng.random_range(2, 5) as u8,
             },
             Status::Frz => match self.config.status_ruleset {
                 StatusRuleset::Champions => 3,
-                StatusRuleset::Gen9Mainline => 0,
+                StatusRuleset::Gen9Mainline
+                | StatusRuleset::Gen7Mainline
+                | StatusRuleset::Gen5Mainline => 0,
             },
             _ => 0,
         };
@@ -6800,11 +7017,12 @@ impl BattleEngine {
             m.toxic_counter = 0;
         }
         self.emit_public(PkAIEvent::Status {
-            side: side as u8,
-            slot: 0,
-            mon_id,
-            status: st.as_str().to_string(),
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            status: pk_status(st.as_str()),
             source: source.to_string(),
+            duration: None,
         });
         // Synchronize reflects foe-inflicted Brn / Par / Psn / Tox back to foe!
         if ab == "synchronize"
@@ -6902,13 +7120,13 @@ impl BattleEngine {
             diff
         };
         if actual != 0 {
-            const NAMES: [&str; 7] = ["atk", "def", "spa", "spd", "spe", "acc", "eva"];
             self.emit_public(PkAIEvent::Boost {
-                side: side as u8,
-                slot: 0,
-                mon_id,
-                stat: NAMES[stat_idx].to_string(),
-                delta: actual,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                stat: pk_stat(stat_idx),
+                delta: BoostStage::clamped(actual),
+                source: None,
             });
             if from_foe && actual < 0 {
                 if ab == "defiant" {
@@ -7001,8 +7219,9 @@ impl BattleEngine {
             if self.state.field.weather_turns == 0 {
                 self.state.field.weather = Weather::None;
                 self.emit_public(PkAIEvent::Weather {
-                    weather: "none".to_string(),
+                    weather: crate::pkai::Weather::None,
                     source: "expire".to_string(),
+                    duration: None,
                 });
                 // Exact Showdown `Field.clearWeather`: calls `eachEvent('WeatherChange')`!
                 self.each_event_update();
@@ -7128,8 +7347,9 @@ impl BattleEngine {
             if self.state.field.terrain_turns == 0 {
                 self.state.field.terrain = Terrain::None;
                 self.emit_public(PkAIEvent::Terrain {
-                    terrain: "none".to_string(),
+                    terrain: crate::pkai::Terrain::None,
                     source: "expire".to_string(),
+                    duration: None,
                 });
                 // Exact Showdown `Field.clearTerrain`: calls `eachEvent('TerrainChange')`!
                 self.each_event_update();
@@ -7144,10 +7364,12 @@ impl BattleEngine {
                     let whp = self.state.sides[side].wish_hp;
                     self.state.sides[side].wish_hp = 0;
                     self.emit_public(PkAIEvent::SlotCondition {
-                        side: side as u8,
-                        slot: 0,
+                        side: pk_side(side),
+                        slot: Slot::A,
                         condition: "wish".to_string(),
                         active: false,
+                        source_mon: None,
+                        duration: None,
                     });
                     self.heal_mon(side, whp, "wish");
                 }
@@ -7214,16 +7436,16 @@ impl BattleEngine {
                 m.status_turns = 0;
                 m.toxic_counter = 0;
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: "shedskin".to_string(),
                 });
                 self.emit_public(PkAIEvent::CureStatus {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
-                    status: cured.as_str().to_string(),
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    status: pk_status(cured.as_str()),
                     source: "shedskin".to_string(),
                 });
             } else if ab == "hydration"
@@ -7236,16 +7458,16 @@ impl BattleEngine {
                 m.status_turns = 0;
                 m.toxic_counter = 0;
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: "hydration".to_string(),
                 });
                 self.emit_public(PkAIEvent::CureStatus {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
-                    status: cured.as_str().to_string(),
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    status: pk_status(cured.as_str()),
                     source: "hydration".to_string(),
                 });
             }
@@ -7258,9 +7480,9 @@ impl BattleEngine {
                 };
                 if needs_heal {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         item: "leftovers".to_string(),
                         state: ItemState::Held,
                     });
@@ -7274,9 +7496,9 @@ impl BattleEngine {
                     };
                     if needs_heal {
                         self.emit_public(PkAIEvent::RevealItem {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
                             item: "blacksludge".to_string(),
                             state: ItemState::Held,
                         });
@@ -7284,9 +7506,9 @@ impl BattleEngine {
                     }
                 } else if !mg {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         item: "blacksludge".to_string(),
                         state: ItemState::Held,
                     });
@@ -7388,7 +7610,9 @@ impl BattleEngine {
                             16
                         }
                     }
-                    StatusRuleset::Gen9Mainline => {
+                    StatusRuleset::Gen9Mainline
+                    | StatusRuleset::Gen7Mainline
+                    | StatusRuleset::Gen5Mainline => {
                         if ws {
                             4
                         } else {
@@ -7415,11 +7639,14 @@ impl BattleEngine {
                 };
                 if rem == 0 {
                     self.emit_public(PkAIEvent::Volatile {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         volatile: "partiallytrapped".to_string(),
                         active: false,
+                        detail: None,
+                        duration: None,
+                        sub_hp: None,
                     });
                 } else if !mg {
                     let denom = if band { 6 } else { 8 };
@@ -7440,18 +7667,18 @@ impl BattleEngine {
             if item == "flameorb" {
                 if self.try_inflict_status(side, Status::Brn, "flameorb") {
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         item: "flameorb".to_string(),
                         state: ItemState::Held,
                     });
                 }
             } else if item == "toxicorb" && self.try_inflict_status(side, Status::Tox, "toxicorb") {
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     item: "toxicorb".to_string(),
                     state: ItemState::Held,
                 });
@@ -7462,9 +7689,9 @@ impl BattleEngine {
                 && self.state.sides[side].pokemon[mon_id as usize].active_turns > 0
             {
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: "speedboost".to_string(),
                 });
                 self.apply_stat_boost(side, 4, 1, false);
@@ -7554,66 +7781,87 @@ impl BattleEngine {
             };
             if taunt_end {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "taunt".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if encore_end {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "encore".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if disable_end {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "disable".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if tc_end {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "throatchop".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if hb_end {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "healblock".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if trigger_yawn {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "yawn".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
                 self.try_inflict_status(side, Status::Slp, "yawn");
             }
             if let Some(pt) = perish_tick {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: format!("perish{pt}"),
                     active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if trigger_perish && !self.state.sides[side].pokemon[mon_id as usize].fainted {
@@ -7646,9 +7894,10 @@ impl BattleEngine {
                 sd.reflect -= 1;
                 if sd.reflect == 0 {
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "reflect".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
             }
@@ -7656,9 +7905,10 @@ impl BattleEngine {
                 self.state.sides[side].light_screen -= 1;
                 if self.state.sides[side].light_screen == 0 {
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "lightscreen".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
             }
@@ -7666,9 +7916,10 @@ impl BattleEngine {
                 self.state.sides[side].aurora_veil -= 1;
                 if self.state.sides[side].aurora_veil == 0 {
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "auroraveil".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
             }
@@ -7676,9 +7927,10 @@ impl BattleEngine {
                 self.state.sides[side].tailwind -= 1;
                 if self.state.sides[side].tailwind == 0 {
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "tailwind".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
             }
@@ -7686,9 +7938,10 @@ impl BattleEngine {
                 self.state.sides[side].safeguard -= 1;
                 if self.state.sides[side].safeguard == 0 {
                     self.emit_public(PkAIEvent::SideCondition {
-                        side: side as u8,
+                        side: pk_side(side),
                         condition: "safeguard".to_string(),
                         layers: 0,
+                        duration: None,
                     });
                 }
             }
@@ -7699,6 +7952,7 @@ impl BattleEngine {
                 self.emit_public(PkAIEvent::FieldEffect {
                     effect: "trickroom".to_string(),
                     active: false,
+                    duration: None,
                 });
             }
         }
@@ -7708,6 +7962,7 @@ impl BattleEngine {
                 self.emit_public(PkAIEvent::FieldEffect {
                     effect: "gravity".to_string(),
                     active: false,
+                    duration: None,
                 });
             }
         }
@@ -7808,9 +8063,9 @@ impl BattleEngine {
         }
         if mon.item_id(&self.dex) == "airballoon" && self.state.field.gravity == 0 {
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "airballoon".to_string(),
                 state: ItemState::Held,
             });
@@ -7841,9 +8096,9 @@ impl BattleEngine {
             self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: item_name.to_string(),
                 state: ItemState::Consumed,
             });
@@ -7882,17 +8137,17 @@ impl BattleEngine {
             m.toxic_counter = 0;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: item_name.clone(),
                 state: ItemState::Consumed,
             });
             self.emit_public(PkAIEvent::CureStatus {
-                side: side as u8,
-                slot: 0,
-                mon_id,
-                status: st.as_str().to_string(),
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                status: pk_status(st.as_str()),
                 source: item_name,
             });
             self.on_berry_eaten(side);
@@ -7918,18 +8173,21 @@ impl BattleEngine {
             m.confusion_turns = 0;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: item_name,
                 state: ItemState::Consumed,
             });
             self.emit_public(PkAIEvent::Volatile {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 volatile: "confusion".to_string(),
                 active: false,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
             self.on_berry_eaten(side);
         }
@@ -7966,17 +8224,17 @@ impl BattleEngine {
             };
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "leppaberry".to_string(),
                 state: ItemState::Consumed,
             });
             if added > 0 {
                 self.emit_public(PkAIEvent::PpChange {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     move_id: mv_id,
                     delta: added,
                 });
@@ -8008,37 +8266,46 @@ impl BattleEngine {
             m.disable_move_idx = None;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "mentalherb".to_string(),
                 state: ItemState::Consumed,
             });
             if had_t {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "taunt".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if had_e {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "encore".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
             if had_d {
                 self.emit_public(PkAIEvent::Volatile {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     volatile: "disable".to_string(),
                     active: false,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
                 });
             }
         }
@@ -8062,9 +8329,9 @@ impl BattleEngine {
             self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "sitrusberry".to_string(),
                 state: ItemState::Consumed,
             });
@@ -8074,9 +8341,9 @@ impl BattleEngine {
             self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
             self.mark_unburden_if_needed(side, mon_id);
             self.emit_public(PkAIEvent::RevealItem {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 item: "oranberry".to_string(),
                 state: ItemState::Consumed,
             });
@@ -8086,7 +8353,6 @@ impl BattleEngine {
     }
 
     fn flush_reactive_herbs(&mut self) {
-        const NAMES: [&str; 7] = ["atk", "def", "spa", "spd", "spe", "acc", "eva"];
         for side in 0..2 {
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
@@ -8104,9 +8370,9 @@ impl BattleEngine {
                     m.opportunist_boosts = [0; 7];
                 }
                 self.emit_public(PkAIEvent::RevealAbility {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     ability: "opportunist".to_string(),
                 });
                 for (st_i, &d) in boosts.iter().enumerate() {
@@ -8122,11 +8388,12 @@ impl BattleEngine {
                     };
                     if actual != 0 {
                         self.emit_public(PkAIEvent::Boost {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
-                            stat: NAMES[st_i].to_string(),
-                            delta: actual,
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            stat: pk_stat(st_i),
+                            delta: BoostStage::clamped(actual),
+                            source: None,
                         });
                     }
                 }
@@ -8151,17 +8418,17 @@ impl BattleEngine {
                     };
                     self.mark_unburden_if_needed(side, mon_id);
                     self.emit_public(PkAIEvent::RevealItem {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
                         item: "whiteherb".to_string(),
                         state: ItemState::Consumed,
                     });
                     self.emit_public(PkAIEvent::SetBoosts {
-                        side: side as u8,
-                        slot: 0,
-                        mon_id,
-                        boosts: new_boosts,
+                        side: pk_side(side),
+                        slot: Slot::A,
+                        mon_id: pk_mon(mon_id),
+                        boosts: pk_boosts(new_boosts),
                         source: "whiteherb".to_string(),
                     });
                 }
@@ -8175,9 +8442,9 @@ impl BattleEngine {
                 }
                 self.mark_unburden_if_needed(side, mon_id);
                 self.emit_public(PkAIEvent::RevealItem {
-                    side: side as u8,
-                    slot: 0,
-                    mon_id,
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
                     item: "mirrorherb".to_string(),
                     state: ItemState::Consumed,
                 });
@@ -8195,11 +8462,12 @@ impl BattleEngine {
                     };
                     if actual != 0 {
                         self.emit_public(PkAIEvent::Boost {
-                            side: side as u8,
-                            slot: 0,
-                            mon_id,
-                            stat: NAMES[st_i].to_string(),
-                            delta: actual,
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            stat: pk_stat(st_i),
+                            delta: BoostStage::clamped(actual),
+                            source: None,
                         });
                     }
                 }
@@ -8228,11 +8496,14 @@ impl BattleEngine {
             self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
                 self.rng.random_range(2, 6) as u8;
             self.emit_public(PkAIEvent::Volatile {
-                side: side as u8,
-                slot: 0,
-                mon_id,
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
                 volatile: "confusion".to_string(),
                 active: true,
+                detail: None,
+                duration: None,
+                sub_hp: None,
             });
             self.check_confusion_berries(side);
         }

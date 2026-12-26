@@ -1,4 +1,4 @@
-"""Thin PkAI v2.0 schema helpers delegating validation strictly to Rust `pokax._core.pkai`."""
+"""Thin PkAI v3.0 schema helpers delegating validation strictly to Rust `pokax._core.pkai`."""
 
 from __future__ import annotations
 

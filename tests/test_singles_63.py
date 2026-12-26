@@ -302,12 +302,12 @@ def test_rust_pkai_mortal_style_bound_checks_action_candidate_and_rayon_replay_l
         assert int(first_obs["preview_mask"].sum()) == 120
 
 
-def test_pkai_v2_multi_mode_doubles_tera_illusion_and_ruleset_header() -> None:
-    assert PKAI_VERSION == "2.0"
+def test_pkai_v3_multi_mode_doubles_tera_illusion_and_ruleset_header() -> None:
+    assert PKAI_VERSION == "3.0"
     env = pokax.make("champions_singles_regmd")
     env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=1)
     p1_evs = env.drain_pkai_events(int(ViewerIdx.P1))
-    assert p1_evs[0]["pkai_version"] == "2.0"
+    assert p1_evs[0]["pkai_version"] == "3.0"
     assert p1_evs[0]["ruleset"]["stat_system"] == "champions_sp"
     assert p1_evs[0]["ruleset"]["gimmick"] == "mega_only"
 
@@ -335,11 +335,18 @@ def test_pkai_v2_multi_mode_doubles_tera_illusion_and_ruleset_header() -> None:
     doubles_req = {
         "active": [
             {
-                "moves": [{"id": "heatwave", "disabled": False}, {"id": "protect", "disabled": False}],
+                "moves": [
+                    {"id": "flamethrower", "target": "normal", "disabled": False},
+                    {"id": "heatwave", "target": "allAdjacentFoes", "disabled": False},
+                    {"id": "protect", "target": "self", "disabled": False},
+                ],
                 "canTerastallize": "Fire",
             },
             {
-                "moves": [{"id": "surf", "disabled": False}, {"id": "protect", "disabled": False}],
+                "moves": [
+                    {"id": "surf", "target": "allAdjacent", "disabled": False},
+                    {"id": "protect", "target": "self", "disabled": False},
+                ],
                 "canTerastallize": "Water",
             },
         ],

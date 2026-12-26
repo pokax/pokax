@@ -12,9 +12,8 @@ use rayon::prelude::*;
 use crate::dex::Dex;
 use crate::encode::{encode_tracker, EncodedObs};
 use crate::tracker::Tracker;
-use pkai::{
-    encode_singles_battle_action, order_to_preview_index, read_events_file, PkAIAction, PkAIEvent,
-};
+use pkai::codec::singles_63;
+use pkai::{read_events_file, GimmickRule, PkAIAction, PkAIEvent};
 
 /// Decoded single-viewer trajectory replayed purely in Rust from a `.pkai.jsonl(.zst|.gz)` file.
 #[derive(Clone, Debug)]
@@ -28,12 +27,15 @@ pub struct ReplaySample {
     pub chosen_actions: Vec<i32>,
 }
 
-fn action_to_index(action: &PkAIAction) -> i32 {
+fn action_to_index(action: &PkAIAction, rule: GimmickRule) -> i32 {
     match action {
-        PkAIAction::TeamSelect { order } => order_to_preview_index(order)
-            .map(|x| x as i32)
-            .unwrap_or(-1),
-        other => encode_singles_battle_action(other)
+        PkAIAction::TeamSelect { order } => {
+            let raw: Vec<u8> = order.iter().map(|m| m.as_u8()).collect();
+            singles_63::order_to_preview_index(&raw)
+                .map(|x| x as i32)
+                .unwrap_or(-1)
+        }
+        other => singles_63::encode_battle_action(other, rule)
             .map(|x| x as i32)
             .unwrap_or(-1),
     }
@@ -50,9 +52,9 @@ pub fn replay_events_to_samples(events: &[PkAIEvent], viewer_side: u8, dex: &Dex
 
     for ev in events {
         if let PkAIEvent::Choice { actor, action } = ev {
-            if *actor == viewer_side && awaiting_choice {
+            if actor.as_u8() == viewer_side && awaiting_choice {
                 if let Some(last) = chosen_actions.last_mut() {
-                    *last = action_to_index(action);
+                    *last = action_to_index(action, tracker.ruleset.gimmick);
                 }
                 awaiting_choice = false;
             }
@@ -60,9 +62,10 @@ pub fn replay_events_to_samples(events: &[PkAIEvent], viewer_side: u8, dex: &Dex
         }
         let cand = tracker.update(ev, dex);
         if let PkAIEvent::EndBattle { winner: w, .. } = ev {
-            winner = *w;
+            winner = w.map(|s| s.as_u8());
         }
-        if matches!(ev, PkAIEvent::Request { actor, .. } if *actor == viewer_side) && cand.can_act()
+        if matches!(ev, PkAIEvent::Request { actor, .. } if actor.as_u8() == viewer_side)
+            && cand.can_act()
         {
             decision_obs.push(encode_tracker(&tracker, dex));
             chosen_actions.push(-1);
@@ -84,11 +87,11 @@ pub fn load_replay_files_parallel(
     paths: &[String],
     viewer_side: u8,
     dex: &Dex,
-) -> Result<Vec<ReplaySample>, String> {
+) -> std::result::Result<Vec<ReplaySample>, String> {
     paths
         .par_iter()
         .map(|p| {
-            let events = read_events_file(Path::new(p))?;
+            let events = read_events_file(Path::new(p)).map_err(|e| e.to_string())?;
             Ok(replay_events_to_samples(&events, viewer_side, dex))
         })
         .collect()

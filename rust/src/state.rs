@@ -1,7 +1,7 @@
 //! Core battle state structures (native support for both 1-slot Singles and future 2-slot Doubles).
 
 use crate::dex::{Dex, MoveData, NatureData, TeamSet, TypeId};
-use crate::pkai::{Phase, PreviewMon};
+use crate::pkai::{Gender, MonId, Phase, PreviewMon};
 use crate::rng::Rng;
 use crate::ruleset::{PpRuleset, RulesetConfig, StatSystem};
 
@@ -480,44 +480,24 @@ impl PokemonState {
 
     pub fn to_preview_mon(&self, dex: &Dex, full_info: bool) -> PreviewMon {
         let sp = &dex.species[self.base_species_idx];
+        let mid = MonId::new(self.mon_id).unwrap_or_default();
+        let gender = Gender::parse(&self.gender).unwrap_or(Gender::Genderless);
+        let mut pm = PreviewMon::public(mid, sp.id.clone(), self.level, gender);
         if full_info {
-            PreviewMon {
-                mon_id: self.mon_id,
-                species: sp.id.clone(),
-                level: self.level,
-                gender: self.gender.clone(),
-                ability: self.base_ability_idx.map(|i| dex.abilities[i].id.clone()),
-                item: self.item_idx.map(|i| dex.items[i].id.clone()),
-                nature: Some(self.nature_id.clone()),
-                sp: Some(self.sp),
-                evs: None,
-                ivs: None,
-                tera_type: None,
-                stats: Some(self.stats),
-                moves: Some(
-                    self.moves
-                        .iter()
-                        .map(|ms| dex.moves[ms.move_idx].id.clone())
-                        .collect(),
-                ),
-            }
-        } else {
-            PreviewMon {
-                mon_id: self.mon_id,
-                species: sp.id.clone(),
-                level: self.level,
-                gender: self.gender.clone(),
-                ability: None,
-                item: None,
-                nature: None,
-                sp: None,
-                evs: None,
-                ivs: None,
-                tera_type: None,
-                stats: None,
-                moves: None,
-            }
+            pm.ability = self.base_ability_idx.map(|i| dex.abilities[i].id.clone());
+            pm.item = self.item_idx.map(|i| dex.items[i].id.clone());
+            pm.nature = Some(self.nature_id.clone());
+            pm.sp = Some(self.sp);
+            pm.stats = Some(self.stats);
+            pm.moves = Some(
+                self.moves
+                    .iter()
+                    .map(|ms| dex.moves[ms.move_idx].id.clone())
+                    .collect(),
+            );
+            pm.move_max_pp = Some(self.moves.iter().map(|ms| ms.max_pp).collect());
         }
+        pm
     }
 }
 
@@ -543,7 +523,7 @@ pub fn compute_stats(
             } else {
                 out[0] = match system {
                     StatSystem::ChampionsSp => (b + ev + 75) as u16,
-                    StatSystem::MainlineEvIv => {
+                    StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
                         (((2 * b + iv + (ev / 4) + 100) * lv) / 100 + 10) as u16
                     }
                 };
@@ -551,7 +531,9 @@ pub fn compute_stats(
         } else {
             let mut st = match system {
                 StatSystem::ChampionsSp => b + ev + 20,
-                StatSystem::MainlineEvIv => ((2 * b + iv + (ev / 4)) * lv) / 100 + 5,
+                StatSystem::MainlineEvIv | StatSystem::LegacyDv => {
+                    ((2 * b + iv + (ev / 4)) * lv) / 100 + 5
+                }
             };
             if nature.plus == Some(i) {
                 st = ((st * 110) & 0xFFFF) / 100;

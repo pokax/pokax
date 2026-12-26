@@ -3,7 +3,7 @@
 [![CI](https://github.com/pokax/pokax/actions/workflows/ci.yml/badge.svg)](https://github.com/pokax/pokax/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkAI v2.0`](https://github.com/pokax/pkai)** multi-mode canonical event/action protocol, a **Mahjax-style** modular Python/JAX architecture, and a **live local Pokémon Showdown WebSocket bridge**.
+Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkAI v3.0`](https://crates.io/crates/pkai)** strongly-typed multi-mode canonical event/action protocol, a **Mahjax-style** modular Python/JAX architecture, and a **live local Pokémon Showdown WebSocket bridge**.
 
 ## Highlights
 
@@ -19,7 +19,7 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkA
     - **Abilities**: `196 / 236` supported (83.1%)
   - Verified **600+ / 600+** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all 304 eligible Reg M-D species, 427 moves, 178 items, and 196 abilities) with **100.0% legal action mask parity**, **100.0% PRNG seed / HP / status / boost / faint / winner parity**, and **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`).
   - Rayon-parallel `Singles63VecEnv` (~64,000 env-steps/s at `B=128` on CPU) outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`global[44]`, `pokemon_entities[2,6,49]`, `move_entities[2,6,4,12]`, `move_physics[4,12]`, `event_history[32,10]`, `preview_mask[120]`, `battle_mask[16]`).
-- **`PkAI v2.0` Standalone Pure-Rust Protocol Submodule (`crates/pkai` → `pokax/pkai`)** (inspired by `equim-chan/mortal` + AlphaStar):
+- **`PkAI v3.0` Standalone Pure-Rust Protocol Crate (`crates/pkai` → [`pokax/pkai`](https://github.com/pokax/pkai) / [`crates.io/crates/pkai`](https://crates.io/crates/pkai))** (inspired by `equim-chan/mortal` + AlphaStar):
   - Zero-simulator-dependency Rust crate (`serde`, `serde_json`, `zstd`, `flate2` only) mounted as Git submodule at `crates/pkai` — supports Singles, Doubles (`active_slots=2`, joint actions), Champions Mega / Mega-Z, SV Terastallization, Revival Blessing (`Revive`), Transform (`MoveSetChange`), Illusion `|replace|`, and strict viewer isolation (`p1`, `p2`, `spectator`, `omniscient`).
   - Native Rust Zstd/Gzip `.pkai.jsonl.zst` writer & Rayon-parallel `ReplayLoader` pairing every actionable `Request` with its recorded `Choice` for Behavioral Cloning / Offline RL.
   - Native Rust `ShowdownAdapter` + `Tracker` maintaining stable `mon_id ∈ {0..5}` identity invariant to Showdown's swap-on-switch party mutations.

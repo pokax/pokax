@@ -1,13 +1,13 @@
 //! Core 6-choose-3 Singles (and future 6-choose-4 Doubles-ready) battle engine.
 //!
 //! Cleanly layered into focused submodules:
-//! - [`turn`]: phase resolution, turn queue, speed/priority sorting, event-loop updates
-//! - [`switch`]: switching, entry hazards, switch-in/out abilities, Mega Evolution, weather/terrain
-//! - [`moves`]: move execution pipeline, status checks, accuracy, immunities, hits, recoil, pivots
-//! - [`status_moves`]: non-targeted and targeted status move handlers
-//! - [`damage`]: damage calculation, type effectiveness, hit triggers, secondaries, boosts, status
-//! - [`items`]: berries, herbs, terrain seeds, and reactive item triggers
-//! - [`residual`]: end-of-turn residual phase in exact Pokémon Showdown priority order
+//! - `turn`: phase resolution, turn queue, speed/priority sorting, event-loop updates
+//! - `switch`: switching, entry hazards, switch-in/out abilities, Mega Evolution, weather/terrain
+//! - `moves`: move execution pipeline, status checks, accuracy, immunities, hits, recoil, pivots
+//! - `status_moves`: non-targeted and targeted status move handlers
+//! - `damage`: damage calculation, type effectiveness, hit triggers, secondaries, boosts, status
+//! - `items`: berries, herbs, terrain seeds, and reactive item triggers
+//! - `residual`: end-of-turn residual phase in exact Pokémon Showdown priority order
 
 mod damage;
 mod items;
@@ -988,9 +988,8 @@ mod tests {
 
     #[test]
     fn headless_mode_matches_full_mode_bit_exact() {
-        let dex_json =
-            std::fs::read_to_string("pokax/data/formats/gen9championsbssregmd.json").unwrap();
-        let dex = Arc::new(Dex::from_json(&dex_json).unwrap());
+        let dex_json = include_str!("../../tests/fixtures/mini_regmd_dex.json");
+        let dex = Arc::new(Dex::from_json(dex_json).unwrap());
         let team_a = "Charizard @ Charizardite Y\nAbility: Blaze\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Flamethrower\n- Air Slash\n- Protect\n- Roost\n\nHeatran @ Leftovers\nAbility: Flash Fire\nLevel: 50\nEVs: 32 HP / 32 SpA / 2 SpD\nModest Nature\n- Flamethrower\n- Flash Cannon\n- Earth Power\n- Stealth Rock\n\nScizor @ Choice Band\nAbility: Technician\nLevel: 50\nEVs: 32 HP / 32 Atk / 2 Def\nAdamant Nature\n- Bullet Punch\n- Iron Head\n- Close Combat\n- Knock Off\n";
         let team_b = "Garchomp @ Focus Sash\nAbility: Rough Skin\nLevel: 50\nEVs: 2 HP / 32 Atk / 32 Spe\nJolly Nature\n- Earthquake\n- Dragon Claw\n- Rock Slide\n- Swords Dance\n\nGholdengo @ Life Orb\nAbility: Good as Gold\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Shadow Ball\n- Make It Rain\n- Nasty Plot\n- Recover\n\nLatios @ Choice Specs\nAbility: Levitate\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Psychic\n- Ice Beam\n- Thunderbolt\n- Surf\n";
         let cfg = RulesetConfig::champions_singles_reg_md(false);

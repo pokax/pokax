@@ -1,0 +1,1532 @@
+{
+  "format": {
+    "id": "gen9championsbssregmd",
+    "name": "[Gen 9 Champions] BSS Reg M-D",
+    "mod": "champions",
+    "gen": 9,
+    "gameType": "singles",
+    "rules": [
+      {
+        "rule": "flatrules",
+        "source": null
+      },
+      {
+        "rule": "obtainable",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "obtainablemoves",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "obtainableabilities",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "obtainableformes",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "evlimit",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "obtainablemisc",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "-unreleased",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "-tag:unobtainable",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "-nonexistent",
+        "source": "Obtainable"
+      },
+      {
+        "rule": "teampreview",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "speciesclause",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "nicknameclause",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "itemclause",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "adjustlevel",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "pickedteamsize",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "minteamsize",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "cancelmod",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "-tag:mythical",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "-tag:restrictedlegendary",
+        "source": "Flat Rules"
+      },
+      {
+        "rule": "vgctimer",
+        "source": null
+      },
+      {
+        "rule": "timerstarting",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "timergrace",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "timeraddperturn",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "timermaxperturn",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "timermaxfirstturn",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "timeoutautochoose",
+        "source": "VGC Timer"
+      },
+      {
+        "rule": "dctimerbank",
+        "source": "VGC Timer"
+      }
+    ],
+    "valueRules": {
+      "evlimit": "Auto",
+      "itemclause": "1",
+      "adjustlevel": "50",
+      "pickedteamsize": "Auto",
+      "minteamsize": "6",
+      "timerstarting": "420",
+      "timergrace": "90",
+      "timeraddperturn": "0",
+      "timermaxperturn": "55",
+      "timermaxfirstturn": "90"
+    },
+    "pickedTeamSize": 3,
+    "evLimit": 66,
+    "adjustLevel": 50,
+    "maxTeamSize": 6,
+    "minTeamSize": 6,
+    "showdownCommit": "54ec6f0868122a11932f820f89494ad6acb0f733"
+  },
+  "species": [
+    {
+      "id": "charizard",
+      "name": "Charizard",
+      "baseSpecies": "Charizard",
+      "forme": "",
+      "types": [
+        "Fire",
+        "Flying"
+      ],
+      "baseStats": {
+        "hp": 78,
+        "atk": 84,
+        "def": 78,
+        "spa": 109,
+        "spd": 85,
+        "spe": 100
+      },
+      "abilities": {
+        "0": "Blaze",
+        "H": "Solar Power"
+      },
+      "weightkg": 90.5,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "",
+      "otherFormes": [
+        "Charizard-Mega-X",
+        "Charizard-Mega-Y"
+      ],
+      "changesFrom": null,
+      "tags": []
+    },
+    {
+      "id": "charizardmegay",
+      "name": "Charizard-Mega-Y",
+      "baseSpecies": "Charizard",
+      "forme": "Mega-Y",
+      "types": [
+        "Fire",
+        "Flying"
+      ],
+      "baseStats": {
+        "hp": 78,
+        "atk": 104,
+        "def": 78,
+        "spa": 159,
+        "spd": 115,
+        "spe": 100
+      },
+      "abilities": {
+        "0": "Drought"
+      },
+      "weightkg": 100.5,
+      "battleOnly": "Charizard",
+      "requiredItem": "Charizardite Y",
+      "requiredItems": [
+        "Charizardite Y"
+      ],
+      "isMega": true,
+      "gender": "",
+      "otherFormes": [],
+      "changesFrom": "Charizard",
+      "tags": []
+    },
+    {
+      "id": "scizor",
+      "name": "Scizor",
+      "baseSpecies": "Scizor",
+      "forme": "",
+      "types": [
+        "Bug",
+        "Steel"
+      ],
+      "baseStats": {
+        "hp": 70,
+        "atk": 130,
+        "def": 100,
+        "spa": 55,
+        "spd": 80,
+        "spe": 65
+      },
+      "abilities": {
+        "0": "Swarm",
+        "1": "Technician",
+        "H": "Light Metal"
+      },
+      "weightkg": 118,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "",
+      "otherFormes": [
+        "Scizor-Mega"
+      ],
+      "changesFrom": null,
+      "tags": []
+    },
+    {
+      "id": "latios",
+      "name": "Latios",
+      "baseSpecies": "Latios",
+      "forme": "",
+      "types": [
+        "Dragon",
+        "Psychic"
+      ],
+      "baseStats": {
+        "hp": 80,
+        "atk": 90,
+        "def": 80,
+        "spa": 130,
+        "spd": 110,
+        "spe": 110
+      },
+      "abilities": {
+        "0": "Levitate"
+      },
+      "weightkg": 60,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "M",
+      "otherFormes": [
+        "Latios-Mega"
+      ],
+      "changesFrom": null,
+      "tags": [
+        "Sub-Legendary"
+      ]
+    },
+    {
+      "id": "garchomp",
+      "name": "Garchomp",
+      "baseSpecies": "Garchomp",
+      "forme": "",
+      "types": [
+        "Dragon",
+        "Ground"
+      ],
+      "baseStats": {
+        "hp": 108,
+        "atk": 130,
+        "def": 95,
+        "spa": 80,
+        "spd": 85,
+        "spe": 102
+      },
+      "abilities": {
+        "0": "Sand Veil",
+        "H": "Rough Skin"
+      },
+      "weightkg": 95,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "",
+      "otherFormes": [
+        "Garchomp-Mega",
+        "Garchomp-Mega-Z"
+      ],
+      "changesFrom": null,
+      "tags": []
+    },
+    {
+      "id": "heatran",
+      "name": "Heatran",
+      "baseSpecies": "Heatran",
+      "forme": "",
+      "types": [
+        "Fire",
+        "Steel"
+      ],
+      "baseStats": {
+        "hp": 91,
+        "atk": 90,
+        "def": 106,
+        "spa": 130,
+        "spd": 106,
+        "spe": 77
+      },
+      "abilities": {
+        "0": "Flash Fire",
+        "H": "Flame Body"
+      },
+      "weightkg": 430,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "",
+      "otherFormes": [
+        "Heatran-Mega"
+      ],
+      "changesFrom": null,
+      "tags": [
+        "Sub-Legendary"
+      ]
+    },
+    {
+      "id": "gholdengo",
+      "name": "Gholdengo",
+      "baseSpecies": "Gholdengo",
+      "forme": "",
+      "types": [
+        "Steel",
+        "Ghost"
+      ],
+      "baseStats": {
+        "hp": 87,
+        "atk": 60,
+        "def": 95,
+        "spa": 133,
+        "spd": 91,
+        "spe": 84
+      },
+      "abilities": {
+        "0": "Good as Gold"
+      },
+      "weightkg": 30,
+      "battleOnly": null,
+      "requiredItem": null,
+      "requiredItems": null,
+      "isMega": false,
+      "gender": "N",
+      "otherFormes": [],
+      "changesFrom": null,
+      "tags": []
+    }
+  ],
+  "moves": [
+    {
+      "name": "Air Slash",
+      "id": "airslash",
+      "fullname": "move: Air Slash",
+      "effectType": "Move",
+      "exists": true,
+      "num": 403,
+      "gen": 4,
+      "type": "Flying",
+      "target": "any",
+      "basePower": 75,
+      "accuracy": 95,
+      "critRatio": 1,
+      "baseMoveType": "Flying",
+      "secondary": {
+        "chance": 30,
+        "volatileStatus": "flinch"
+      },
+      "secondaries": [
+        {
+          "chance": 30,
+          "volatileStatus": "flinch"
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 15,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "distance": 1,
+        "metronome": 1,
+        "slicing": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 140
+      },
+      "contestType": "Cool",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Bullet Punch",
+      "id": "bulletpunch",
+      "fullname": "move: Bullet Punch",
+      "effectType": "Move",
+      "exists": true,
+      "num": 418,
+      "gen": 4,
+      "type": "Steel",
+      "target": "normal",
+      "basePower": 40,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Steel",
+      "priority": 1,
+      "category": "Physical",
+      "pp": 20,
+      "flags": {
+        "contact": 1,
+        "protect": 1,
+        "mirror": 1,
+        "punch": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 90
+      },
+      "zMove": {
+        "basePower": 100
+      },
+      "contestType": "Tough",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Close Combat",
+      "id": "closecombat",
+      "fullname": "move: Close Combat",
+      "effectType": "Move",
+      "exists": true,
+      "num": 370,
+      "gen": 4,
+      "type": "Fighting",
+      "target": "normal",
+      "basePower": 120,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Fighting",
+      "priority": 0,
+      "category": "Physical",
+      "pp": 5,
+      "flags": {
+        "contact": 1,
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 95
+      },
+      "zMove": {
+        "basePower": 190
+      },
+      "self": {
+        "boosts": {
+          "def": -1,
+          "spd": -1
+        }
+      },
+      "contestType": "Tough",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Dragon Claw",
+      "id": "dragonclaw",
+      "fullname": "move: Dragon Claw",
+      "effectType": "Move",
+      "exists": true,
+      "num": 337,
+      "gen": 3,
+      "type": "Dragon",
+      "target": "normal",
+      "basePower": 80,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Dragon",
+      "priority": 0,
+      "category": "Physical",
+      "pp": 15,
+      "flags": {
+        "contact": 1,
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1,
+        "slicing": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 160
+      },
+      "contestType": "Cool",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Earth Power",
+      "id": "earthpower",
+      "fullname": "move: Earth Power",
+      "effectType": "Move",
+      "exists": true,
+      "num": 414,
+      "gen": 4,
+      "type": "Ground",
+      "target": "normal",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Ground",
+      "secondary": {
+        "chance": 10,
+        "boosts": {
+          "spd": -1
+        }
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "boosts": {
+            "spd": -1
+          }
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "nonsky": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Earthquake",
+      "id": "earthquake",
+      "fullname": "move: Earthquake",
+      "effectType": "Move",
+      "exists": true,
+      "num": 89,
+      "gen": 1,
+      "type": "Ground",
+      "target": "allAdjacent",
+      "basePower": 100,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Ground",
+      "priority": 0,
+      "category": "Physical",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "nonsky": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 180
+      },
+      "contestType": "Tough",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Flamethrower",
+      "id": "flamethrower",
+      "fullname": "move: Flamethrower",
+      "effectType": "Move",
+      "exists": true,
+      "num": 53,
+      "gen": 1,
+      "type": "Fire",
+      "target": "normal",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Fire",
+      "secondary": {
+        "chance": 10,
+        "status": "brn"
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "status": "brn"
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 15,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Flash Cannon",
+      "id": "flashcannon",
+      "fullname": "move: Flash Cannon",
+      "effectType": "Move",
+      "exists": true,
+      "num": 430,
+      "gen": 4,
+      "type": "Steel",
+      "target": "normal",
+      "basePower": 80,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Steel",
+      "secondary": {
+        "chance": 10,
+        "boosts": {
+          "spd": -1
+        }
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "boosts": {
+            "spd": -1
+          }
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 160
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Ice Beam",
+      "id": "icebeam",
+      "fullname": "move: Ice Beam",
+      "effectType": "Move",
+      "exists": true,
+      "num": 58,
+      "gen": 1,
+      "type": "Ice",
+      "target": "normal",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Ice",
+      "secondary": {
+        "chance": 10,
+        "status": "frz"
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "status": "frz"
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Iron Head",
+      "id": "ironhead",
+      "fullname": "move: Iron Head",
+      "effectType": "Move",
+      "exists": true,
+      "num": 442,
+      "gen": 4,
+      "type": "Steel",
+      "target": "normal",
+      "basePower": 80,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Steel",
+      "secondary": {
+        "chance": 20,
+        "volatileStatus": "flinch"
+      },
+      "secondaries": [
+        {
+          "chance": 20,
+          "volatileStatus": "flinch"
+        }
+      ],
+      "priority": 0,
+      "category": "Physical",
+      "pp": 15,
+      "flags": {
+        "contact": 1,
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 160
+      },
+      "contestType": "Tough",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Knock Off",
+      "id": "knockoff",
+      "fullname": "move: Knock Off",
+      "effectType": "Move",
+      "exists": true,
+      "num": 282,
+      "gen": 3,
+      "type": "Dark",
+      "target": "normal",
+      "basePower": 65,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Dark",
+      "priority": 0,
+      "category": "Physical",
+      "pp": 20,
+      "flags": {
+        "contact": 1,
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 120
+      },
+      "zMove": {
+        "basePower": 120
+      },
+      "contestType": "Clever",
+      "callbacks": [
+        "onAfterHit",
+        "onBasePower"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Make It Rain",
+      "id": "makeitrain",
+      "fullname": "move: Make It Rain",
+      "effectType": "Move",
+      "exists": true,
+      "num": 874,
+      "gen": 9,
+      "type": "Steel",
+      "target": "allAdjacentFoes",
+      "basePower": 120,
+      "accuracy": 95,
+      "critRatio": 1,
+      "baseMoveType": "Steel",
+      "priority": 0,
+      "category": "Special",
+      "pp": 5,
+      "flags": {
+        "protect": 1,
+        "mirror": 1
+      },
+      "maxMove": {
+        "basePower": 140
+      },
+      "zMove": {
+        "basePower": 190
+      },
+      "self": {
+        "boosts": {
+          "spa": -2
+        }
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Nasty Plot",
+      "id": "nastyplot",
+      "fullname": "move: Nasty Plot",
+      "effectType": "Move",
+      "exists": true,
+      "num": 417,
+      "gen": 4,
+      "type": "Dark",
+      "target": "self",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Dark",
+      "priority": 0,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 20,
+      "flags": {
+        "snatch": 1,
+        "metronome": 1
+      },
+      "boosts": {
+        "spa": 2
+      },
+      "zMove": {
+        "effect": "clearnegativeboost"
+      },
+      "contestType": "Clever",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Protect",
+      "id": "protect",
+      "fullname": "move: Protect",
+      "effectType": "Move",
+      "exists": true,
+      "num": 182,
+      "gen": 2,
+      "type": "Normal",
+      "target": "self",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Normal",
+      "priority": 4,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 5,
+      "flags": {
+        "noassist": 1,
+        "failcopycat": 1
+      },
+      "volatileStatus": "protect",
+      "stallingMove": true,
+      "condition": {
+        "duration": 1,
+        "onTryHitPriority": 3
+      },
+      "zMove": {
+        "effect": "clearnegativeboost"
+      },
+      "contestType": "Cute",
+      "callbacks": [
+        "condition.onStart",
+        "condition.onTryHit",
+        "onHit",
+        "onPrepareHit"
+      ],
+      "coreRef": true
+    },
+    {
+      "name": "Psychic",
+      "id": "psychic",
+      "fullname": "move: Psychic",
+      "effectType": "Move",
+      "exists": true,
+      "num": 94,
+      "gen": 1,
+      "type": "Psychic",
+      "target": "normal",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Psychic",
+      "secondary": {
+        "chance": 10,
+        "boosts": {
+          "spd": -1
+        }
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "boosts": {
+            "spd": -1
+          }
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Clever",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Recover",
+      "id": "recover",
+      "fullname": "move: Recover",
+      "effectType": "Move",
+      "exists": true,
+      "num": 105,
+      "gen": 1,
+      "type": "Normal",
+      "target": "self",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Normal",
+      "priority": 0,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 5,
+      "flags": {
+        "snatch": 1,
+        "heal": 1,
+        "metronome": 1
+      },
+      "heal": [
+        1,
+        2
+      ],
+      "zMove": {
+        "effect": "clearnegativeboost"
+      },
+      "contestType": "Clever",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Rock Slide",
+      "id": "rockslide",
+      "fullname": "move: Rock Slide",
+      "effectType": "Move",
+      "exists": true,
+      "num": 157,
+      "gen": 1,
+      "type": "Rock",
+      "target": "allAdjacentFoes",
+      "basePower": 75,
+      "accuracy": 95,
+      "critRatio": 1,
+      "baseMoveType": "Rock",
+      "secondary": {
+        "chance": 20,
+        "volatileStatus": "flinch"
+      },
+      "secondaries": [
+        {
+          "chance": 20,
+          "volatileStatus": "flinch"
+        }
+      ],
+      "priority": 0,
+      "category": "Physical",
+      "pp": 10,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 140
+      },
+      "contestType": "Tough",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Roost",
+      "id": "roost",
+      "fullname": "move: Roost",
+      "effectType": "Move",
+      "exists": true,
+      "num": 355,
+      "gen": 4,
+      "type": "Flying",
+      "target": "self",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Flying",
+      "priority": 0,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 5,
+      "flags": {
+        "snatch": 1,
+        "heal": 1,
+        "metronome": 1
+      },
+      "heal": [
+        1,
+        2
+      ],
+      "self": {
+        "volatileStatus": "roost"
+      },
+      "condition": {
+        "duration": 1,
+        "onResidualOrder": 25,
+        "onTypePriority": -1
+      },
+      "zMove": {
+        "effect": "clearnegativeboost"
+      },
+      "contestType": "Clever",
+      "callbacks": [
+        "condition.onStart",
+        "condition.onType"
+      ],
+      "coreRef": true
+    },
+    {
+      "name": "Shadow Ball",
+      "id": "shadowball",
+      "fullname": "move: Shadow Ball",
+      "effectType": "Move",
+      "exists": true,
+      "num": 247,
+      "gen": 2,
+      "type": "Ghost",
+      "target": "normal",
+      "basePower": 80,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Ghost",
+      "secondary": {
+        "chance": 20,
+        "boosts": {
+          "spd": -1
+        }
+      },
+      "secondaries": [
+        {
+          "chance": 20,
+          "boosts": {
+            "spd": -1
+          }
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 15,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1,
+        "bullet": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 160
+      },
+      "contestType": "Clever",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Stealth Rock",
+      "id": "stealthrock",
+      "fullname": "move: Stealth Rock",
+      "effectType": "Move",
+      "exists": true,
+      "num": 446,
+      "gen": 4,
+      "type": "Rock",
+      "target": "foeSide",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Rock",
+      "priority": 0,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 20,
+      "flags": {
+        "reflectable": 1,
+        "metronome": 1,
+        "mustpressure": 1
+      },
+      "sideCondition": "stealthrock",
+      "condition": {},
+      "zMove": {
+        "boost": {
+          "def": 1
+        }
+      },
+      "contestType": "Cool",
+      "callbacks": [
+        "condition.onSideStart",
+        "condition.onSwitchIn"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Surf",
+      "id": "surf",
+      "fullname": "move: Surf",
+      "effectType": "Move",
+      "exists": true,
+      "num": 57,
+      "gen": 1,
+      "type": "Water",
+      "target": "allAdjacent",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Water",
+      "priority": 0,
+      "category": "Special",
+      "pp": 15,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "nonsky": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Swords Dance",
+      "id": "swordsdance",
+      "fullname": "move: Swords Dance",
+      "effectType": "Move",
+      "exists": true,
+      "num": 14,
+      "gen": 1,
+      "type": "Normal",
+      "target": "self",
+      "basePower": 0,
+      "accuracy": true,
+      "critRatio": 1,
+      "baseMoveType": "Normal",
+      "priority": 0,
+      "category": "Status",
+      "ignoreImmunity": true,
+      "pp": 20,
+      "flags": {
+        "snatch": 1,
+        "dance": 1,
+        "metronome": 1
+      },
+      "boosts": {
+        "atk": 2
+      },
+      "zMove": {
+        "effect": "clearnegativeboost"
+      },
+      "contestType": "Beautiful",
+      "callbacks": [],
+      "coreRef": false
+    },
+    {
+      "name": "Thunderbolt",
+      "id": "thunderbolt",
+      "fullname": "move: Thunderbolt",
+      "effectType": "Move",
+      "exists": true,
+      "num": 85,
+      "gen": 1,
+      "type": "Electric",
+      "target": "normal",
+      "basePower": 90,
+      "accuracy": 100,
+      "critRatio": 1,
+      "baseMoveType": "Electric",
+      "secondary": {
+        "chance": 10,
+        "status": "par"
+      },
+      "secondaries": [
+        {
+          "chance": 10,
+          "status": "par"
+        }
+      ],
+      "priority": 0,
+      "category": "Special",
+      "pp": 15,
+      "flags": {
+        "protect": 1,
+        "mirror": 1,
+        "metronome": 1
+      },
+      "maxMove": {
+        "basePower": 130
+      },
+      "zMove": {
+        "basePower": 175
+      },
+      "contestType": "Cool",
+      "callbacks": [],
+      "coreRef": false
+    }
+  ],
+  "items": [
+    {
+      "name": "Charizardite Y",
+      "id": "charizarditey",
+      "fullname": "item: Charizardite Y",
+      "effectType": "Item",
+      "exists": true,
+      "num": 678,
+      "gen": 6,
+      "fling": {
+        "basePower": 80
+      },
+      "megaStone": {
+        "Charizard": "Charizard-Mega-Y"
+      },
+      "itemUser": [
+        "Charizard"
+      ],
+      "spritenum": 586,
+      "callbacks": [
+        "onTakeItem"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Choice Band",
+      "id": "choiceband",
+      "fullname": "item: Choice Band",
+      "effectType": "Item",
+      "exists": true,
+      "num": 220,
+      "gen": 3,
+      "fling": {
+        "basePower": 10
+      },
+      "spritenum": 68,
+      "onModifyAtkPriority": 1,
+      "isChoice": true,
+      "callbacks": [
+        "onModifyAtk",
+        "onModifyMove",
+        "onStart"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Choice Specs",
+      "id": "choicespecs",
+      "fullname": "item: Choice Specs",
+      "effectType": "Item",
+      "exists": true,
+      "num": 297,
+      "gen": 4,
+      "fling": {
+        "basePower": 10
+      },
+      "spritenum": 70,
+      "onModifySpAPriority": 1,
+      "isChoice": true,
+      "callbacks": [
+        "onModifyMove",
+        "onModifySpA",
+        "onStart"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Focus Sash",
+      "id": "focussash",
+      "fullname": "item: Focus Sash",
+      "effectType": "Item",
+      "exists": true,
+      "num": 275,
+      "gen": 4,
+      "fling": {
+        "basePower": 10
+      },
+      "spritenum": 151,
+      "onDamagePriority": -40,
+      "callbacks": [
+        "onDamage"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Leftovers",
+      "id": "leftovers",
+      "fullname": "item: Leftovers",
+      "effectType": "Item",
+      "exists": true,
+      "num": 234,
+      "gen": 2,
+      "fling": {
+        "basePower": 10
+      },
+      "spritenum": 242,
+      "onResidualOrder": 5,
+      "onResidualSubOrder": 4,
+      "callbacks": [
+        "onResidual"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Life Orb",
+      "id": "lifeorb",
+      "fullname": "item: Life Orb",
+      "effectType": "Item",
+      "exists": true,
+      "num": 270,
+      "gen": 4,
+      "fling": {
+        "basePower": 30
+      },
+      "spritenum": 249,
+      "callbacks": [
+        "onAfterMoveSecondarySelf",
+        "onModifyDamage"
+      ],
+      "coreRef": false
+    }
+  ],
+  "abilities": [
+    {
+      "name": "Blaze",
+      "id": "blaze",
+      "fullname": "ability: Blaze",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 66,
+      "gen": 3,
+      "flags": {},
+      "rating": 2,
+      "onModifyAtkPriority": 5,
+      "onModifySpAPriority": 5,
+      "callbacks": [
+        "onModifyAtk",
+        "onModifySpA"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Drought",
+      "id": "drought",
+      "fullname": "ability: Drought",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 70,
+      "gen": 3,
+      "flags": {},
+      "rating": 4,
+      "callbacks": [
+        "onStart"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Flash Fire",
+      "id": "flashfire",
+      "fullname": "ability: Flash Fire",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 18,
+      "gen": 3,
+      "flags": {
+        "breakable": 1
+      },
+      "rating": 3.5,
+      "condition": {
+        "noCopy": true,
+        "onModifyAtkPriority": 5,
+        "onModifySpAPriority": 5
+      },
+      "callbacks": [
+        "condition.onEnd",
+        "condition.onModifyAtk",
+        "condition.onModifySpA",
+        "condition.onStart",
+        "onTryHit"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Good as Gold",
+      "id": "goodasgold",
+      "fullname": "ability: Good as Gold",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 283,
+      "gen": 9,
+      "flags": {
+        "breakable": 1
+      },
+      "rating": 5,
+      "callbacks": [
+        "onTryHit"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Levitate",
+      "id": "levitate",
+      "fullname": "ability: Levitate",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 26,
+      "gen": 3,
+      "flags": {
+        "breakable": 1
+      },
+      "rating": 3.5,
+      "callbacks": [],
+      "coreRef": true
+    },
+    {
+      "name": "Rough Skin",
+      "id": "roughskin",
+      "fullname": "ability: Rough Skin",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 24,
+      "gen": 3,
+      "flags": {},
+      "rating": 2.5,
+      "onDamagingHitOrder": 1,
+      "callbacks": [
+        "onDamagingHit"
+      ],
+      "coreRef": false
+    },
+    {
+      "name": "Technician",
+      "id": "technician",
+      "fullname": "ability: Technician",
+      "effectType": "Ability",
+      "exists": true,
+      "num": 101,
+      "gen": 4,
+      "flags": {},
+      "rating": 3.5,
+      "onBasePowerPriority": 30,
+      "callbacks": [
+        "onBasePower"
+      ],
+      "coreRef": false
+    }
+  ]
+}

@@ -1,8 +1,9 @@
 //! Protocol-driven Multi-Mode Information Barrier (`Tracker`).
 //! Consumes ONLY viewer-filtered `PkAI v2.0` events, supporting Singles (1 active slot),
-//! Doubles (2 active slots), Champions Mega, SV Terastallization, and Illusion (`Replace`).
+//! Doubles (2 active slots), Champions Mega, SV Terastallization, Illusion (`Replace`),
+//! dynamic types/abilities/movesets, and exact timer semantics without false expiry.
 
-use crate::dex::Dex;
+use crate::dex::{Dex, TypeId};
 use crate::pkai::{
     ActionCandidate, ItemState, Phase, PkAIAction, PkAIEvent, PreviewMon, SlotRequest,
     BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM,
@@ -34,11 +35,15 @@ pub struct TrackedMon {
     pub status_turns: u8,
     pub ability_idx: Option<usize>,
     pub ability_id: String,
+    pub base_ability_idx: Option<usize>,
+    pub base_ability_id: String,
     pub item_idx: Option<usize>,
     pub item_id: String,
     pub item_consumed: bool,
     pub tera_type: Option<String>,
     pub terastallized: bool,
+    pub types_override: Option<[TypeId; 2]>,
+    pub types_override_has_second: bool,
     pub known_stats: Option<[u16; 6]>,
     pub known_sp: Option<[u8; 6]>,
     pub moves: [TrackedMove; 4],
@@ -53,6 +58,19 @@ pub struct TrackedMon {
     pub taunt_turns: u8,
     pub leech_seed: bool,
     pub flash_fire_boost: bool,
+    pub confusion: bool,
+    pub encore: bool,
+    pub disable: bool,
+    pub throat_chop: bool,
+    pub heal_block: bool,
+    pub yawn: bool,
+    pub perish_turns: u8,
+    pub cursed: bool,
+    pub salt_cure: bool,
+    pub partially_trapped: bool,
+    pub focus_energy: bool,
+    pub glaive_rush: bool,
+    pub destiny_bond: bool,
 }
 
 impl Default for TrackedMon {
@@ -68,11 +86,15 @@ impl Default for TrackedMon {
             status_turns: 0,
             ability_idx: None,
             ability_id: String::new(),
+            base_ability_idx: None,
+            base_ability_id: String::new(),
             item_idx: None,
             item_id: String::new(),
             item_consumed: false,
             tera_type: None,
             terastallized: false,
+            types_override: None,
+            types_override_has_second: false,
             known_stats: None,
             known_sp: None,
             moves: Default::default(),
@@ -87,6 +109,19 @@ impl Default for TrackedMon {
             taunt_turns: 0,
             leech_seed: false,
             flash_fire_boost: false,
+            confusion: false,
+            encore: false,
+            disable: false,
+            throat_chop: false,
+            heal_block: false,
+            yawn: false,
+            perish_turns: 0,
+            cursed: false,
+            salt_cure: false,
+            partially_trapped: false,
+            focus_energy: false,
+            glaive_rush: false,
+            destiny_bond: false,
         }
     }
 }
@@ -100,12 +135,50 @@ impl TrackedMon {
         }
     }
 
-    pub fn record_move_used(&mut self, move_id: &str, dex: &Dex) {
+    pub fn effective_types(&self, dex: &Dex) -> ([TypeId; 2], bool) {
+        if let Some(ov) = self.types_override {
+            return (ov, self.types_override_has_second);
+        }
+        if let Some(sp_i) = self.species_idx {
+            let sp = &dex.species[sp_i];
+            return (sp.types, sp.has_second_type);
+        }
+        ([TypeId::Normal, TypeId::Normal], false)
+    }
+
+    pub fn clear_volatiles_on_switch_out(&mut self) {
+        self.is_active = false;
+        self.ability_idx = self.base_ability_idx;
+        self.ability_id = self.base_ability_id.clone();
+        self.types_override = None;
+        self.types_override_has_second = false;
+        self.boosts = [0; 7];
+        self.protect_counter = 0;
+        self.substitute = false;
+        self.taunt_turns = 0;
+        self.leech_seed = false;
+        self.flash_fire_boost = false;
+        self.confusion = false;
+        self.encore = false;
+        self.disable = false;
+        self.throat_chop = false;
+        self.heal_block = false;
+        self.yawn = false;
+        self.perish_turns = 0;
+        self.cursed = false;
+        self.salt_cure = false;
+        self.partially_trapped = false;
+        self.focus_energy = false;
+        self.glaive_rush = false;
+        self.destiny_bond = false;
+    }
+
+    pub fn record_move_used(&mut self, move_id: &str, pp_cost: u8, dex: &Dex) {
         let m_idx = dex.move_idx(move_id);
         for slot in &mut self.moves {
             if slot.move_id == move_id {
                 slot.revealed = true;
-                slot.pp = slot.pp.saturating_sub(1);
+                slot.pp = slot.pp.saturating_sub(pp_cost);
                 return;
             }
         }
@@ -120,7 +193,7 @@ impl TrackedMon {
                 slot.move_idx = m_idx;
                 slot.move_id = move_id.to_string();
                 slot.max_pp = max_pp;
-                slot.pp = max_pp.saturating_sub(1);
+                slot.pp = max_pp.saturating_sub(pp_cost);
                 slot.revealed = true;
                 return;
             }
@@ -146,6 +219,9 @@ pub struct TrackedSide {
     pub light_screen: u8,
     pub aurora_veil: u8,
     pub tailwind: u8,
+    pub safeguard: u8,
+    pub wish_turns: u8,
+    pub healing_wish: bool,
 }
 
 impl TrackedSide {
@@ -172,6 +248,7 @@ pub struct Tracker {
     pub trapped: bool,
     pub slot_requests: Vec<SlotRequest>,
     pub legal_switch_mask: u8,
+    pub legal_revive_mask: u8,
     pub weather: Weather,
     pub weather_turns: u8,
     pub terrain: Terrain,
@@ -204,6 +281,7 @@ impl Tracker {
             trapped: false,
             slot_requests: Vec::new(),
             legal_switch_mask: 0,
+            legal_revive_mask: 0,
             weather: Weather::None,
             weather_turns: 0,
             terrain: Terrain::None,
@@ -262,6 +340,8 @@ impl Tracker {
             if let Some(ab) = &pm.ability {
                 mon.ability_id = ab.clone();
                 mon.ability_idx = dex.ability_idx(ab);
+                mon.base_ability_id = ab.clone();
+                mon.base_ability_idx = mon.ability_idx;
             }
             if let Some(it) = &pm.item {
                 mon.item_id = it.clone();
@@ -301,6 +381,7 @@ impl Tracker {
             &self.preview_mask,
             &self.battle_mask,
         )
+        .with_revive_mask(self.legal_revive_mask)
     }
 
     /// Update state from one viewer-filtered `PkAIEvent` and return updated `ActionCandidate`.
@@ -342,8 +423,10 @@ impl Tracker {
                 active_slots,
                 slot_requests,
                 legal_switch_mask,
+                legal_revive_mask,
                 brought_mon_ids,
                 legal_actions,
+                own_stats,
                 ..
             } => {
                 if *actor as usize != self.viewer_side {
@@ -355,6 +438,7 @@ impl Tracker {
                 self.active_slots = *active_slots;
                 self.slot_requests = slot_requests.clone();
                 self.legal_switch_mask = *legal_switch_mask;
+                self.legal_revive_mask = *legal_revive_mask;
                 self.can_mega = slot_requests.iter().any(|s| s.can_mega);
                 self.can_tera = slot_requests.iter().any(|s| s.can_tera);
                 self.trapped = slot_requests.first().is_some_and(|s| s.trapped);
@@ -362,6 +446,11 @@ impl Tracker {
                 for &mid in brought_mon_ids {
                     if (mid as usize) < 6 {
                         self.sides[0].mons[mid as usize].brought = true;
+                    }
+                }
+                for &(mid, stats) in own_stats {
+                    if (mid as usize) < 6 {
+                        self.sides[0].mons[mid as usize].known_stats = Some(stats);
                     }
                 }
                 self.preview_mask = [false; PREVIEW_ACTION_DIM];
@@ -386,25 +475,54 @@ impl Tracker {
             }
             PkAIEvent::Turn { turn } => {
                 self.turn = *turn;
-                self.weather_turns = self.weather_turns.saturating_sub(1);
-                if self.weather_turns == 0 {
-                    self.weather = Weather::None;
-                }
-                self.terrain_turns = self.terrain_turns.saturating_sub(1);
-                if self.terrain_turns == 0 {
-                    self.terrain = Terrain::None;
-                }
-                self.trick_room = self.trick_room.saturating_sub(1);
-                self.gravity = self.gravity.saturating_sub(1);
-                for s in 0..2 {
-                    self.sides[s].reflect = self.sides[s].reflect.saturating_sub(1);
-                    self.sides[s].light_screen = self.sides[s].light_screen.saturating_sub(1);
-                    self.sides[s].aurora_veil = self.sides[s].aurora_veil.saturating_sub(1);
-                    self.sides[s].tailwind = self.sides[s].tailwind.saturating_sub(1);
-                    for sl in 0..2 {
-                        if let Some(mid) = self.sides[s].active_mon_ids[sl] {
-                            let m = &mut self.sides[s].mons[mid as usize];
-                            m.taunt_turns = m.taunt_turns.saturating_sub(1);
+                // Turn 1 starts immediately after lead switch-in (no residual has ticked yet!).
+                // On Turn > 1, tick down active timers conservatively (clamped at 1 so extended
+                // Heat Rock / Light Clay / Terrain Extender / 4-turn Taunt NEVER false-expire
+                // before an explicit expiry event arrives!).
+                if *turn > 1 {
+                    if self.weather != Weather::None && self.weather_turns > 0 {
+                        self.weather_turns = self.weather_turns.saturating_sub(1).max(1);
+                    }
+                    if self.terrain != Terrain::None && self.terrain_turns > 0 {
+                        self.terrain_turns = self.terrain_turns.saturating_sub(1).max(1);
+                    }
+                    if self.trick_room > 0 {
+                        self.trick_room = self.trick_room.saturating_sub(1).max(1);
+                    }
+                    if self.gravity > 0 {
+                        self.gravity = self.gravity.saturating_sub(1).max(1);
+                    }
+                    for s in 0..2 {
+                        if self.sides[s].reflect > 0 {
+                            self.sides[s].reflect = self.sides[s].reflect.saturating_sub(1).max(1);
+                        }
+                        if self.sides[s].light_screen > 0 {
+                            self.sides[s].light_screen =
+                                self.sides[s].light_screen.saturating_sub(1).max(1);
+                        }
+                        if self.sides[s].aurora_veil > 0 {
+                            self.sides[s].aurora_veil =
+                                self.sides[s].aurora_veil.saturating_sub(1).max(1);
+                        }
+                        if self.sides[s].tailwind > 0 {
+                            self.sides[s].tailwind =
+                                self.sides[s].tailwind.saturating_sub(1).max(1);
+                        }
+                        if self.sides[s].safeguard > 0 {
+                            self.sides[s].safeguard =
+                                self.sides[s].safeguard.saturating_sub(1).max(1);
+                        }
+                        // Wish ticks 2 -> 1 at turn start; 1 -> 0 arrives via explicit SlotCondition("wish", false)
+                        if self.sides[s].wish_turns > 1 {
+                            self.sides[s].wish_turns -= 1;
+                        }
+                        for sl in 0..2 {
+                            if let Some(mid) = self.sides[s].active_mon_ids[sl] {
+                                let m = &mut self.sides[s].mons[mid as usize];
+                                if m.taunt_turns > 0 {
+                                    m.taunt_turns = m.taunt_turns.saturating_sub(1).max(1);
+                                }
+                            }
                         }
                     }
                 }
@@ -421,16 +539,16 @@ impl Tracker {
                 ..
             } => {
                 let rs = self.rel_side(*side);
+                let opp_rs = 1 - rs;
                 let sl = (*slot as usize).min(1);
                 if let Some(prev) = self.sides[rs].active_mon_ids[sl] {
-                    let pm = &mut self.sides[rs].mons[prev as usize];
-                    pm.is_active = false;
-                    pm.boosts = [0; 7];
-                    pm.protect_counter = 0;
-                    pm.substitute = false;
-                    pm.taunt_turns = 0;
-                    pm.leech_seed = false;
-                    pm.flash_fire_boost = false;
+                    if prev != *mon_id {
+                        self.sides[rs].mons[prev as usize].clear_volatiles_on_switch_out();
+                        // Switching out releases partially trapped opposing active mon
+                        if let Some(opp_mid) = self.sides[opp_rs].active_mon_ids[0] {
+                            self.sides[opp_rs].mons[opp_mid as usize].partially_trapped = false;
+                        }
+                    }
                 }
                 self.sides[rs].set_active(sl, Some(*mon_id));
                 let (hp_f, st_f) = {
@@ -505,12 +623,16 @@ impl Tracker {
                 mon.is_mega = true;
                 mon.species_id = new_species.clone();
                 mon.species_idx = dex.species_idx(new_species);
+                mon.types_override = None;
+                mon.types_override_has_second = false;
                 mon.item_id = item.clone();
                 mon.item_idx = dex.item_idx(item);
                 if let Some(sp_i) = mon.species_idx {
                     if let Some(ab) = dex.species[sp_i].abilities.first() {
                         mon.ability_id = ab.clone();
                         mon.ability_idx = dex.ability_idx(ab);
+                        mon.base_ability_id = ab.clone();
+                        mon.base_ability_idx = mon.ability_idx;
                     }
                 }
                 self.push_event_token([3.0, rs as f32, *mon_id as f32 / 5.0, 1.0, 0.0, self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0]);
@@ -538,17 +660,65 @@ impl Tracker {
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
                 mon.species_id = new_species.clone();
                 mon.species_idx = dex.species_idx(new_species);
+                mon.types_override = None;
+                mon.types_override_has_second = false;
+            }
+            PkAIEvent::TypeChange {
+                side,
+                mon_id,
+                types,
+                ..
+            } => {
+                let rs = self.rel_side(*side);
+                let mon = &mut self.sides[rs].mons[*mon_id as usize];
+                if let Some(first) = types.first() {
+                    let t0 = TypeId::from_name(first);
+                    if let Some(second) = types.get(1) {
+                        mon.types_override = Some([t0, TypeId::from_name(second)]);
+                        mon.types_override_has_second = true;
+                    } else {
+                        mon.types_override = Some([t0, t0]);
+                        mon.types_override_has_second = false;
+                    }
+                }
             }
             PkAIEvent::AbilityChange {
                 side,
                 mon_id,
                 ability,
+                old_ability,
                 ..
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
+                if mon.base_ability_id.is_empty() {
+                    if let Some(old) = old_ability {
+                        mon.base_ability_id = old.clone();
+                        mon.base_ability_idx = dex.ability_idx(old);
+                    }
+                }
                 mon.ability_id = ability.clone();
                 mon.ability_idx = dex.ability_idx(ability);
+            }
+            PkAIEvent::MoveSetChange {
+                side,
+                mon_id,
+                moves,
+                ..
+            } => {
+                let rs = self.rel_side(*side);
+                let mon = &mut self.sides[rs].mons[*mon_id as usize];
+                mon.moves = Default::default();
+                for (j, (mid, pp)) in moves.iter().take(4).enumerate() {
+                    let midx = dex.move_idx(mid);
+                    mon.moves[j] = TrackedMove {
+                        move_idx: midx,
+                        move_id: mid.clone(),
+                        pp: *pp,
+                        max_pp: (*pp).max(5),
+                        revealed: true,
+                    };
+                }
             }
             PkAIEvent::Move {
                 side,
@@ -559,9 +729,34 @@ impl Tracker {
                 ..
             } => {
                 let rs = self.rel_side(*side);
+                let opp_rs = 1 - rs;
+                let opp_pressure = self.sides[opp_rs]
+                    .active_mon_ids[0]
+                    .is_some_and(|oid| {
+                        let om = &self.sides[opp_rs].mons[oid as usize];
+                        !om.fainted && om.ability_id == "pressure"
+                    });
+                let pressure_applies = opp_pressure
+                    && dex.move_idx(move_id).is_some_and(|idx| {
+                        let t = dex.moves[idx].target.as_str();
+                        t != "self" && t != "allySide" && t != "foeSide"
+                    });
+                let pp_cost = if pressure_applies { 2 } else { 1 };
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
-                mon.record_move_used(move_id, dex);
-                if move_id == "protect" || move_id == "detect" || move_id == "spikyshield" {
+                mon.glaive_rush = false;
+                if move_id != "destinybond" {
+                    mon.destiny_bond = false;
+                }
+                mon.record_move_used(move_id, pp_cost, dex);
+                if matches!(
+                    move_id.as_str(),
+                    "protect"
+                        | "detect"
+                        | "spikyshield"
+                        | "kingsshield"
+                        | "banefulbunker"
+                        | "endure"
+                ) {
                     if !failed {
                         mon.protect_counter = mon.protect_counter.saturating_add(1);
                     } else {
@@ -570,7 +765,10 @@ impl Tracker {
                 } else {
                     mon.protect_counter = 0;
                 }
-                let midx = dex.move_idx(move_id).map(|i| dex.moves[i].idx as f32 / 600.0).unwrap_or(0.0);
+                let midx = dex
+                    .move_idx(move_id)
+                    .map(|i| dex.moves[i].idx as f32 / 600.0)
+                    .unwrap_or(0.0);
                 self.push_event_token([
                     4.0,
                     rs as f32,
@@ -656,6 +854,8 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
+                mon.glaive_rush = false;
+                mon.destiny_bond = false;
                 if reason == "slp" || reason == "frz" {
                     mon.status_turns = mon.status_turns.saturating_add(1);
                 }
@@ -721,6 +921,21 @@ impl Tracker {
                     "lightscreen" => sd.light_screen = if *layers > 0 { 5 } else { 0 },
                     "auroraveil" => sd.aurora_veil = if *layers > 0 { 5 } else { 0 },
                     "tailwind" => sd.tailwind = if *layers > 0 { 4 } else { 0 },
+                    "safeguard" => sd.safeguard = if *layers > 0 { 5 } else { 0 },
+                    _ => {}
+                }
+            }
+            PkAIEvent::SlotCondition {
+                side,
+                condition,
+                active,
+                ..
+            } => {
+                let rs = self.rel_side(*side);
+                let sd = &mut self.sides[rs];
+                match condition.as_str() {
+                    "wish" => sd.wish_turns = if *active { 2 } else { 0 },
+                    "healingwish" => sd.healing_wish = *active,
                     _ => {}
                 }
             }
@@ -738,6 +953,22 @@ impl Tracker {
                     "taunt" => mon.taunt_turns = if *active { 3 } else { 0 },
                     "leechseed" => mon.leech_seed = *active,
                     "flashfire" => mon.flash_fire_boost = *active,
+                    "confusion" => mon.confusion = *active,
+                    "encore" => mon.encore = *active,
+                    "disable" => mon.disable = *active,
+                    "throatchop" => mon.throat_chop = *active,
+                    "healblock" => mon.heal_block = *active,
+                    "yawn" => mon.yawn = *active,
+                    "perish3" => mon.perish_turns = if *active { 3 } else { 0 },
+                    "perish2" => mon.perish_turns = if *active { 2 } else { 0 },
+                    "perish1" => mon.perish_turns = if *active { 1 } else { 0 },
+                    "perish0" | "perishsong" => mon.perish_turns = 0,
+                    "curse" => mon.cursed = *active,
+                    "saltcure" => mon.salt_cure = *active,
+                    "partiallytrapped" => mon.partially_trapped = *active,
+                    "focusenergy" => mon.focus_energy = *active,
+                    "glaiverush" => mon.glaive_rush = *active,
+                    "destinybond" => mon.destiny_bond = *active,
                     _ => {}
                 }
             }
@@ -751,6 +982,10 @@ impl Tracker {
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
                 mon.ability_id = ability.clone();
                 mon.ability_idx = dex.ability_idx(ability);
+                if mon.base_ability_id.is_empty() {
+                    mon.base_ability_id = ability.clone();
+                    mon.base_ability_idx = mon.ability_idx;
+                }
             }
             PkAIEvent::RevealItem {
                 side,
@@ -796,13 +1031,19 @@ impl Tracker {
             }
             PkAIEvent::Faint { side, slot, mon_id } => {
                 let rs = self.rel_side(*side);
+                let opp_rs = 1 - rs;
                 let sl = (*slot as usize).min(1);
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
                 mon.fainted = true;
-                mon.is_active = false;
+                mon.clear_volatiles_on_switch_out();
                 mon.hp_num = 0;
+                mon.status = Status::None;
+                mon.status_turns = 0;
                 if self.sides[rs].active_mon_ids[sl] == Some(*mon_id) {
                     self.sides[rs].set_active(sl, None);
+                }
+                if let Some(opp_mid) = self.sides[opp_rs].active_mon_ids[0] {
+                    self.sides[opp_rs].mons[opp_mid as usize].partially_trapped = false;
                 }
                 self.push_event_token([7.0, rs as f32, *mon_id as f32 / 5.0, self.turn as f32 / 50.0, sl as f32, 0.0, 0.0, 0.0, 0.0, 0.0]);
             }
@@ -811,11 +1052,7 @@ impl Tracker {
                 self.winner = *winner;
                 self.needs_action = false;
             }
-            PkAIEvent::TypeChange { .. }
-            | PkAIEvent::Miss { .. }
-            | PkAIEvent::Immune { .. }
-            | PkAIEvent::Activate { .. }
-            | PkAIEvent::SlotCondition { .. } => {}
+            PkAIEvent::Miss { .. } | PkAIEvent::Immune { .. } | PkAIEvent::Activate { .. } => {}
         }
     }
 }

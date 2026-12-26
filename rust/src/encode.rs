@@ -8,8 +8,8 @@ use crate::pkai::{BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
 use crate::state::{Status, Terrain, Weather};
 use crate::tracker::{TrackedMon, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
 
-pub const GLOBAL_DIM: usize = 34;
-pub const MON_FEAT_DIM: usize = 36;
+pub const GLOBAL_DIM: usize = 44;
+pub const MON_FEAT_DIM: usize = 49;
 pub const MOVE_FEAT_DIM: usize = 12;
 
 /// Static-shape encoded observation for one viewer (strictly zero hidden-info leakage).
@@ -91,6 +91,21 @@ fn encode_mon(
     f[34] = (spe_lo / 400.0).min(2.0);
     f[35] = (spe_hi / 400.0).min(2.0);
 
+    // Extended tactical volatiles [36..=48]
+    f[36] = if mon.confusion { 1.0 } else { 0.0 };
+    f[37] = if mon.encore { 1.0 } else { 0.0 };
+    f[38] = if mon.disable { 1.0 } else { 0.0 };
+    f[39] = if mon.throat_chop { 1.0 } else { 0.0 };
+    f[40] = if mon.heal_block { 1.0 } else { 0.0 };
+    f[41] = if mon.yawn { 1.0 } else { 0.0 };
+    f[42] = (mon.perish_turns as f32 / 3.0).min(1.0);
+    f[43] = if mon.cursed { 1.0 } else { 0.0 };
+    f[44] = if mon.salt_cure { 1.0 } else { 0.0 };
+    f[45] = if mon.partially_trapped { 1.0 } else { 0.0 };
+    f[46] = if mon.focus_energy { 1.0 } else { 0.0 };
+    f[47] = if mon.glaive_rush { 1.0 } else { 0.0 };
+    f[48] = if mon.destiny_bond { 1.0 } else { 0.0 };
+
     (f, [sp_id, ab_id, it_id])
 }
 
@@ -125,17 +140,22 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
     global[18] = tracker.trick_room as f32 / 5.0;
     global[19] = tracker.gravity as f32 / 5.0;
 
-    // Own side conditions [20..=26] and opp side conditions [27..=33]
+    // Own side conditions [20..=31] and opp side conditions [32..=43] (zero squashing!)
     for s in 0..2 {
-        let base = 20 + s * 7;
+        let base = 20 + s * 12;
         let sd = &tracker.sides[s];
         global[base] = if sd.mega_used { 1.0 } else { 0.0 };
         global[base + 1] = if sd.stealth_rock { 1.0 } else { 0.0 };
         global[base + 2] = sd.spikes as f32 / 3.0;
         global[base + 3] = sd.toxic_spikes as f32 / 2.0;
         global[base + 4] = if sd.sticky_web { 1.0 } else { 0.0 };
-        global[base + 5] = (sd.reflect.max(sd.aurora_veil) as f32 / 8.0).min(1.0);
-        global[base + 6] = (sd.light_screen.max(sd.tailwind) as f32 / 8.0).min(1.0);
+        global[base + 5] = (sd.reflect as f32 / 8.0).min(1.0);
+        global[base + 6] = (sd.light_screen as f32 / 8.0).min(1.0);
+        global[base + 7] = (sd.aurora_veil as f32 / 8.0).min(1.0);
+        global[base + 8] = (sd.tailwind as f32 / 4.0).min(1.0);
+        global[base + 9] = (sd.safeguard as f32 / 5.0).min(1.0);
+        global[base + 10] = (sd.wish_turns as f32 / 2.0).min(1.0);
+        global[base + 11] = if sd.healing_wish { 1.0 } else { 0.0 };
     }
 
     let mut pokemon_entities = [[[0.0f32; MON_FEAT_DIM]; 6]; 2];
@@ -207,6 +227,9 @@ pub fn encode_privileged(engine: &BattleEngine, side: usize) -> EncodedObs {
     priv_tracker.sides[1].light_screen = engine.state.sides[opp].light_screen;
     priv_tracker.sides[1].aurora_veil = engine.state.sides[opp].aurora_veil;
     priv_tracker.sides[1].tailwind = engine.state.sides[opp].tailwind;
+    priv_tracker.sides[1].safeguard = engine.state.sides[opp].safeguard;
+    priv_tracker.sides[1].wish_turns = engine.state.sides[opp].wish_turns;
+    priv_tracker.sides[1].healing_wish = engine.state.sides[opp].healing_wish;
     priv_tracker.sides[1].active_mon_id = engine.state.sides[opp].active[0];
 
     for (i, p) in engine.state.sides[opp].pokemon.iter().take(6).enumerate() {
@@ -235,6 +258,21 @@ pub fn encode_privileged(engine: &BattleEngine, side: usize) -> EncodedObs {
         tm.taunt_turns = p.taunt_turns;
         tm.leech_seed = p.leech_seed;
         tm.flash_fire_boost = p.flash_fire_boost;
+        tm.confusion = p.confusion_turns > 0;
+        tm.encore = p.encore_turns > 0;
+        tm.disable = p.disable_turns > 0;
+        tm.throat_chop = p.throat_chop_turns > 0;
+        tm.heal_block = p.heal_block_turns > 0;
+        tm.yawn = p.yawn_turns > 0;
+        tm.perish_turns = p.perish_turns.saturating_sub(1);
+        tm.cursed = p.cursed;
+        tm.salt_cure = p.salt_cure;
+        tm.partially_trapped = p.partially_trapped_turns > 0;
+        tm.focus_energy = p.focus_energy;
+        tm.glaive_rush = p.glaive_rush;
+        tm.destiny_bond = p.destiny_bond;
+        tm.types_override = Some(p.types);
+        tm.types_override_has_second = p.has_second_type;
         for (k, ms) in p.moves.iter().take(4).enumerate() {
             tm.moves[k].move_idx = Some(ms.move_idx);
             tm.moves[k].move_id = engine.dex.moves[ms.move_idx].id.clone();

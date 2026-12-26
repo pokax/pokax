@@ -159,7 +159,7 @@ pub fn pkai_to_showdown_choice(action: &PkAIAction, party_order: &[u8]) -> Resul
             }
             Ok(s)
         }
-        PkAIAction::Switch { to_mon, .. } => {
+        PkAIAction::Switch { to_mon, .. } | PkAIAction::Revive { to_mon, .. } => {
             let pos = party_order
                 .iter()
                 .position(|&m| m == *to_mon)

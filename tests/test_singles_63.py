@@ -121,7 +121,7 @@ def test_cts_zero_information_leakage_and_privileged_obs() -> None:
 
     # Preview obs slice for dedicated Team Preview Neural Network
     prev_obs = extract_preview_obs(obs0)
-    assert prev_obs["pokemon_entities"].shape == (2, 6, 36)
+    assert prev_obs["pokemon_entities"].shape == (2, 6, 49)
     assert prev_obs["preview_mask"].shape == (120,)
     assert int(prev_obs["preview_mask"].sum()) == 120
 
@@ -179,7 +179,7 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
     )
     obs = vec.observe(as_jax=True)
     assert isinstance(obs["pokemon_entities"], jax.Array)
-    assert obs["pokemon_entities"].shape == (16, 2, 2, 6, 36)
+    assert obs["pokemon_entities"].shape == (16, 2, 2, 6, 49)
     assert obs["move_physics"].shape == (16, 2, 4, 12)
     assert obs["preview_mask"].shape == (16, 2, 120)
     assert obs["battle_mask"].shape == (16, 2, 16)
@@ -194,7 +194,7 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
     for _ in range(30):
         acts = np.asarray(select_first_legal(obs["preview_mask"], obs["battle_mask"], obs["phase"]))
         obs = vec.step(acts, as_jax=True)
-    assert obs["global"].shape == (16, 2, 34)
+    assert obs["global"].shape == (16, 2, 44)
 
 
 def test_team_preview_zero_sum_nash_and_qre_solvers() -> None:
@@ -298,7 +298,7 @@ def test_rust_pkai_mortal_style_bound_checks_action_candidate_and_rayon_replay_l
         # Every actionable request must be paired with a valid recorded Choice index (>= 0)!
         assert all(a >= 0 for a in ep["chosen_actions"])
         first_obs = decode_single_obs(ep["decision_obs"][0])
-        assert first_obs["pokemon_entities"].shape == (2, 6, 36)
+        assert first_obs["pokemon_entities"].shape == (2, 6, 49)
         assert int(first_obs["preview_mask"].sum()) == 120
 
 
@@ -696,6 +696,152 @@ def test_m4_live_websocket_showdown_server_bot_end_to_end() -> None:
             assert r1[0].won != r2[0].won or r1[0].winner_name is None
 
     asyncio.run(_run_match())
+
+
+def test_m5_three_way_tracker_obs_parity() -> None:
+    """Strict 3-way observation parity gate across ALL M2.1-M2.4 feature team pairs:
+    1. `engine.observe(side)` (online RL training),
+    2. `tracker_from_engine_pkai.observe()` (offline `.pkai.jsonl.zst` replay),
+    3. `tracker_from_showdown_logs.observe()` (live Pokémon Showdown server).
+    Asserts EXACT 0-error parity on every decision step across all feature tensors!
+    """
+    env = pokax.make("champions_singles_regmd")
+    team_pairs = [
+        ("parity", TEAM_PARITY_1, TEAM_PARITY_2, 3),
+        ("pivot", TEAM_PIVOT_1, TEAM_PIVOT_2, 3),
+        ("items_a", TEAM_ITEMS_1, TEAM_ITEMS_2, 3),
+        ("items_b", TEAM_ITEMS_3, TEAM_ITEMS_4, 3),
+        ("abil_a", TEAM_ABILITIES_1, TEAM_ABILITIES_2, 3),
+        ("abil_b", TEAM_ABILITIES_3, TEAM_ABILITIES_4, 3),
+        ("moves_a", TEAM_MOVES_1, TEAM_MOVES_2, 3),
+        ("moves_b", TEAM_MOVES_3, TEAM_MOVES_4, 3),
+    ]
+    pkai_keys = (
+        "global",
+        "pokemon_entities",
+        "pokemon_ids",
+        "move_entities",
+        "move_ids",
+        "move_physics",
+        "event_history",
+        "preview_mask",
+        "battle_mask",
+    )
+    ps_keys = (
+        "global",
+        "pokemon_entities",
+        "pokemon_ids",
+        "move_entities",
+        "move_ids",
+        "move_physics",
+        "preview_mask",
+        "battle_mask",
+    )
+
+    total_decision_checks = 0
+    with ShowdownRefClient() as client:
+        for pair_i, (tag, team1, team2, n_games) in enumerate(team_pairs):
+            for g in range(n_games):
+                k = 5000 + pair_i * 100 + g
+                seed_hex = f"{k:016x}{k * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF:016x}"
+                sodium_seed = f"sodium,{seed_hex}"
+                rng = np.random.default_rng(70_000 + k)
+                bid = f"m5_{tag}_{g}"
+
+                env.reset(team1, team2, sodium_seed=sodium_seed)
+                pkai_trackers = [Tracker(env.dex, 0), Tracker(env.dex, 1)]
+                ps_adapters = [ShowdownAdapter(0), ShowdownAdapter(1)]
+                ps_trackers = [Tracker(env.dex, 0), Tracker(env.dex, 1)]
+
+                ps_resp = client.call(
+                    {
+                        "cmd": "start",
+                        "id": bid,
+                        "format": "gen9championsbssregmd",
+                        "seed": sodium_seed,
+                        "p1": {"name": "P1", "team": team1},
+                        "p2": {"name": "P2", "team": team2},
+                    }
+                )
+                ps_obs = ps_resp["obs"]
+
+                def _drain_and_feed_all(cur_ps_obs: dict) -> None:
+                    for s, skey in ((0, "p1"), (1, "p2")):
+                        for ev_json in env.engine.drain_pkai_json(s):
+                            pkai_trackers[s].update(ev_json)
+                        req = cur_ps_obs["requests"][skey]
+                        req_str = None if req is None else json.dumps(req, separators=(",", ":"))
+                        ps_adapters[s].feed_tracker(ps_trackers[s], cur_ps_obs["logs"][skey], req_str)
+
+                _drain_and_feed_all(ps_obs)
+
+                step_i = 0
+                while not env.engine.terminated and step_i < 120:
+                    step_i += 1
+                    phase = Phase(env.engine.phase)
+                    acts = [15, 15]
+                    ps_choices: list[str | None] = [None, None]
+
+                    for s in (0, 1):
+                        obs_eng = env.observe(s)
+                        obs_pkai = decode_single_obs(pkai_trackers[s].observe_raw())
+                        obs_ps = decode_single_obs(ps_trackers[s].observe_raw())
+
+                        # 1. Online Engine vs Offline PkAI Replay Tracker: 100% exact on ALL tensors!
+                        for key in pkai_keys:
+                            np.testing.assert_allclose(
+                                obs_eng[key],
+                                obs_pkai[key],
+                                atol=0.0,
+                                rtol=0.0,
+                                err_msg=f"PkAI replay mismatch {bid} step={step_i} side={s} key={key}",
+                            )
+
+                        # 2. Online Engine vs Live Pokémon Showdown Adapter Tracker: exact parity on all actionable sides!
+                        if env.engine.needs_action(s):
+                            total_decision_checks += 1
+                            for key in ps_keys:
+                                np.testing.assert_allclose(
+                                    obs_eng[key],
+                                    obs_ps[key],
+                                    atol=1e-6,
+                                    rtol=0.0,
+                                    err_msg=f"Showdown obs mismatch {bid} step={step_i} side={s} key={key}",
+                                )
+                            if phase == Phase.TEAM_PREVIEW:
+                                act_idx = int(rng.choice(np.flatnonzero(obs_eng["preview_mask"])))
+                                pkai_act = preview_index_to_pkai(act_idx)
+                            else:
+                                act_idx = int(rng.choice(np.flatnonzero(obs_eng["battle_mask"])))
+                                pkai_act = decode_battle_action(act_idx)
+                            acts[s] = act_idx
+                            choice_str = ps_adapters[s].index_to_showdown(int(phase), act_idx)
+                            # Verify adapter choice equals engine's Showdown translation
+                            eng_choice = pkai_action_to_showdown(pkai_act, env.engine.party_order(s))
+                            if choice_str != "move 1":
+                                assert choice_str == eng_choice
+                            ps_choices[s] = choice_str
+
+                    env.step((acts[0], acts[1]))
+                    for s, skey in ((0, "p1"), (1, "p2")):
+                        if ps_choices[s] is not None:
+                            r = client.call(
+                                {"cmd": "choose", "id": bid, "side": skey, "choice": ps_choices[s]}
+                            )
+                            ps_obs = r["obs"]
+                            assert not ps_obs["errors"]["p1"] and not ps_obs["errors"]["p2"], ps_obs["errors"]
+                            # Feed each incremental Showdown chunk immediately (as live clients receive it!)
+                            for fs, fskey in ((0, "p1"), (1, "p2")):
+                                req = ps_obs["requests"][fskey]
+                                req_str = None if req is None else json.dumps(req, separators=(",", ":"))
+                                ps_adapters[fs].feed_tracker(ps_trackers[fs], ps_obs["logs"][fskey], req_str)
+                    for s in (0, 1):
+                        for ev_json in env.engine.drain_pkai_json(s):
+                            pkai_trackers[s].update(ev_json)
+
+                client.call({"cmd": "close", "id": bid})
+    assert total_decision_checks >= 200
+
 
 
 

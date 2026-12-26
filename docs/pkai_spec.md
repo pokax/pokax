@@ -23,9 +23,9 @@
    - Unlike MJAI (where every chosen action immediately becomes public), Pokémon is simultaneous-move: a slower Pokémon's chosen move can be cancelled by faint, flinch, sleep, freeze, or paralysis before `move` ever fires.
    - `PkAI v2.0` emits `choice { actor, action }` **strictly to `viewer == actor` and `viewer == omniscient`**, giving `ReplayLoader` exact ground-truth `(obs, action, mask)` pairs at EVERY decision point (including Team Preview and cancelled turns) with zero opponent leakage.
 5. **Native Multi-Slot Doubles Representation**:
-   - `request` carries per-slot `slot_requests: [SlotRequest]` (`slot`, `mon_id`, `force_switch`, `can_mega`, `can_tera`, `trapped`, `legal_move_mask`, `can_struggle`) plus `legal_switch_mask`, cleanly representing asymmetric slot trapping, single-slot force switches, and joint constraints (no double-Mega, no switching both slots to the same bench mon).
+   - `request` carries per-slot `slot_requests: [SlotRequest]` (`slot`, `mon_id`, `force_switch`, `can_mega`, `can_tera`, `trapped`, `legal_move_mask`, `can_struggle`, `can_revive`) plus `legal_switch_mask`, `legal_revive_mask`, and optional private `own_stats` updates, cleanly representing asymmetric slot trapping, single-slot force switches, Revival Blessing, and joint constraints (no double-Mega, no switching both slots to the same bench mon).
    - `move` carries `targets: [{side, slot}]` and `spread: bool`; per-target outcomes (`damage`, `heal`, `miss`, `immune`, `activate`) are atomic events targeting a specific `(side, slot, mon_id)`.
-   - Doubles positional/state mechanics are first-class: `swap_positions` (`Ally Switch`), `slot_condition` (`Wish` / `Future Sight`), `forme_change`, `type_change`, `ability_change`, `set_boosts` (`Haze` / `Belly Drum` / `Mirror Herb`), `replace` (`Illusion`), `revive` (`Revival Blessing`), `pp_change`.
+   - Doubles positional/state mechanics are first-class: `swap_positions` (`Ally Switch`), `slot_condition` (`Wish` / `Future Sight` / `Healing Wish`), `forme_change`, `type_change`, `ability_change`, `move_set_change` (`Transform` / `Imposter` / `Mimic` / `Sketch`), `set_boosts` (`Haze` / `Clear Smog` / `Belly Drum` / `Topsy-Turvy` / `Psych Up` / `White Herb`), `replace` (`Illusion`), `revive` (`Revival Blessing`), `pp_change`.
 
 ---
 
@@ -104,6 +104,7 @@
 | `forme_change` | `side`, `slot`, `mon_id`, `new_species`, `permanent` | Battle Bond, Disguise, Palafin, Transform, Aegislash |
 | `type_change` | `side`, `slot`, `mon_id`, `types` | Protean, Libero, Color Change, Soak |
 | `ability_change` | `side`, `slot`, `mon_id`, `ability`, `old_ability` | Skill Swap, Trace, Mummy, Entrainment |
+| `move_set_change` | `side`, `slot`, `mon_id`, `moves: [(move_id, pp)]` | Transform, Imposter, Mimic, Sketch |
 | `move` | `side`, `slot`, `mon_id`, `move`, `targets: [{side, slot}]`, `spread`, `failed` | Single-target, ally-target, and spread moves |
 | `miss` | `side`, `slot`, `mon_id`, `target_side`, `target_slot`, `move` | Per-target miss (essential for Doubles spread moves) |
 | `immune` | `side`, `slot`, `mon_id`, `reason` | Per-target type / ability immunity |
@@ -132,6 +133,7 @@
 - `{"type": "team_select", "order": [2, 0, 5]}` (length `bring_size`: 3 for 63 Singles, 4 for 64 Doubles, 6 for 66 Singles)
 - `{"type": "move", "slot": 0, "move_slot": 1, "gimmick": "none" | "mega" | "tera" | "dynamax" | "zmove", "target": "none" | "opp_0" | "opp_1" | "ally_0" | "ally_1"}`
 - `{"type": "switch", "slot": 0, "to_mon": 4}`
+- `{"type": "revive", "slot": 0, "to_mon": 4}` (`Revival Blessing` target selection)
 - `{"type": "struggle", "slot": 0}`
 - `{"type": "noop"}` (pass / empty slot / inactive side)
 - `{"type": "joint", "slot_actions": [action_slot_0, action_slot_1]}` (Doubles simultaneous per-slot pair)

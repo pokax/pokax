@@ -121,16 +121,18 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
     };
     let opp_cur_hp_frac = opp.hp_frac().max(0.01);
 
+    let (me_types, me_has_second) = me.effective_types(dex);
+    let (opp_types, opp_has_second) = opp.effective_types(dex);
     for slot in 0..4 {
         let Some(m_idx) = me.moves[slot].move_idx else { continue };
         let mv = &dex.moves[m_idx];
-        let eff_exp = dex.type_effectiveness(mv.move_type, opp_sp.types, opp_sp.has_second_type);
+        let eff_exp = dex.type_effectiveness(mv.move_type, opp_types, opp_has_second);
         let eff_mult = match eff_exp {
             None => 0.0,
             Some(e) => 2.0f32.powi(e as i32),
         };
-        let is_stab = mv.move_type == me_sp.types[0]
-            || (me_sp.has_second_type && mv.move_type == me_sp.types[1]);
+        let is_stab = mv.move_type == me_types[0]
+            || (me_has_second && mv.move_type == me_types[1]);
 
         let acc = if mv.accuracy == 0 { 1.0 } else { mv.accuracy as f32 / 100.0 };
         let prio_norm = mv.priority as f32 / 5.0;

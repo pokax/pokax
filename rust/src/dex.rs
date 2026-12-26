@@ -837,6 +837,8 @@ pub fn is_implemented_ability(id: &str) -> bool {
             | "embodyaspectcornerstone"
             | "embodyaspecthearthflame"
             | "embodyaspectteal"
+            | "parentalbond"
+            | "trace"
             | "embodyaspectwellspring"
     )
 }

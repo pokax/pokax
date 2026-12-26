@@ -6,7 +6,7 @@
 use std::fmt;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::ruleset::RulesetSpec;
+use crate::ruleset::{RulesetSpec, StatusRuleset};
 
 pub const PKAI_VERSION: &str = "2.0";
 
@@ -117,6 +117,10 @@ fn de_mon_id_vec<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
 
 const fn default_one() -> u8 {
     1
+}
+
+const fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -265,6 +269,9 @@ pub struct SlotRequest {
     pub legal_move_mask: u8,
     #[serde(default)]
     pub can_struggle: bool,
+    /// True when `Revival Blessing` requires choosing a fainted bench ally to revive.
+    #[serde(default)]
+    pub can_revive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -285,6 +292,13 @@ pub enum PkAIAction {
         target: TargetSlot,
     },
     Switch {
+        #[serde(default, deserialize_with = "de_slot")]
+        slot: u8,
+        #[serde(deserialize_with = "de_mon_id")]
+        to_mon: u8,
+    },
+    /// Choose a fainted party ally to revive (`Revival Blessing`).
+    Revive {
         #[serde(default, deserialize_with = "de_slot")]
         slot: u8,
         #[serde(deserialize_with = "de_mon_id")]
@@ -370,12 +384,19 @@ pub enum PkAIEvent {
         /// 6-bit mask over stable bench `mon_id 0..5` that are legal switch targets.
         #[serde(default)]
         legal_switch_mask: u8,
+        /// 6-bit mask over fainted `mon_id 0..5` that are legal `Revive` targets (`Revival Blessing`).
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        legal_revive_mask: u8,
         #[serde(default, deserialize_with = "de_mon_id_vec")]
         active_mon_ids: Vec<u8>,
         #[serde(default, deserialize_with = "de_mon_id_vec")]
         brought_mon_ids: Vec<u8>,
         #[serde(default)]
         legal_actions: Vec<PkAIAction>,
+        /// Private post-Mega / post-FormeChange exact stat updates for `actor`'s own party
+        /// (`(mon_id, [hp, atk, def, spa, spd, spe])`). Empty on normal turns.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        own_stats: Vec<(u8, [u16; 6])>,
     },
     /// Ground-truth action committed by `actor`. Emitted ONLY to `viewer == actor` and `omniscient`!
     /// Enables 100% lossless Behavioral Cloning & deterministic replay even when a move is cancelled
@@ -479,6 +500,17 @@ pub enum PkAIEvent {
         ability: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         old_ability: Option<String>,
+    },
+    /// Dynamic moveset replacement (`Transform`, `Imposter`, `Mimic`, `Sketch`).
+    /// Each entry is `(move_id, current_pp)`.
+    MoveSetChange {
+        #[serde(deserialize_with = "de_side")]
+        side: u8,
+        #[serde(default, deserialize_with = "de_slot")]
+        slot: u8,
+        #[serde(deserialize_with = "de_mon_id")]
+        mon_id: u8,
+        moves: Vec<(String, u8)>,
     },
     /// Move declaration supporting single-target, ally-target, and Doubles spread moves.
     /// Per-target misses/immunities/blocks are emitted via atomic `Miss`/`Immune`/`Activate` events.
@@ -776,6 +808,9 @@ pub struct ActionCandidate {
     pub slot_requests: Vec<SlotRequest>,
     /// 6-bit mask over stable bench `mon_id 0..5` that can be switched in.
     pub legal_switch_mask: u8,
+    /// 6-bit mask over fainted `mon_id 0..5` that can be revived (`Revival Blessing`).
+    #[serde(default)]
+    pub legal_revive_mask: u8,
     /// Fast bitmask over 120 `singles_63` preview actions.
     #[serde(serialize_with = "ser_u128_hex", deserialize_with = "de_u128_hex")]
     pub preview_mask_bits: u128,
@@ -862,9 +897,15 @@ impl ActionCandidate {
             trapped,
             slot_requests,
             legal_switch_mask,
+            legal_revive_mask: 0,
             preview_mask_bits: pbits,
             battle_mask_bits: bbits,
         }
+    }
+
+    pub fn with_revive_mask(mut self, legal_revive_mask: u8) -> Self {
+        self.legal_revive_mask = legal_revive_mask;
+        self
     }
 
     /// Strict multi-mode reaction validator (validates both Singles AND Doubles `Joint` actions,
@@ -907,6 +948,17 @@ impl ActionCandidate {
             },
             Phase::Turn | Phase::ForceSwitch => {
                 if self.active_slots <= 1 {
+                    if let PkAIAction::Revive { slot: 0, to_mon } = action {
+                        let can_rev = self.slot_requests.first().is_some_and(|s| s.can_revive);
+                        if can_rev && *to_mon < 6 && (self.legal_revive_mask & (1u8 << *to_mon)) != 0
+                        {
+                            return Ok(());
+                        }
+                        return Err(format!(
+                            "revive mon_id {to_mon} is illegal (can_revive={can_rev}, revive_mask=0x{:02x})",
+                            self.legal_revive_mask
+                        ));
+                    }
                     let idx = crate::pkai::encode_singles_battle_action(action)
                         .ok_or_else(|| format!("invalid singles action {action:?}"))?;
                     if self.is_legal_battle(idx) {
@@ -1010,6 +1062,15 @@ impl ActionCandidate {
                     }
                     used_switch_targets |= bit;
                 }
+                PkAIAction::Revive { to_mon, .. } => {
+                    if !sr.can_revive {
+                        return Err(format!("slot {slot_i} cannot revive"));
+                    }
+                    let bit = 1u8 << *to_mon;
+                    if (self.legal_revive_mask & bit) == 0 {
+                        return Err(format!("mon_id {to_mon} is not a legal revive target"));
+                    }
+                }
                 other => {
                     return Err(format!("invalid nested slot action for slot {slot_i}: {other:?}"))
                 }
@@ -1019,28 +1080,55 @@ impl ActionCandidate {
     }
 }
 
-/// Convert exact HP to public Showdown percentage (0..=100 out of 100).
+/// Convert exact HP to public Showdown percentage (`0..=100 / 100`).
+/// Matches `sim/pokemon.js:63-76`:
+/// - Pokémon Champions (`StatusRuleset::Champions`): `Math.floor(100 * hp / maxhp) || 1`
+/// - Mainline Gen 7-9 (`StatusRuleset::Gen9Mainline`): `Math.ceil(100 * hp / maxhp)` clamped to `99`
 #[inline]
-pub fn public_hp_fraction(hp: u16, max_hp: u16) -> (u16, u16) {
+pub fn public_hp_fraction_for_ruleset(
+    hp: u16,
+    max_hp: u16,
+    status_ruleset: StatusRuleset,
+) -> (u16, u16) {
     if hp == 0 || max_hp == 0 {
         return (0, 100);
     }
     if hp >= max_hp {
         return (100, 100);
     }
-    let pct = ((hp as u32 * 100 + (max_hp as u32 / 2)) / max_hp as u32).clamp(1, 99) as u16;
+    let pct = match status_ruleset {
+        StatusRuleset::Champions => ((hp as u32 * 100) / max_hp as u32).max(1).min(99) as u16,
+        StatusRuleset::Gen9Mainline => {
+            ((hp as u32 * 100 + max_hp as u32 - 1) / max_hp as u32).clamp(1, 99) as u16
+        }
+    };
     (pct, 100)
+}
+
+/// Convert exact HP to Pokémon Champions public Showdown percentage (`Math.floor(100 * hp / maxhp) || 1`).
+#[inline]
+pub fn public_hp_fraction(hp: u16, max_hp: u16) -> (u16, u16) {
+    public_hp_fraction_for_ruleset(hp, max_hp, StatusRuleset::Champions)
 }
 
 /// Filter an event for a specific viewer so hidden HP is never leaked to opponents/spectators.
 pub fn filter_event_for_viewer(ev: &PkAIEvent, viewer: Viewer) -> PkAIEvent {
+    filter_event_for_viewer_with_ruleset(ev, viewer, StatusRuleset::Champions)
+}
+
+/// Ruleset-aware viewer event filter (`Champions` floor vs `Gen9Mainline` ceil HP rounding).
+pub fn filter_event_for_viewer_with_ruleset(
+    ev: &PkAIEvent,
+    viewer: Viewer,
+    status_ruleset: StatusRuleset,
+) -> PkAIEvent {
     let viewer_side = viewer.side_index();
     let is_omniscient = viewer == Viewer::Omniscient;
     let mask_hp = |side: u8, hp_num: u16, hp_den: u16| -> (u16, u16) {
         if is_omniscient || viewer_side == Some(side as usize) {
             (hp_num, hp_den)
         } else {
-            public_hp_fraction(hp_num, hp_den)
+            public_hp_fraction_for_ruleset(hp_num, hp_den, status_ruleset)
         }
     };
     match ev {
@@ -1237,6 +1325,7 @@ mod tests {
             r#"{"type":"forme_change","side":0,"slot":0,"mon_id":1,"new_species":"palafinhero","permanent":true}"#,
             r#"{"type":"type_change","side":0,"slot":0,"mon_id":1,"types":["Fire"]}"#,
             r#"{"type":"ability_change","side":1,"slot":0,"mon_id":2,"ability":"intimidate","old_ability":"levitate"}"#,
+            r#"{"type":"move_set_change","side":0,"slot":0,"mon_id":1,"moves":[["earthquake",5],["protect",5]]}"#,
             r#"{"type":"move","side":0,"slot":0,"mon_id":0,"move":"heatwave","targets":[{"side":1,"slot":0},{"side":1,"slot":1}],"spread":true,"failed":false}"#,
             r#"{"type":"miss","side":0,"slot":0,"mon_id":0,"target_side":1,"target_slot":1,"move":"heatwave"}"#,
             r#"{"type":"immune","side":1,"slot":0,"mon_id":2,"reason":"flashfire"}"#,
@@ -1296,6 +1385,7 @@ mod tests {
                 },
             ],
             legal_switch_mask: (1 << 2) | (1 << 3),
+            legal_revive_mask: 0,
             preview_mask_bits: 0,
             battle_mask_bits: 0,
         };
@@ -1352,5 +1442,51 @@ mod tests {
         assert!(!validate_viewer_isolation(&evs, Viewer::P1).is_empty());
         assert!(validate_viewer_isolation(&evs, Viewer::P2).is_empty());
         assert!(validate_viewer_isolation(&evs, Viewer::Omniscient).is_empty());
+    }
+
+    #[test]
+    fn champions_public_hp_matches_showdown_floor_formula() {
+        assert_eq!(public_hp_fraction(0, 200), (0, 100));
+        assert_eq!(public_hp_fraction(1, 200), (1, 100));
+        assert_eq!(public_hp_fraction(99, 200), (49, 100));
+        assert_eq!(public_hp_fraction(100, 200), (50, 100));
+        assert_eq!(public_hp_fraction(199, 200), (99, 100));
+        assert_eq!(public_hp_fraction(200, 200), (100, 100));
+        // Mainline Gen 9 uses ceil clamped to 99
+        assert_eq!(
+            public_hp_fraction_for_ruleset(99, 200, StatusRuleset::Gen9Mainline),
+            (50, 100)
+        );
+        assert_eq!(
+            public_hp_fraction_for_ruleset(199, 200, StatusRuleset::Gen9Mainline),
+            (99, 100)
+        );
+    }
+
+    #[test]
+    fn revive_action_validation_and_roundtrip() {
+        let cand = ActionCandidate {
+            phase: Phase::ForceSwitch,
+            turn: 4,
+            active_slots: 1,
+            bring_size: 3,
+            needs_action: true,
+            slot_requests: vec![SlotRequest {
+                slot: 0,
+                mon_id: Some(0),
+                force_switch: true,
+                can_revive: true,
+                ..Default::default()
+            }],
+            legal_revive_mask: 1 << 2,
+            ..Default::default()
+        };
+        let ok = PkAIAction::Revive { slot: 0, to_mon: 2 };
+        let bad = PkAIAction::Revive { slot: 0, to_mon: 1 };
+        assert!(cand.validate_action(&ok).is_ok());
+        assert!(cand.validate_action(&bad).is_err());
+        let json_str = serde_json::to_string(&ok).unwrap();
+        let parsed: PkAIAction = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(ok, parsed);
     }
 }

@@ -26,8 +26,8 @@ MAX_TEAM_SIZE: Final[int] = 6
 MAX_MOVES: Final[int] = 4
 
 # Observation feature dimensions (verified against rust/src/encode.rs, physics.rs, tracker.rs)
-GLOBAL_DIM: Final[int] = 34
-MON_FEAT_DIM: Final[int] = 36
+GLOBAL_DIM: Final[int] = 44
+MON_FEAT_DIM: Final[int] = 49
 MOVE_FEAT_DIM: Final[int] = 12
 MOVE_PHYSICS_DIM: Final[int] = 12
 EVENT_HISTORY_LEN: Final[int] = 32

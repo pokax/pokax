@@ -917,7 +917,13 @@ impl BattleEngine {
             m.times_attacked = target.times_attacked;
             m.ability_idx = target.ability_idx;
         }
-        self.cached_speed[side] = self.effective_action_speed(side);
+        // Exact Showdown `transformInto -> setSpecies`: `this.speed = spreadModify(target.species.baseStats, self.set).spe`
+        // (raw speed from target's base Spe + transformer's own EVs/IVs/Nature, WITHOUT Choice Scarf/boosts until next `updateSpeed`!)
+        let tsp = &self.dex.species[target.species_idx];
+        let set_spe = self
+            .config
+            .compute_stats(tsp.base_stats, me.sp, me.ivs, me.nature, me.level)[5];
+        self.cached_speed[side] = set_spe as i32;
         if let Some(ab) = source_ability {
             self.emit_public(PkAIEvent::RevealAbility {
                 side: pk_side(side),

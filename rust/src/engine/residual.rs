@@ -39,6 +39,21 @@ impl BattleEngine {
                     if mon.must_recharge {
                         res_volatiles.push((spe, 6)); // mustrecharge duration=2 (order=undefined)
                     }
+                    if mon.two_turn_turns > 0 {
+                        res_volatiles.push((spe, 7)); // twoturnmove duration=2 (stays through turn 2 residual!)
+                    }
+                    if mon.semi_invuln != crate::state::SemiInvuln::None {
+                        res_volatiles.push((spe, 8)); // fly/bounce/dig/dive/phantomforce duration=2
+                    }
+                    if mon.focus_punch_state > 0 {
+                        res_volatiles.push((spe, 9)); // focuspunch duration=1
+                    }
+                    if mon.beak_blast_charging {
+                        res_volatiles.push((spe, 10)); // beakblast duration=1 (if not removed in onAfterMove)
+                    }
+                    if mon.counter_kind > 0 {
+                        res_volatiles.push((spe, 11)); // counter/mirrorcoat duration=1
+                    }
                 }
             }
         }
@@ -54,6 +69,13 @@ impl BattleEngine {
                     self.rng.shuffle(&mut res_volatiles, i, j);
                 }
                 i = j;
+            }
+        }
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
+                if !mon.fainted && mon.two_turn_turns > 0 {
+                    mon.two_turn_turns -= 1;
+                }
             }
         }
         // 1. Weather countdown & weather residual effects (Sandstorm chip, Solar Power, Rain Dish, Dry Skin, Ice Body)
@@ -118,6 +140,11 @@ impl BattleEngine {
                                     || mon.has_type(TypeId::Ground)
                                     || mon.has_type(TypeId::Steel)
                                     || matches!(
+                                        mon.semi_invuln,
+                                        crate::state::SemiInvuln::Underground
+                                            | crate::state::SemiInvuln::Underwater
+                                    )
+                                    || matches!(
                                         ab.as_str(),
                                         "magicguard"
                                             | "sandrush"
@@ -169,48 +196,54 @@ impl BattleEngine {
             }
         }
 
-        // 2. Grassy Terrain heal & terrain expiry
-        if self.state.field.terrain == Terrain::Grassy {
-            let mut gt_sides = Vec::with_capacity(2);
-            for side in 0..2 {
-                if let Some(mon) = self.state.sides[side].active_mon(0) {
-                    if !mon.fainted && self.is_grounded(mon) {
-                        gt_sides.push(side);
+        // 2. Future Sight slotCondition (`futuremove`, onResidualOrder: 3 — BEFORE Wish Order 4,
+        //    Grassy Terrain heal Order 5, and Terrain expiry Order 27!)
+        {
+            let f0 = self.state.sides[0].future_sight_turns > 0;
+            let f1 = self.state.sides[1].future_sight_turns > 0;
+            let fs_order: Vec<usize> = match (f0, f1) {
+                (true, true) => {
+                    let s0 = self.cached_speed[0];
+                    let s1 = self.cached_speed[1];
+                    if s0 > s1 {
+                        vec![0, 1]
+                    } else if s1 > s0 {
+                        vec![1, 0]
+                    } else {
+                        let mut arr = [0usize, 1];
+                        self.rng.shuffle(&mut arr, 0, 2);
+                        arr.to_vec()
                     }
                 }
-            }
-            let ordered_gt = if gt_sides.len() == 2 {
-                self.speed_ordered_sides().to_vec()
-            } else {
-                gt_sides
+                (true, false) => vec![0],
+                (false, true) => vec![1],
+                (false, false) => Vec::new(),
             };
-            for side in ordered_gt {
-                if let Some(mon) = self.state.sides[side].active_mon(0) {
-                    if !mon.fainted && self.is_grounded(mon) {
-                        let heal = (mon.max_hp / 16).max(1);
-                        self.heal_mon(side, heal, "grassyterrain");
+            for target_side in fs_order {
+                if self.state.sides[target_side].future_sight_turns > 0 {
+                    self.state.sides[target_side].future_sight_turns -= 1;
+                    if self.state.sides[target_side].future_sight_turns == 0 {
+                        let src_side =
+                            self.state.sides[target_side].future_sight_source_side as usize;
+                        let src_mon = self.state.sides[target_side].future_sight_source_mon;
+                        self.emit_public(PkAIEvent::SlotCondition {
+                            side: pk_side(target_side),
+                            slot: Slot::A,
+                            condition: "futuremove".to_string(),
+                            active: false,
+                            source_mon: None,
+                            duration: None,
+                        });
+                        self.resolve_future_sight(target_side, src_side, src_mon);
+                        if self.check_winner().is_some() {
+                            return;
+                        }
                     }
-                }
-            }
-        }
-        if self.state.field.terrain != Terrain::None {
-            self.state.field.terrain_turns = self.state.field.terrain_turns.saturating_sub(1);
-            if self.state.field.terrain_turns == 0 {
-                self.state.field.terrain = Terrain::None;
-                self.emit_public(PkAIEvent::Terrain {
-                    terrain: crate::pkai::Terrain::None,
-                    source: "expire".to_string(),
-                    duration: None,
-                });
-                // Exact Showdown `Field.clearTerrain`: calls `eachEvent('TerrainChange')`!
-                self.each_event_update();
-                for s in 0..2 {
-                    self.check_mimicry(s);
                 }
             }
         }
 
-        // 2.5 Wish slotCondition (onResidualOrder: 4 — resolves before Leftovers/Burn/Leech Seed)
+        // 2.5 Wish slotCondition (onResidualOrder: 4 — resolves before Grassy Terrain/Leftovers/Burn/Leech Seed)
         for side in 0..2 {
             if self.state.sides[side].wish_turns > 0 {
                 self.state.sides[side].wish_turns -= 1;
@@ -226,6 +259,37 @@ impl BattleEngine {
                         duration: None,
                     });
                     self.heal_mon(side, whp, "wish");
+                }
+            }
+        }
+
+        // 2.6 Grassy Terrain heal (onResidualOrder: 5 subOrder: 2 — does NOT heal semi-invulnerable Pokémon!)
+        if self.state.field.terrain == Terrain::Grassy {
+            let mut gt_sides = Vec::with_capacity(2);
+            for side in 0..2 {
+                if let Some(mon) = self.state.sides[side].active_mon(0) {
+                    if !mon.fainted
+                        && self.is_grounded(mon)
+                        && mon.semi_invuln == crate::state::SemiInvuln::None
+                    {
+                        gt_sides.push(side);
+                    }
+                }
+            }
+            let ordered_gt = if gt_sides.len() == 2 {
+                self.speed_ordered_sides().to_vec()
+            } else {
+                gt_sides
+            };
+            for side in ordered_gt {
+                if let Some(mon) = self.state.sides[side].active_mon(0) {
+                    if !mon.fainted
+                        && self.is_grounded(mon)
+                        && mon.semi_invuln == crate::state::SemiInvuln::None
+                    {
+                        let heal = (mon.max_hp / 16).max(1);
+                        self.heal_mon(side, heal, "grassyterrain");
+                    }
                 }
             }
         }
@@ -1011,6 +1075,24 @@ impl BattleEngine {
                     active: false,
                     duration: None,
                 });
+            }
+        }
+
+        // Order 27: Terrain expiry (`onFieldResidualOrder: 27` — AFTER Future Sight / Grassy Terrain heal!)
+        if self.state.field.terrain != Terrain::None {
+            self.state.field.terrain_turns = self.state.field.terrain_turns.saturating_sub(1);
+            if self.state.field.terrain_turns == 0 {
+                self.state.field.terrain = Terrain::None;
+                self.emit_public(PkAIEvent::Terrain {
+                    terrain: crate::pkai::Terrain::None,
+                    source: "expire".to_string(),
+                    duration: None,
+                });
+                // Exact Showdown `Field.clearTerrain`: calls `eachEvent('TerrainChange')`!
+                self.each_event_update();
+                for s in 0..2 {
+                    self.check_mimicry(s);
+                }
             }
         }
 

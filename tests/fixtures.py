@@ -1092,7 +1092,7 @@ Timid Nature
 - Shadow Ball
 - Strength Sap
 
-Hydrapple @ Leftovers
+Hydrapple @ Big Root
 Ability: Regenerator
 Level: 50
 EVs: 32 HP / 32 SpA / 2 SpD
@@ -1371,6 +1371,254 @@ Modest Nature
 - Calm Mind
 - Misty Terrain
 """
+
+# Stage 3 parity teams exercising two-turn charge, semi-invulnerable, counter/delayed,
+# sleep/move-calling, and special Reg M-D moves (520/520 = 100%)
+TEAM_MOVES_5 = """\
+Meganium @ Meganiumite
+Ability: Overgrow
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Solar Beam
+- Solar Blade
+- Counter
+- Protect
+
+Archaludon @ Assault Vest
+Ability: Stamina
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Electro Shot
+- Flash Cannon
+- Dragon Pulse
+- Thunderbolt
+
+Gyarados @ Leftovers
+Ability: Intimidate
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Bounce
+- Dive
+- Waterfall
+- Earthquake
+
+Dragapult @ Focus Sash
+Ability: Clear Body
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Phantom Force
+- Dragon Claw
+- U-turn
+- Sucker Punch
+
+Garchomp @ Rocky Helmet
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Dig
+- Earthquake
+- Dragon Claw
+- Protect
+
+Toucannon @ Sitrus Berry
+Ability: Skill Link
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Beak Blast
+- Bullet Seed
+- Rock Blast
+- Roost
+"""
+
+TEAM_MOVES_6 = """\
+Clefable @ Life Orb
+Ability: Magic Guard
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Meteor Beam
+- Future Sight
+- Copycat
+- Focus Punch
+
+Snorlax @ Sitrus Berry
+Ability: Thick Fat
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Rest
+- Sleep Talk
+- Snore
+- Body Slam
+
+Dragonite @ Lum Berry
+Ability: Multiscale
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Fly
+- Extreme Speed
+- Earthquake
+- Roost
+
+Milotic @ Leftovers
+Ability: Marvel Scale
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Bold Nature
+- Mirror Coat
+- Scald
+- Recover
+- Aqua Ring
+
+Bastiodon @ Rocky Helmet
+Ability: Sturdy
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Metal Burst
+- Body Press
+- Iron Defense
+- Protect
+
+Mabosstiff @ Assault Vest
+Ability: Intimidate
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Comeuppance
+- Crunch
+- Play Rough
+- Fire Fang
+"""
+
+TEAM_MOVES_7 = """\
+Ditto @ Choice Scarf
+Ability: Imposter
+Level: 50
+EVs: 32 HP / 32 Spe / 2 Def
+Timid Nature
+- Transform
+
+Pawmot @ Focus Sash
+Ability: Natural Cure
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Revival Blessing
+- Double Shock
+- Close Combat
+- Fake Out
+
+Arcanine @ Charcoal
+Ability: Intimidate
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Burn Up
+- Flamethrower
+- Extreme Speed
+- Protect
+
+Morpeko @ Focus Band
+Ability: Hunger Switch
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Aura Wheel
+- Fling
+- Torment
+- Protect
+
+Cinderace @ Life Orb
+Ability: Libero
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Court Change
+- Pyro Ball
+- U-turn
+- Baton Pass
+
+Falinks @ Leftovers
+Ability: Defiant
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- No Retreat
+- Close Combat
+- First Impression
+- Throat Chop
+"""
+
+TEAM_MOVES_8 = """\
+Gardevoir @ Leftovers
+Ability: Trace
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Imprison
+- Magic Room
+- Moonblast
+- Psychic
+
+Slowbro @ Rocky Helmet
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Future Sight
+- Wonder Room
+- Scald
+- Slack Off
+
+Pelipper @ Damp Rock
+Ability: Drizzle
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Bold Nature
+- Stockpile
+- Spit Up
+- Swallow
+- Hurricane
+
+Grapploct @ Sitrus Berry
+Ability: Technician
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Octolock
+- Drain Punch
+- Sucker Punch
+- Protect
+
+Hydrapple @ Big Root
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Syrup Bomb
+- Fickle Beam
+- Giga Drain
+- Earth Power
+
+Staraptor @ Choice Band
+Ability: Reckless
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Sky Attack
+- Brave Bird
+- Close Combat
+- U-turn
+"""
+
 
 
 

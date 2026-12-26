@@ -628,6 +628,27 @@ pub fn is_implemented_move(id: &str) -> bool {
             | "wideguard"
             | "wonderroom"
             | "worryseed"
+            // Stage 3B: final 20 Reg M-D moves (520/520 = 100%)
+            | "beakblast"
+            | "bounce"
+            | "comeuppance"
+            | "copycat"
+            | "counter"
+            | "dig"
+            | "dive"
+            | "electroshot"
+            | "fly"
+            | "focuspunch"
+            | "futuresight"
+            | "metalburst"
+            | "meteorbeam"
+            | "mirrorcoat"
+            | "phantomforce"
+            | "skyattack"
+            | "sleeptalk"
+            | "snore"
+            | "solarbeam"
+            | "solarblade"
     )
 }
 
@@ -1697,7 +1718,9 @@ impl Dex {
         };
         let mut exp: i8 = 0;
         let check = |def: TypeId| -> Option<i8> {
-            let di = def.index()?;
+            let Some(di) = def.index() else {
+                return Some(0);
+            };
             match self.type_chart[ai][di] {
                 0 => None,
                 1 => Some(-1),

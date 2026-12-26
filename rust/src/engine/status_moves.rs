@@ -794,6 +794,19 @@ impl BattleEngine {
                 return (false, false);
             }
             self.state.field.gravity = 5;
+            // Gravity `onFieldStart` cancels Fly / Bounce (semi-invulnerable Sky) and Magnet Rise
+            for s in 0..2 {
+                if let Some(m) = self.state.sides[s].active_mon_mut(0) {
+                    if !m.fainted {
+                        if m.semi_invuln == crate::state::SemiInvuln::Sky {
+                            m.semi_invuln = crate::state::SemiInvuln::None;
+                            m.two_turn_move_idx = None;
+                            m.two_turn_turns = 0;
+                        }
+                        m.magnet_rise_turns = 0;
+                    }
+                }
+            }
             self.emit_public(PkAIEvent::FieldEffect {
                 effect: "gravity".to_string(),
                 active: true,
@@ -979,8 +992,32 @@ impl BattleEngine {
         }
         match mv.id.as_str() {
             "defog" => {
-                self.clear_hazards(side);
-                self.clear_hazards(opp);
+                let mut success = false;
+                let atk_infiltrator = self
+                    .eff_ability_id(&self.state.sides[side].pokemon[atk_id as usize])
+                    == "infiltrator";
+                let sub_blocks_eva = self.state.sides[opp].pokemon[opp_id as usize].substitute_hp
+                    > 0
+                    && !atk_infiltrator;
+                if !sub_blocks_eva && self.apply_stat_boost(opp, 6, -1, true) {
+                    success = true;
+                }
+                let had_own_haz = self.state.sides[side].stealth_rock
+                    || self.state.sides[side].spikes > 0
+                    || self.state.sides[side].toxic_spikes > 0
+                    || self.state.sides[side].sticky_web;
+                let had_opp_haz = self.state.sides[opp].stealth_rock
+                    || self.state.sides[opp].spikes > 0
+                    || self.state.sides[opp].toxic_spikes > 0
+                    || self.state.sides[opp].sticky_web;
+                if had_own_haz {
+                    self.clear_hazards(side);
+                    success = true;
+                }
+                if had_opp_haz {
+                    self.clear_hazards(opp);
+                    success = true;
+                }
                 if self.state.sides[opp].reflect > 0 {
                     self.state.sides[opp].reflect = 0;
                     self.emit_public(PkAIEvent::SideCondition {
@@ -1017,8 +1054,11 @@ impl BattleEngine {
                         duration: None,
                     });
                 }
-                self.apply_stat_boost(opp, 6, -1, true);
-                return (true, false);
+                if self.state.field.terrain != Terrain::None {
+                    self.set_terrain(Terrain::None, 0, "defog");
+                    success = true;
+                }
+                return (success, false);
             }
             "taunt" => {
                 // Exact Showdown `taunt.condition`: fails if already active or blocked by Aroma Veil;
@@ -1083,7 +1123,7 @@ impl BattleEngine {
                     return (false, false);
                 }
                 let cost = self.state.sides[side].pokemon[atk_id as usize].max_hp / 2;
-                self.apply_direct_damage(side, cost, "curse", false, 0);
+                self.apply_direct_damage(side, cost, "curse_self", false, 0);
                 self.state.sides[opp].pokemon[opp_id as usize].cursed = true;
                 self.emit_public(PkAIEvent::Volatile {
                     side: pk_side(opp),

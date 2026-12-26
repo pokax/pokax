@@ -186,12 +186,22 @@ pub(super) struct QueuedAction {
 
 #[derive(Clone, Debug)]
 pub(super) enum QueuedKind {
+    BeforeTurnMove {
+        mon_id: u8,
+        /// 1 = Counter, 2 = Mirror Coat
+        kind: u8,
+    },
     Switch {
         to_mon: u8,
     },
     MegaEvo {
         mon_id: u8,
         target_species_idx: usize,
+    },
+    PriorityChargeMove {
+        mon_id: u8,
+        /// 1 = Focus Punch, 2 = Beak Blast, 3 = Chilly Reception
+        kind: u8,
     },
     Move {
         mon_id: u8,
@@ -554,8 +564,11 @@ impl BattleEngine {
                 .position(|ms| ms.move_idx == tt_idx)
             {
                 mask[ACT_MOVE_BASE + tslot] = true;
-                return mask;
+            } else {
+                // E.g. Copycat called a two-turn charge move not in mon's 4 slots (`getMoves(lockedMove)` -> slot 0)
+                mask[ACT_MOVE_BASE] = true;
             }
+            return mask;
         }
         let can_mega = self
             .config
@@ -587,14 +600,20 @@ impl BattleEngine {
             .active_mon(0)
             .filter(|om| !om.fainted && om.imprison);
 
+        let has_choice_item = matches!(
+            self.eff_item_id(active),
+            "choiceband" | "choicespecs" | "choicescarf"
+        );
         let mut any_move = false;
         for (slot, ms) in active.moves_slice().iter().enumerate() {
             if ms.pp == 0 || ms.disabled {
                 continue;
             }
-            if let Some(locked) = active.choice_locked_slot {
-                if locked as usize != slot {
-                    continue;
+            if has_choice_item {
+                if let Some(locked) = active.choice_locked_slot {
+                    if locked as usize != slot {
+                        continue;
+                    }
                 }
             }
             if let Some(em) = encore_midx {
@@ -615,6 +634,9 @@ impl BattleEngine {
                 }
             }
             let md = &self.dex.moves[ms.move_idx];
+            if md.cant_use_twice && active.last_move_idx == Some(ms.move_idx) {
+                continue;
+            }
             if md.category == MoveCategory::Status && (has_av || taunted) {
                 continue;
             }

@@ -64,6 +64,10 @@ from tests.fixtures import (
     TEAM_MOVES_2,
     TEAM_MOVES_3,
     TEAM_MOVES_4,
+    TEAM_MOVES_5,
+    TEAM_MOVES_6,
+    TEAM_MOVES_7,
+    TEAM_MOVES_8,
     TEAM_PARITY_1,
     TEAM_PARITY_2,
     TEAM_PIVOT_1,
@@ -437,6 +441,7 @@ def _assert_showdown_parity_games(
                     "p2": {"name": "P2", "team": team2},
                 }
             )
+            ps_obs = ps_resp["obs"]
             ps_state = ps_resp["state"]
             step_i = 0
             while not env.engine.terminated and step_i < 150:
@@ -455,7 +460,14 @@ def _assert_showdown_parity_games(
                         act_idx = int(rng.choice(np.flatnonzero(ob["battle_mask"])))
                         pkai_act = decode_battle_action(act_idx)
                     acts[s] = act_idx
-                    ps_choices[s] = pkai_action_to_showdown(pkai_act, env.engine.party_order(s))
+                    choice_str = pkai_action_to_showdown(pkai_act, env.engine.party_order(s))
+                    if phase != Phase.TEAM_PREVIEW and act_idx < 8:
+                        side_key = "p1" if s == 0 else "p2"
+                        ps_req = (ps_obs.get("requests") or {}).get(side_key) or {}
+                        act_list = ps_req.get("active") or []
+                        if act_list and len(act_list[0].get("moves") or []) == 1:
+                            choice_str = "move 1"
+                    ps_choices[s] = choice_str
                 env.step((acts[0], acts[1]))
                 for s, side_name in ((0, "p1"), (1, "p2")):
                     if ps_choices[s] is not None:
@@ -510,13 +522,18 @@ def test_m23_abilities_parity_against_showdown() -> None:
 def test_m24_moves_and_volatiles_parity_against_showdown() -> None:
     env = pokax.make("champions_singles_regmd")
     rep = env.support_report()
-    assert rep["supported_moves"] >= 420
+    assert rep["supported_moves"] == rep["total_moves"] == 520
+    assert rep["unsupported_moves"] == []
+    assert rep["supported_items"] == rep["total_items"] == 178
+    assert rep["supported_abilities"] == rep["total_abilities"] == 236
     _assert_showdown_parity_games(TEAM_MOVES_1, TEAM_MOVES_2, num_games=35, seed_base=1100, tag="m24a")
     _assert_showdown_parity_games(TEAM_MOVES_3, TEAM_MOVES_4, num_games=35, seed_base=1200, tag="m24b")
+    _assert_showdown_parity_games(TEAM_MOVES_5, TEAM_MOVES_6, num_games=30, seed_base=1500, tag="m24c")
+    _assert_showdown_parity_games(TEAM_MOVES_7, TEAM_MOVES_8, num_games=30, seed_base=1600, tag="m24d")
 
 
 def test_m25_random_pool_regmd_fuzz_parity() -> None:
-    """Full random-pool Reg M-D fuzz parity (304 species, 427 moves, 178 items, 194 abilities)
+    """Full random-pool Reg M-D fuzz parity (318 species, 520/520 moves, 178/178 items, 236/236 abilities)
     verifying 100% legal action mask parity and 100% bit-exact PRNG/state parity vs Showdown."""
     import sys
 

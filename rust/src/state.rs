@@ -315,6 +315,7 @@ pub struct PokemonState {
     pub uproar_turns: u8,
     pub round_boosted: bool,
     pub two_turn_move_idx: Option<usize>,
+    pub two_turn_turns: u8,
     pub semi_invuln: SemiInvuln,
     pub focus_punch_state: u8,
     pub beak_blast_charging: bool,
@@ -479,6 +480,7 @@ impl PokemonState {
             uproar_turns: 0,
             round_boosted: false,
             two_turn_move_idx: None,
+            two_turn_turns: 0,
             semi_invuln: SemiInvuln::None,
             focus_punch_state: 0,
             beak_blast_charging: false,
@@ -625,6 +627,7 @@ impl PokemonState {
         self.uproar_turns = 0;
         self.round_boosted = false;
         self.two_turn_move_idx = None;
+        self.two_turn_turns = 0;
         self.semi_invuln = SemiInvuln::None;
         self.focus_punch_state = 0;
         self.beak_blast_charging = false;

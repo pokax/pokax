@@ -1182,8 +1182,8 @@ mod tests {
         eng.step_indices([0, 0]).unwrap();
 
         // Normalize max_hp/hp for exact deterministic tiebreak cases
-        for s in 0..2 {
-            for p in &mut eng.state.sides[s].pokemon {
+        for side_st in &mut eng.state.sides {
+            for p in &mut side_st.pokemon {
                 p.max_hp = 100;
                 p.hp = 100;
                 p.fainted = false;

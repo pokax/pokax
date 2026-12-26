@@ -11,7 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyDict, PyList};
 
-use crate::batch::{BatchObsBuffers, BatchObsSlicesMut, VecEngine};
+use crate::batch::{BatchObsSlicesMut, VecEngine};
 use crate::dex::Dex;
 use crate::encode::{
     encode_privileged, encode_tracker, EncodedObs, EVENT_HISTORY_FLAT, GLOBAL_DIM,
@@ -101,31 +101,6 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
     d.set_item("battle_mask", u8_to_bytearray(py, &bmask)?)?;
     d.set_item("phase", obs.phase)?;
     d.set_item("needs_action", obs.needs_action)?;
-    Ok(d)
-}
-
-fn batch_obs_to_pydict<'py>(
-    py: Python<'py>,
-    buf: &BatchObsBuffers,
-) -> PyResult<Bound<'py, PyDict>> {
-    let d = PyDict::new(py);
-    d.set_item("batch_size", buf.batch_size)?;
-    d.set_item("global", f32_to_bytearray(py, &buf.global)?)?;
-    d.set_item(
-        "pokemon_entities",
-        f32_to_bytearray(py, &buf.pokemon_entities)?,
-    )?;
-    d.set_item("pokemon_ids", i32_to_bytearray(py, &buf.pokemon_ids)?)?;
-    d.set_item("move_entities", f32_to_bytearray(py, &buf.move_entities)?)?;
-    d.set_item("move_ids", i32_to_bytearray(py, &buf.move_ids)?)?;
-    d.set_item("move_physics", f32_to_bytearray(py, &buf.move_physics)?)?;
-    d.set_item("event_history", f32_to_bytearray(py, &buf.event_history)?)?;
-    d.set_item("preview_mask", u8_to_bytearray(py, &buf.preview_mask)?)?;
-    d.set_item("battle_mask", u8_to_bytearray(py, &buf.battle_mask)?)?;
-    d.set_item("phase", i32_to_bytearray(py, &buf.phase)?)?;
-    d.set_item("needs_action", u8_to_bytearray(py, &buf.needs_action)?)?;
-    d.set_item("rewards", f32_to_bytearray(py, &buf.rewards)?)?;
-    d.set_item("terminated", u8_to_bytearray(py, &buf.terminated)?)?;
     Ok(d)
 }
 
@@ -539,11 +514,6 @@ impl PyTracker {
         })
     }
 
-    /// Backwards-compatible alias for `update`.
-    fn feed_pkai_json(&mut self, event_json: &str) -> PyResult<PyActionCandidate> {
-        self.update(event_json)
-    }
-
     /// Load & replay an entire `.pkai.jsonl` / `.zst` / `.gz` file directly inside Rust!
     fn feed_pkai_file(&mut self, path: &str) -> PyResult<PyActionCandidate> {
         let events =
@@ -746,7 +716,7 @@ struct RawBatchObsPtrs {
 pub struct PyVecEngine {
     inner: VecEngine,
     last_rewards: Vec<[f32; 2]>,
-    obs_buf: Option<BatchObsBuffers>,
+    last_terminated: Vec<u8>,
     action_scratch: Vec<[usize; 2]>,
 }
 
@@ -776,7 +746,7 @@ impl PyVecEngine {
         Ok(Self {
             inner,
             last_rewards: vec![[0.0, 0.0]; num_envs],
-            obs_buf: None,
+            last_terminated: vec![0u8; num_envs],
             action_scratch: vec![[0, 0]; num_envs],
         })
     }
@@ -784,13 +754,6 @@ impl PyVecEngine {
     #[getter]
     fn num_envs(&self) -> usize {
         self.inner.engines.len()
-    }
-
-    fn step_indices(&mut self, py: Python<'_>, actions: Vec<[usize; 2]>) -> PyResult<()> {
-        let inner = &mut self.inner;
-        let last_rewards = &mut self.last_rewards;
-        py.detach(|| inner.step_into(&actions, last_rewards))
-            .map_err(PyValueError::new_err)
     }
 
     /// Zero-copy step: reads any C-contiguous native-endian `int64` buffer of `B * 2` elements
@@ -837,37 +800,8 @@ impl PyVecEngine {
         let inner = &mut self.inner;
         let actions_ref = &self.action_scratch;
         let last_rewards = &mut self.last_rewards;
-        py.detach(|| inner.step_into(actions_ref, last_rewards))
-            .map_err(PyValueError::new_err)
-    }
-
-    /// Zero-Python-list step: accepts raw native-endian contiguous `int64` bytes of shape `(B, 2)`.
-    fn step_bytes(&mut self, py: Python<'_>, data: &[u8]) -> PyResult<()> {
-        let n = self.inner.engines.len();
-        let expected = n * 2 * std::mem::size_of::<i64>();
-        if data.len() != expected {
-            return Err(PyValueError::new_err(format!(
-                "expected {} bytes for ({}, 2) int64 actions, got {}",
-                expected,
-                n,
-                data.len()
-            )));
-        }
-        self.action_scratch.resize(n, [0, 0]);
-        for (slot, pair) in self.action_scratch.iter_mut().zip(data.chunks_exact(16)) {
-            let a0 = i64::from_ne_bytes(pair[0..8].try_into().unwrap());
-            let a1 = i64::from_ne_bytes(pair[8..16].try_into().unwrap());
-            if a0 < 0 || a1 < 0 {
-                return Err(PyValueError::new_err(format!(
-                    "negative action index ({a0}, {a1})"
-                )));
-            }
-            *slot = [a0 as usize, a1 as usize];
-        }
-        let inner = &mut self.inner;
-        let actions = &self.action_scratch;
-        let last_rewards = &mut self.last_rewards;
-        py.detach(|| inner.step_into(actions, last_rewards))
+        let last_terminated = &mut self.last_terminated;
+        py.detach(|| inner.step_into(actions_ref, last_rewards, last_terminated))
             .map_err(PyValueError::new_err)
     }
 
@@ -976,6 +910,7 @@ impl PyVecEngine {
 
         let inner = &self.inner;
         let last_rewards = &self.last_rewards;
+        let last_terminated = &self.last_terminated;
         let res = py.detach(move || {
             // SAFETY: All 13 buffers are pinned by `pinned`, pairwise disjoint, writable,
             // C-contiguous, properly aligned, and exact length for `b` environments.
@@ -996,27 +931,18 @@ impl PyVecEngine {
                     terminated: ptrs.terminated.into_mut_slice(),
                 }
             };
-            inner.observe_batch_slices(privileged, Some(last_rewards), slices)
+            inner.observe_batch_slices(
+                privileged,
+                Some(last_rewards),
+                Some(last_terminated),
+                slices,
+            )
         });
 
         for p in pinned {
             p.buf.release(py);
         }
         res.map_err(PyValueError::new_err)
-    }
-
-    #[pyo3(signature = (privileged=false))]
-    fn observe_batch_raw<'py>(
-        &mut self,
-        py: Python<'py>,
-        privileged: bool,
-    ) -> PyResult<Bound<'py, PyDict>> {
-        let b = self.inner.engines.len();
-        let inner = &self.inner;
-        let last_rewards = &self.last_rewards;
-        let obs_buf = self.obs_buf.get_or_insert_with(|| BatchObsBuffers::new(b));
-        py.detach(|| inner.observe_batch_into(privileged, Some(last_rewards), obs_buf));
-        batch_obs_to_pydict(py, obs_buf)
     }
 }
 

@@ -7,7 +7,7 @@ from pokax.singles_63.action import (
     encode_battle_action,
     encode_preview_order,
 )
-from pokax.singles_63.config import CHAMPIONS_REG_MD, CHAMPIONS_REG_MD_OTS, SV_BSS
+from pokax.singles_63.config import CHAMPIONS_REG_MD, CHAMPIONS_REG_MD_OTS
 from pokax.singles_63.env import Singles63Env, Singles63VecEnv
 from pokax.singles_63.preview_game import (
     expected_best_response,
@@ -19,7 +19,6 @@ __all__ = [
     "BattleAction",
     "CHAMPIONS_REG_MD",
     "CHAMPIONS_REG_MD_OTS",
-    "SV_BSS",
     "Singles63Env",
     "Singles63VecEnv",
     "decode_battle_action",

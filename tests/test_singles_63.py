@@ -170,7 +170,7 @@ def test_arena_split_actor_and_pkai_zst_replay_equivalence(tmp_path: Path) -> No
     write_pkai_jsonl(jsonl_path, p1_stream)
     tracker = Tracker(env2.dex, 0)
     for ev in read_pkai_jsonl(jsonl_path):
-        tracker.feed_pkai_json(json.dumps(ev))
+        tracker.update(json.dumps(ev))
 
     obs_engine = env2.observe(0)
     obs_tracker = decode_single_obs(tracker.observe_raw())
@@ -206,8 +206,6 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
 
 
 def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
-    from pokax.singles_63.observation import decode_batch_obs
-
     vec_a = pokax.make(
         "champions_singles_regmd",
         num_envs=8,
@@ -223,14 +221,7 @@ def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
         reuse_buffers=True,
     )
 
-    # 1. Bit-exact parity between observe_batch_into (zero-copy) and legacy observe_batch_raw
-    for priv in (False, True):
-        obs_into = vec_a.observe(privileged=priv)
-        obs_raw = decode_batch_obs(vec_a._vec.observe_batch_raw(privileged=priv))
-        for k in obs_raw:
-            np.testing.assert_array_equal(obs_into[k], obs_raw[k], err_msg=f"priv={priv} key={k}")
-
-    # 2. Non-aliasing guarantee when reuse_buffers=False vs in-place reuse when reuse_buffers=True
+    # 1. Non-aliasing guarantee when reuse_buffers=False vs in-place reuse when reuse_buffers=True
     obs_a0 = vec_a.observe()
     snap_a0 = obs_a0["global"].copy()
     obs_b0 = vec_b.observe()
@@ -248,7 +239,7 @@ def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
     # JAX arrays must remain immutable even when internal staging buffer is reused
     np.testing.assert_array_equal(np.asarray(obs_jax0["global"]), snap_jax0)
 
-    # 3. Direct zero-copy write into slices of a pre-allocated (T, B, ...) rollout buffer
+    # 2. Direct zero-copy write into slices of a pre-allocated (T, B, ...) rollout buffer
     horizon = 4
     specs_buf = vec_a.alloc_obs_buffers()
     rollout = {k: np.empty((horizon, *v.shape), dtype=v.dtype) for k, v in specs_buf.items()}
@@ -262,6 +253,23 @@ def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
         obs_a1 = step_slice
         for k in obs_b1:
             np.testing.assert_array_equal(rollout[k][t], obs_b1[k], err_msg=f"t={t} key={k}")
+
+    # 3. Auto-reset MUST surface terminated=True on the exact terminal transition step while
+    #    simultaneously resetting the env to TeamPreview (phase == 0) with non-zero zero-sum rewards.
+    saw_autoreset_terminal = False
+    for _ in range(120):
+        p_act = np.argmax(obs_b1["preview_mask"], axis=-1)
+        b_act = np.argmax(obs_b1["battle_mask"], axis=-1)
+        acts = np.where(obs_b1["phase"][:, None] == 0, p_act, b_act).astype(np.int64)
+        obs_b1 = vec_b.step(acts)
+        term_idx = np.flatnonzero(obs_b1["terminated"])
+        if len(term_idx) > 0:
+            saw_autoreset_terminal = True
+            for i in term_idx:
+                assert obs_b1["phase"][i] == int(Phase.TEAM_PREVIEW)
+                assert abs(float(obs_b1["rewards"][i, 0] + obs_b1["rewards"][i, 1])) < 1e-6
+            break
+    assert saw_autoreset_terminal, "Expected at least one auto-reset terminal transition within 120 steps"
 
     # 4. Rust buffer validation: overlapping, read-only, and wrong-dtype buffers are rejected
     bad_overlap = vec_a.alloc_obs_buffers()

@@ -33,18 +33,3 @@ CHAMPIONS_REG_MD_OTS = RulesetConfig(
     item_clause=True,
     max_turns=200,
 )
-
-# Forward-compatible preset illustrating zero-effort switching to mainline SV BSS rules
-SV_BSS = RulesetConfig(
-    format_id="gen9battlestadiumsingles",
-    shape=SINGLES_63_SHAPE,
-    stat_system="mainline_ev_iv",
-    status_ruleset="gen9_mainline",
-    gimmick="tera_only",
-    pp_ruleset="standard",
-    open_team_sheets=False,
-    level_cap=50,
-    species_clause=True,
-    item_clause=True,
-    max_turns=200,
-)

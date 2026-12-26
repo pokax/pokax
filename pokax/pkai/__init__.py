@@ -1,4 +1,4 @@
-"""PkAI v1.0 thin Python façade backed 100% by Rust `pokax._core.pkai`
+"""PkAI v3.0 thin Python façade backed 100% by Rust `pokax._core.pkai`
 (modeled after Equim-chan/Mortal's `libriichi.mjai`)."""
 
 from pokax._core.pkai import (
@@ -8,7 +8,7 @@ from pokax._core.pkai import (
     ShowdownAdapter,
 )
 from pokax.pkai.io import read_pkai_jsonl, write_pkai_jsonl
-from pokax.pkai.ps_adapter import ShowdownToPkAIAdapter, pkai_action_to_showdown
+from pokax.pkai.ps_adapter import pkai_action_to_showdown
 from pokax.pkai.schema import (
     action_joint,
     action_move,
@@ -24,7 +24,6 @@ __all__ = [
     "ActionCandidate",
     "ReplayLoader",
     "ShowdownAdapter",
-    "ShowdownToPkAIAdapter",
     "action_joint",
     "action_move",
     "action_noop",

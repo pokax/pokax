@@ -20,7 +20,6 @@ class Singles63Env(PokeEnv):
     observation: ClassVar[ModuleType] = observation
     CHAMPIONS_REG_MD: ClassVar[RulesetConfig] = config.CHAMPIONS_REG_MD
     CHAMPIONS_REG_MD_OTS: ClassVar[RulesetConfig] = config.CHAMPIONS_REG_MD_OTS
-    SV_BSS: ClassVar[RulesetConfig] = config.SV_BSS
     DEFAULT_CONFIG: ClassVar[RulesetConfig] = config.CHAMPIONS_REG_MD
 
 

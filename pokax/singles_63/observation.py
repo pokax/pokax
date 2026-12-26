@@ -129,57 +129,6 @@ def to_jax_obs(obs: Dict[str, np.ndarray]) -> Dict[str, Any]:
     return {k: jnp.asarray(v) for k, v in obs.items()}
 
 
-def decode_batch_obs(raw: Dict[str, Any], *, as_jax: bool = False) -> Dict[str, Any]:
-    """Decode zero-copy Rust batched bytearrays from `VecEngine.observe_batch_raw`."""
-    b = int(raw["batch_size"])
-    return {
-        "global": _to_array(raw["global"], np.float32, (b, 2, GLOBAL_DIM), as_jax=as_jax),
-        "pokemon_entities": _to_array(
-            raw["pokemon_entities"],
-            np.float32,
-            (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MON_FEAT_DIM),
-            as_jax=as_jax,
-        ),
-        "pokemon_ids": _to_array(
-            raw["pokemon_ids"],
-            np.int32,
-            (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, 3),
-            as_jax=as_jax,
-        ),
-        "move_entities": _to_array(
-            raw["move_entities"],
-            np.float32,
-            (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES, MOVE_FEAT_DIM),
-            as_jax=as_jax,
-        ),
-        "move_ids": _to_array(
-            raw["move_ids"],
-            np.int32,
-            (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES),
-            as_jax=as_jax,
-        ),
-        "move_physics": _to_array(
-            raw["move_physics"], np.float32, (b, 2, MAX_MOVES, MOVE_PHYSICS_DIM), as_jax=as_jax
-        ),
-        "event_history": _to_array(
-            raw["event_history"],
-            np.float32,
-            (b, 2, EVENT_HISTORY_LEN, EVENT_FEAT_DIM),
-            as_jax=as_jax,
-        ),
-        "preview_mask": _to_array(
-            raw["preview_mask"], np.bool_, (b, 2, PREVIEW_ACTION_DIM), as_jax=as_jax
-        ),
-        "battle_mask": _to_array(
-            raw["battle_mask"], np.bool_, (b, 2, BATTLE_ACTION_DIM), as_jax=as_jax
-        ),
-        "phase": _to_array(raw["phase"], np.int32, (b,), as_jax=as_jax),
-        "needs_action": _to_array(raw["needs_action"], np.bool_, (b, 2), as_jax=as_jax),
-        "rewards": _to_array(raw["rewards"], np.float32, (b, 2), as_jax=as_jax),
-        "terminated": _to_array(raw["terminated"], np.bool_, (b,), as_jax=as_jax),
-    }
-
-
 def extract_preview_obs(obs: Dict[str, Any]) -> Dict[str, Any]:
     """Slice out ONLY Team-Preview-relevant tensors for a standalone Team Preview Neural Network."""
     return {

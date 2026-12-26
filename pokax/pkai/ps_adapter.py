@@ -7,9 +7,6 @@ from typing import Any, Dict, Sequence, Union
 
 from pokax._core.pkai import ShowdownAdapter, action_json_to_showdown
 
-# Alias kept for ergonomics & backwards compatibility
-ShowdownToPkAIAdapter = ShowdownAdapter
-
 
 def pkai_action_to_showdown(
     action: Union[str, Dict[str, Any]],
@@ -20,4 +17,4 @@ def pkai_action_to_showdown(
     return str(action_json_to_showdown(act_json, [int(x) for x in party_order]))
 
 
-__all__ = ["ShowdownAdapter", "ShowdownToPkAIAdapter", "pkai_action_to_showdown"]
+__all__ = ["ShowdownAdapter", "pkai_action_to_showdown"]

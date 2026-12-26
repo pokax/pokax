@@ -2192,12 +2192,8 @@ mod tests {
 
     #[test]
     fn static_feature_tables_align_with_entity_ids_and_zero_pad_row_0() {
-        let json = std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/pokax/data/formats/gen9championsbssregmd.json"
-        ))
-        .expect("reg M-D format json must exist");
-        let dex = Dex::from_json(&json).expect("valid dex json");
+        let json = include_str!("../tests/fixtures/mini_regmd_dex.json");
+        let dex = Dex::from_json(json).expect("valid mini_regmd_dex.json");
         let t = dex.static_feature_tables();
 
         assert_eq!(t.num_species, dex.species.len());
@@ -2226,8 +2222,8 @@ mod tests {
             .iter()
             .all(|&v| v == 0.0));
 
-        // Verify a concrete species (Charizard: Fire/Flying, can_mega=1, is_mega=0)
-        let chari_i = dex.species_idx("charizard").expect("charizard in reg M-D");
+        // Verify Charizard (Fire/Flying, can_mega=1, is_mega=0) and Mega Y (is_mega=1)
+        let chari_i = dex.species_idx("charizard").expect("charizard present");
         let chari_row = (chari_i + 1) * SPECIES_STATIC_DIM;
         assert_eq!(
             t.species_features[chari_row + 6 + TypeId::Fire as usize],
@@ -2239,6 +2235,14 @@ mod tests {
         );
         assert_eq!(t.species_features[chari_row + 25], 0.0); // is_mega
         assert_eq!(t.species_features[chari_row + 26], 1.0); // can_mega
+
+        let mega_i = dex.species_idx("charizardmegay").expect("mega y present");
+        let mega_row = (mega_i + 1) * SPECIES_STATIC_DIM;
+        assert_eq!(t.species_features[mega_row + 25], 1.0); // is_mega
+
+        // Verify item mega_stone flag
+        let stone_i = dex.item_idx("charizarditey").expect("stone present");
+        assert_eq!(t.item_features[(stone_i + 1) * ITEM_STATIC_DIM], 1.0);
 
         // Verify all floats are finite
         assert!(t.species_features.iter().all(|v| v.is_finite()));

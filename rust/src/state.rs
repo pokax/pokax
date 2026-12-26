@@ -168,6 +168,7 @@ pub struct PokemonState {
     pub cursed: bool,
     pub trapped_by_move: bool,
     pub throat_chop_turns: u8,
+    pub heal_block_turns: u8,
     pub encore_turns: u8,
     pub encore_move_idx: Option<usize>,
     pub disable_turns: u8,
@@ -176,6 +177,11 @@ pub struct PokemonState {
     pub destiny_bond: bool,
     pub glaive_rush: bool,
     pub chilly_reception_vol: bool,
+    pub must_recharge: bool,
+    pub locked_move_turns: u8,
+    pub locked_move_slot: Option<u8>,
+    pub partially_trapped_turns: u8,
+    pub partially_trapped_band: bool,
     pub active_move_actions: u8,
     /// Champions (`data/mods/champions/scripts.js:302`) resets `timesAttacked` on switch-out!
     pub times_attacked: u8,
@@ -305,6 +311,7 @@ impl PokemonState {
             cursed: false,
             trapped_by_move: false,
             throat_chop_turns: 0,
+            heal_block_turns: 0,
             encore_turns: 0,
             encore_move_idx: None,
             disable_turns: 0,
@@ -313,6 +320,11 @@ impl PokemonState {
             destiny_bond: false,
             glaive_rush: false,
             chilly_reception_vol: false,
+            must_recharge: false,
+            locked_move_turns: 0,
+            locked_move_slot: None,
+            partially_trapped_turns: 0,
+            partially_trapped_band: false,
             active_move_actions: 0,
             times_attacked: 0,
             damaged_by_foe_this_turn: false,
@@ -384,6 +396,7 @@ impl PokemonState {
     }
 
     pub fn clear_volatiles_on_switch_out(&mut self) {
+        self.ability_idx = self.base_ability_idx;
         self.boosts = [0; 7];
         self.protect_counter = 0;
         self.stall_turns = 0;
@@ -394,6 +407,7 @@ impl PokemonState {
         self.cursed = false;
         self.trapped_by_move = false;
         self.throat_chop_turns = 0;
+        self.heal_block_turns = 0;
         self.encore_turns = 0;
         self.encore_move_idx = None;
         self.disable_turns = 0;
@@ -402,6 +416,11 @@ impl PokemonState {
         self.destiny_bond = false;
         self.glaive_rush = false;
         self.chilly_reception_vol = false;
+        self.must_recharge = false;
+        self.locked_move_turns = 0;
+        self.locked_move_slot = None;
+        self.partially_trapped_turns = 0;
+        self.partially_trapped_band = false;
         self.active_move_actions = 0;
         self.times_attacked = 0;
         self.damaged_by_foe_this_turn = false;

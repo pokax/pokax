@@ -201,6 +201,7 @@ pub struct MoveData {
     pub self_switch: bool,
     pub boosts: BoostsDelta,
     pub self_boosts: BoostsDelta,
+    pub self_boost_always: BoostsDelta,
     pub secondaries: Vec<SecondaryEffect>,
     pub contact: bool,
     pub protectable: bool,
@@ -212,7 +213,12 @@ pub struct MoveData {
     pub punching: bool,
     pub biting: bool,
     pub bullet: bool,
+    pub recharge: bool,
+    pub locked_move: bool,
+    pub force_switch: bool,
+    pub ohko: Option<String>,
     pub gravity_blocked: bool,
+    pub heal_flag: bool,
     pub bypass_sub: bool,
     pub fail_encore: bool,
     pub multi_accuracy: bool,
@@ -1008,6 +1014,18 @@ impl Dex {
 
                 let boosts = parse_boosts(mv.get("boosts"));
                 let self_boosts = parse_boosts(mv.get("self").and_then(|s| s.get("boosts")));
+                let self_boost_always = parse_boosts(mv.get("selfBoost").and_then(|s| s.get("boosts")));
+                let locked_move = mv
+                    .get("self")
+                    .and_then(|s| s.get("volatileStatus"))
+                    .and_then(|v| v.as_str())
+                    == Some("lockedmove");
+                let force_switch = mv.get("forceSwitch").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ohko = match mv.get("ohko") {
+                    Some(serde_json::Value::Bool(true)) => Some("normal".to_string()),
+                    Some(serde_json::Value::String(s)) => Some(s.to_ascii_lowercase()),
+                    _ => None,
+                };
 
                 let parse_sec = |sec: &serde_json::Value| -> Option<SecondaryEffect> {
                     if !sec.is_object() {
@@ -1092,6 +1110,7 @@ impl Dex {
                     self_switch,
                     boosts,
                     self_boosts,
+                    self_boost_always,
                     secondaries,
                     contact: flag("contact"),
                     protectable: flag("protect"),
@@ -1103,7 +1122,12 @@ impl Dex {
                     punching: flag("punch"),
                     biting: flag("bite"),
                     bullet: flag("bullet"),
+                    recharge: flag("recharge"),
+                    locked_move,
+                    force_switch,
+                    ohko,
                     gravity_blocked: flag("gravity"),
+                    heal_flag: flag("heal"),
                     bypass_sub: flag("bypasssub"),
                     fail_encore: flag("failencore"),
                     multi_accuracy: mv.get("multiaccuracy").and_then(|v| v.as_bool()).unwrap_or(false),
@@ -1149,9 +1173,10 @@ impl Dex {
                 self_switch: false,
                 boosts: BoostsDelta::default(),
                 self_boosts: BoostsDelta::default(),
+                self_boost_always: BoostsDelta::default(),
                 secondaries: Vec::new(),
                 contact: true,
-                protectable: false,
+                protectable: true,
                 sound: false,
                 pulse: false,
                 powder: false,
@@ -1160,7 +1185,12 @@ impl Dex {
                 punching: false,
                 biting: false,
                 bullet: false,
+                recharge: false,
+                locked_move: false,
+                force_switch: false,
+                ohko: None,
                 gravity_blocked: false,
+                heal_flag: false,
                 bypass_sub: false,
                 fail_encore: false,
                 multi_accuracy: false,

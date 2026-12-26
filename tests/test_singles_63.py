@@ -501,6 +501,21 @@ def test_m24_moves_and_volatiles_parity_against_showdown() -> None:
     _assert_showdown_parity_games(TEAM_MOVES_3, TEAM_MOVES_4, num_games=35, seed_base=1200, tag="m24b")
 
 
+def test_m25_random_pool_regmd_fuzz_parity() -> None:
+    """Full random-pool Reg M-D fuzz parity (304 species, 427 moves, 178 items, 194 abilities)
+    verifying 100% legal action mask parity and 100% bit-exact PRNG/state parity vs Showdown."""
+    import sys
+
+    scripts_dir = str((Path(__file__).resolve().parent.parent / "scripts"))
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    from fuzz_parity import run_fuzz
+
+    rc = run_fuzz(num_games=25, seed=2000, stop_on_fail=True, max_steps=160)
+    assert rc == 0
+
+
+
 
 
 

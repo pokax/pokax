@@ -1,0 +1,29 @@
+[package]
+name = "pokax"
+version = "0.1.0"
+edition = "2021"
+description = "Pokémon Champions battle simulator with Rust exact core, PkAI protocol, and Mahjax-style Python/JAX architecture"
+license = "MIT"
+
+[lib]
+name = "pokax"
+path = "rust/src/lib.rs"
+crate-type = ["rlib", "cdylib"]
+
+[features]
+default = []
+python = ["dep:pyo3"]
+python-module = ["python", "pyo3/abi3-py312"]
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+rayon = "1"
+zstd = "0.13"
+flate2 = "1"
+pyo3 = { version = "0.30", features = ["extension-module"], optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

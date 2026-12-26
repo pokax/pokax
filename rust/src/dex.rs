@@ -1,0 +1,1285 @@
+//! Data-driven Dex loaded from pinned Pokémon Showdown format exports
+//! (`pokax/data/formats/<format>.json`) plus explicit Support Honesty Gate.
+
+use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
+
+pub const NUM_TYPES: usize = 18;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum TypeId {
+    Normal = 0,
+    Fighting = 1,
+    Flying = 2,
+    Poison = 3,
+    Ground = 4,
+    Rock = 5,
+    Bug = 6,
+    Ghost = 7,
+    Steel = 8,
+    Fire = 9,
+    Water = 10,
+    Grass = 11,
+    Electric = 12,
+    Psychic = 13,
+    Ice = 14,
+    Dragon = 15,
+    Dark = 16,
+    Fairy = 17,
+    Typeless = 18,
+}
+
+impl TypeId {
+    pub fn from_name(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "normal" => Self::Normal,
+            "fighting" => Self::Fighting,
+            "flying" => Self::Flying,
+            "poison" => Self::Poison,
+            "ground" => Self::Ground,
+            "rock" => Self::Rock,
+            "bug" => Self::Bug,
+            "ghost" => Self::Ghost,
+            "steel" => Self::Steel,
+            "fire" => Self::Fire,
+            "water" => Self::Water,
+            "grass" => Self::Grass,
+            "electric" => Self::Electric,
+            "psychic" => Self::Psychic,
+            "ice" => Self::Ice,
+            "dragon" => Self::Dragon,
+            "dark" => Self::Dark,
+            "fairy" => Self::Fairy,
+            _ => Self::Typeless,
+        }
+    }
+
+    pub fn index(self) -> Option<usize> {
+        let idx = self as usize;
+        if idx < NUM_TYPES { Some(idx) } else { None }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MoveCategory {
+    Physical = 0,
+    Special = 1,
+    Status = 2,
+}
+
+impl MoveCategory {
+    pub fn from_name(s: &str) -> Self {
+        match s {
+            "Physical" => Self::Physical,
+            "Special" => Self::Special,
+            _ => Self::Status,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SupportStatus {
+    /// Data-driven only (zero custom Showdown callbacks and no core_ref).
+    Generic,
+    /// Explicitly implemented in pokax battle engine.
+    Implemented,
+    /// Not yet implemented: reported honestly, never silently approximated.
+    Unsupported,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupportSummary {
+    pub format_id: String,
+    pub total_moves: usize,
+    pub supported_moves: usize,
+    pub generic_moves: usize,
+    pub implemented_moves: usize,
+    pub unsupported_moves: Vec<String>,
+    pub total_items: usize,
+    pub supported_items: usize,
+    pub unsupported_items: Vec<String>,
+    pub total_abilities: usize,
+    pub supported_abilities: usize,
+    pub unsupported_abilities: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SpeciesData {
+    pub idx: u16, // 1-based in embeddings (0 = unknown)
+    pub id: String,
+    pub name: String,
+    pub base_species: String,
+    pub types: [TypeId; 2],
+    pub has_second_type: bool,
+    pub base_stats: [u16; 6], // hp, atk, def, spa, spd, spe
+    pub abilities: Vec<String>,
+    pub weight_kg: f32,
+    pub is_mega: bool,
+    pub battle_only: Option<String>,
+    pub required_item: Option<String>,
+    pub gender: String,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BoostsDelta {
+    pub values: [i8; 7], // atk, def, spa, spd, spe, acc, eva
+}
+
+impl BoostsDelta {
+    pub fn is_empty(&self) -> bool {
+        self.values.iter().all(|&v| v == 0)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct SecondaryEffect {
+    pub chance: u8, // 1..=100
+    pub status: Option<String>,
+    pub volatile_status: Option<String>,
+    pub boosts: BoostsDelta,
+    pub self_boosts: BoostsDelta,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MultiHit {
+    Single,
+    Fixed(u8),
+    Range(u8, u8),
+}
+
+#[derive(Clone, Debug)]
+pub struct MoveData {
+    pub idx: u16, // 1-based (0 = unknown)
+    pub id: String,
+    pub name: String,
+    pub move_type: TypeId,
+    pub category: MoveCategory,
+    pub base_power: u16,
+    pub accuracy: u16, // 0 = always hits (true)
+    pub pp: u8,
+    pub no_pp_boosts: bool,
+    pub priority: i8,
+    pub crit_ratio: u8,
+    pub will_crit: bool,
+    pub target: String,
+    pub drain: Option<(u8, u8)>,
+    pub recoil: Option<(u8, u8)>,
+    pub heal: Option<(u8, u8)>,
+    pub multihit: MultiHit,
+    pub status: Option<String>,
+    pub volatile_status: Option<String>,
+    pub weather: Option<String>,
+    pub terrain: Option<String>,
+    pub side_condition: Option<String>,
+    pub pseudo_weather: Option<String>,
+    pub self_switch: bool,
+    pub boosts: BoostsDelta,
+    pub self_boosts: BoostsDelta,
+    pub secondary: Option<SecondaryEffect>,
+    pub contact: bool,
+    pub protectable: bool,
+    pub sound: bool,
+    pub defrost: bool,
+    pub slicing: bool,
+    pub punching: bool,
+    pub biting: bool,
+    pub bullet: bool,
+    pub ignore_immunity_false: bool,
+    pub ignore_defensive: bool,
+    pub override_defensive_stat: Option<u8>,
+    pub override_offensive_stat: Option<u8>,
+    pub callbacks: Vec<String>,
+    pub core_ref: bool,
+    pub support: SupportStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct ItemData {
+    pub idx: u16,
+    pub id: String,
+    pub name: String,
+    pub mega_evolves: Option<String>,
+    pub mega_stone: Option<String>,
+    pub is_berry: bool,
+    pub callbacks: Vec<String>,
+    pub core_ref: bool,
+    pub support: SupportStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct AbilityData {
+    pub idx: u16,
+    pub id: String,
+    pub name: String,
+    pub callbacks: Vec<String>,
+    pub core_ref: bool,
+    pub support: SupportStatus,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NatureData {
+    pub plus: Option<usize>,  // 1..=5 (atk..spe)
+    pub minus: Option<usize>, // 1..=5
+}
+
+#[derive(Clone, Debug)]
+pub struct TeamSet {
+    pub name: String,
+    pub species: String,
+    pub item: String,
+    pub ability: String,
+    pub moves: Vec<String>,
+    pub nature: String,
+    pub evs: [u8; 6], // Stat Points (0..=32) in Champions, EVs (0..=252) in mainline
+    pub ivs: [u8; 6],
+    pub gender: String,
+    pub level: u8,
+}
+
+pub struct Dex {
+    pub format_id: String,
+    pub format_name: String,
+    pub showdown_commit: String,
+    pub species: Vec<SpeciesData>,
+    pub species_by_id: HashMap<String, usize>,
+    pub moves: Vec<MoveData>,
+    pub moves_by_id: HashMap<String, usize>,
+    pub items: Vec<ItemData>,
+    pub items_by_id: HashMap<String, usize>,
+    pub abilities: Vec<AbilityData>,
+    pub abilities_by_id: HashMap<String, usize>,
+    pub natures: HashMap<String, NatureData>,
+    /// `type_chart[attack_type][defense_type]`: 0 = immune, 1 = 0.5x, 2 = 1x, 4 = 2x
+    pub type_chart: [[u8; NUM_TYPES]; NUM_TYPES],
+    /// Mega lookup: `(base_species_id, item_id) -> mega_species_idx`
+    pub mega_table: HashMap<(String, String), usize>,
+    pub learnsets: HashMap<String, Vec<String>>,
+}
+
+pub fn to_id(s: &str) -> String {
+    s.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn stat_index_non_hp(name: &str) -> Option<usize> {
+    match name {
+        "atk" => Some(1),
+        "def" => Some(2),
+        "spa" => Some(3),
+        "spd" => Some(4),
+        "spe" => Some(5),
+        _ => None,
+    }
+}
+
+fn parse_boosts(v: Option<&serde_json::Value>) -> BoostsDelta {
+    let mut b = BoostsDelta::default();
+    if let Some(obj) = v.and_then(|x| x.as_object()) {
+        for (k, val) in obj {
+            let delta = val.as_i64().unwrap_or(0) as i8;
+            match k.as_str() {
+                "atk" => b.values[0] = delta,
+                "def" => b.values[1] = delta,
+                "spa" => b.values[2] = delta,
+                "spd" => b.values[3] = delta,
+                "spe" => b.values[4] = delta,
+                "accuracy" => b.values[5] = delta,
+                "evasion" => b.values[6] = delta,
+                _ => {}
+            }
+        }
+    }
+    b
+}
+
+/// Moves with custom Showdown callbacks that are genuinely implemented in `engine.rs` (M1).
+/// Every entry here is strictly audited against `rust/src/engine.rs` (zero inflated claims).
+pub fn is_implemented_move(id: &str) -> bool {
+    matches!(
+        id,
+        "protect"
+            | "detect"
+            | "substitute"
+            | "stealthrock"
+            | "spikes"
+            | "toxicspikes"
+            | "stickyweb"
+            | "rapidspin"
+            | "defog"
+            | "reflect"
+            | "lightscreen"
+            | "auroraveil"
+            | "tailwind"
+            | "trickroom"
+            | "sunnyday"
+            | "raindance"
+            | "sandstorm"
+            | "snowscape"
+            | "electricterrain"
+            | "grassyterrain"
+            | "mistyterrain"
+            | "psychicterrain"
+            | "uturn"
+            | "voltswitch"
+            | "flipturn"
+            | "partingshot"
+            | "facade"
+            | "bodypress"
+            | "psyshock"
+            | "psystrike"
+            | "secretsword"
+            | "foulplay"
+            | "knockoff"
+            | "closecombat"
+            | "dracometeor"
+            | "overheat"
+            | "leafstorm"
+            | "makeitrain"
+            | "superpower"
+            | "headlongrush"
+            | "recover"
+            | "roost"
+            | "softboiled"
+            | "slackoff"
+            | "moonlight"
+            | "morningsun"
+            | "synthesis"
+            | "rest"
+            | "taunt"
+            | "leechseed"
+            | "willowisp"
+            | "thunderwave"
+            | "toxic"
+            | "spore"
+            | "sleeppowder"
+            | "hypnosis"
+            | "fakeout"
+            | "grassyglide"
+            | "seismictoss"
+            | "nightshade"
+            | "struggle"
+            | "sacredsword"
+            | "darkestlariat"
+            | "chipaway"
+            | "venoshock"
+            | "hex"
+            | "acrobatics"
+            | "lowkick"
+            | "grassknot"
+            | "saltcure"
+            | "freezedry"
+    )
+}
+
+/// Items with custom Showdown callbacks genuinely implemented in `engine.rs` (M1).
+pub fn is_implemented_item(id: &str, is_mega_stone: bool) -> bool {
+    if is_mega_stone {
+        return true;
+    }
+    matches!(
+        id,
+        "leftovers"
+            | "blacksludge"
+            | "lifeorb"
+            | "choiceband"
+            | "choicespecs"
+            | "choicescarf"
+            | "assaultvest"
+            | "focussash"
+            | "heavydutyboots"
+            | "rockyhelmet"
+            | "expertbelt"
+            | "sitrusberry"
+            | "lumberry"
+            | "weaknesspolicy"
+            | "toxicorb"
+            | "flameorb"
+            | "covertcloak"
+            | "clearamulet"
+            | "loadeddice"
+            | "lightclay"
+            | "heatrock"
+            | "damprock"
+            | "smoothrock"
+            | "icyrock"
+            | "terrainextender"
+            | "charcoal"
+            | "mysticwater"
+            | "miracleseed"
+            | "magnet"
+            | "nevermeltice"
+            | "blackbelt"
+            | "poisonbarb"
+            | "softsand"
+            | "sharpbeak"
+            | "twistedspoon"
+            | "silverpowder"
+            | "hardstone"
+            | "spelltag"
+            | "dragonfang"
+            | "blackglasses"
+            | "metalcoat"
+            | "silkscarf"
+            | "fairyfeather"
+            | "scopelens"
+            | "razorclaw"
+            | "widelens"
+    )
+}
+
+/// Abilities with custom Showdown callbacks genuinely implemented in `engine.rs` (M1).
+pub fn is_implemented_ability(id: &str) -> bool {
+    matches!(
+        id,
+        "intimidate"
+            | "levitate"
+            | "flashfire"
+            | "waterabsorb"
+            | "voltabsorb"
+            | "eartheater"
+            | "lightningrod"
+            | "stormdrain"
+            | "sapsipper"
+            | "dryskin"
+            | "thickfat"
+            | "heatproof"
+            | "purifyingsalt"
+            | "watercompaction"
+            | "specialorder"
+            | "drought"
+            | "drizzle"
+            | "sandstream"
+            | "snowwarning"
+            | "electricsurge"
+            | "grassysurge"
+            | "mistysurge"
+            | "psychicsurge"
+            | "swiftswim"
+            | "chlorophyll"
+            | "sandrush"
+            | "slushrush"
+            | "surgesurfer"
+            | "technician"
+            | "adaptability"
+            | "hugepower"
+            | "purepower"
+            | "guts"
+            | "unaware"
+            | "sturdy"
+            | "multiscale"
+            | "shadowshield"
+            | "clearbody"
+            | "whitesmoke"
+            | "fullmetalbody"
+            | "hypercutter"
+            | "innerfocus"
+            | "moldbreaker"
+            | "teravolt"
+            | "turboblaze"
+            | "regenerator"
+            | "naturalcure"
+            | "magicguard"
+            | "overgrow"
+            | "blaze"
+            | "torrent"
+            | "swarm"
+            | "sheerforce"
+            | "ironfist"
+            | "strongjaw"
+            | "sharpness"
+            | "toughclaws"
+            | "reckless"
+            | "rockhead"
+            | "serenegrace"
+            | "skilllink"
+            | "prankster"
+            | "galewings"
+            | "defiant"
+            | "competitive"
+            | "contrary"
+            | "moxie"
+            | "speedboost"
+            | "roughskin"
+            | "ironbarbs"
+            | "flamebody"
+            | "static"
+            | "infiltrator"
+            | "scrappy"
+            | "mindseye"
+            | "stalwart"
+            | "battlearmor"
+            | "shellarmor"
+            | "compoundeyes"
+            | "noguard"
+            | "tintedlens"
+            | "filter"
+            | "solidrock"
+            | "prismarmor"
+            | "furcoat"
+            | "icescales"
+            | "poisonheal"
+            | "immunity"
+            | "limber"
+            | "insomnia"
+            | "vitalspirit"
+            | "waterveil"
+            | "magmaarmor"
+            | "pressure"
+            | "download"
+            | "goodasgold"
+            | "wellbakedbody"
+    )
+}
+
+impl Dex {
+    pub fn from_json(json_str: &str) -> Result<Self, String> {
+        let root: serde_json::Value =
+            serde_json::from_str(json_str).map_err(|e| format!("Dex JSON parse error: {e}"))?;
+
+        let fmt = root.get("format").ok_or("missing 'format' key")?;
+        let format_id = fmt
+            .get("id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown")
+            .to_string();
+        let format_name = fmt
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or(&format_id)
+            .to_string();
+        let showdown_commit = fmt
+            .get("showdownCommit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+
+        // Type chart
+        // In Showdown typechart, damageTaken[attackType]: 0=neutral, 1=super(2x), 2=resist(0.5x), 3=immune(0x)
+        let mut type_chart = [[2u8; NUM_TYPES]; NUM_TYPES];
+        if let Some(tc) = root.get("typechart").and_then(|v| v.as_object()) {
+            for (def_name, taken_val) in tc {
+                let def_t = TypeId::from_name(def_name);
+                let Some(def_i) = def_t.index() else { continue };
+                if let Some(taken) = taken_val.as_object() {
+                    for (atk_name, code_v) in taken {
+                        let atk_t = TypeId::from_name(atk_name);
+                        let Some(atk_i) = atk_t.index() else { continue };
+                        let mult = match code_v.as_u64().unwrap_or(0) {
+                            1 => 4, // 2x
+                            2 => 1, // 0.5x
+                            3 => 0, // 0x
+                            _ => 2, // 1x
+                        };
+                        type_chart[atk_i][def_i] = mult;
+                    }
+                }
+            }
+        }
+
+        // Natures
+        let mut natures = HashMap::new();
+        if let Some(nats) = root.get("natures").and_then(|v| v.as_object()) {
+            for (nid, nv) in nats {
+                let plus = nv
+                    .get("plus")
+                    .and_then(|x| x.as_str())
+                    .and_then(stat_index_non_hp);
+                let minus = nv
+                    .get("minus")
+                    .and_then(|x| x.as_str())
+                    .and_then(stat_index_non_hp);
+                natures.insert(nid.clone(), NatureData { plus, minus });
+            }
+        }
+
+        // Species
+        let mut species = Vec::new();
+        let mut species_by_id = HashMap::new();
+        if let Some(arr) = root.get("species").and_then(|v| v.as_array()) {
+            for (i, sv) in arr.iter().enumerate() {
+                let id = sv["id"].as_str().unwrap_or("").to_string();
+                let name = sv["name"].as_str().unwrap_or(&id).to_string();
+                let base_species = sv["baseSpecies"].as_str().unwrap_or(&name).to_string();
+                let types_arr = sv["types"].as_array();
+                let t0 = types_arr
+                    .and_then(|a| a.first())
+                    .and_then(|v| v.as_str())
+                    .map(TypeId::from_name)
+                    .unwrap_or(TypeId::Normal);
+                let t1_opt = types_arr
+                    .and_then(|a| a.get(1))
+                    .and_then(|v| v.as_str())
+                    .map(TypeId::from_name);
+                let bs = &sv["baseStats"];
+                let base_stats = [
+                    bs["hp"].as_u64().unwrap_or(50) as u16,
+                    bs["atk"].as_u64().unwrap_or(50) as u16,
+                    bs["def"].as_u64().unwrap_or(50) as u16,
+                    bs["spa"].as_u64().unwrap_or(50) as u16,
+                    bs["spd"].as_u64().unwrap_or(50) as u16,
+                    bs["spe"].as_u64().unwrap_or(50) as u16,
+                ];
+                let mut abils = Vec::new();
+                if let Some(aobj) = sv["abilities"].as_object() {
+                    for v in aobj.values() {
+                        if let Some(aname) = v.as_str() {
+                            abils.push(to_id(aname));
+                        }
+                    }
+                }
+                let weight_kg = sv["weightkg"].as_f64().unwrap_or(10.0) as f32;
+                let is_mega = sv["isMega"].as_bool().unwrap_or(false);
+                let battle_only = sv["battleOnly"].as_str().map(to_id);
+                let required_item = sv["requiredItem"].as_str().map(to_id);
+                let gender = sv["gender"].as_str().unwrap_or("").to_string();
+
+                species_by_id.insert(id.clone(), i);
+                species.push(SpeciesData {
+                    idx: (i + 1) as u16,
+                    id,
+                    name,
+                    base_species: to_id(&base_species),
+                    types: [t0, t1_opt.unwrap_or(t0)],
+                    has_second_type: t1_opt.is_some(),
+                    base_stats,
+                    abilities: abils,
+                    weight_kg,
+                    is_mega,
+                    battle_only,
+                    required_item,
+                    gender,
+                });
+            }
+        }
+
+        // Moves
+        let mut moves = Vec::new();
+        let mut moves_by_id = HashMap::new();
+        if let Some(arr) = root.get("moves").and_then(|v| v.as_array()) {
+            for (i, mv) in arr.iter().enumerate() {
+                let id = mv["id"].as_str().unwrap_or("").to_string();
+                let name = mv["name"].as_str().unwrap_or(&id).to_string();
+                let move_type = TypeId::from_name(mv["type"].as_str().unwrap_or("Normal"));
+                let category = MoveCategory::from_name(mv["category"].as_str().unwrap_or("Status"));
+                let base_power = mv["basePower"].as_u64().unwrap_or(0) as u16;
+                let accuracy = match &mv["accuracy"] {
+                    serde_json::Value::Bool(true) => 0,
+                    serde_json::Value::Number(n) => n.as_u64().unwrap_or(100) as u16,
+                    _ => 0,
+                };
+                let pp = mv["pp"].as_u64().unwrap_or(5) as u8;
+                let no_pp_boosts = mv["noPPBoosts"].as_bool().unwrap_or(false);
+                let priority = mv["priority"].as_i64().unwrap_or(0) as i8;
+                let crit_ratio = mv["critRatio"].as_u64().unwrap_or(1) as u8;
+                let will_crit = mv["willCrit"].as_bool().unwrap_or(false);
+                let target = mv["target"].as_str().unwrap_or("normal").to_string();
+
+                let parse_pair = |v: Option<&serde_json::Value>| -> Option<(u8, u8)> {
+                    let a = v?.as_array()?;
+                    Some((a.first()?.as_u64()? as u8, a.get(1)?.as_u64()? as u8))
+                };
+                let drain = parse_pair(mv.get("drain"));
+                let recoil = parse_pair(mv.get("recoil"));
+                let heal = parse_pair(mv.get("heal"));
+
+                let multihit = match mv.get("multihit") {
+                    Some(serde_json::Value::Number(n)) => MultiHit::Fixed(n.as_u64().unwrap_or(1) as u8),
+                    Some(serde_json::Value::Array(a)) if a.len() == 2 => MultiHit::Range(
+                        a[0].as_u64().unwrap_or(2) as u8,
+                        a[1].as_u64().unwrap_or(5) as u8,
+                    ),
+                    _ => MultiHit::Single,
+                };
+
+                let status = mv.get("status").and_then(|v| v.as_str()).map(String::from);
+                let volatile_status = mv
+                    .get("volatileStatus")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                let weather = mv.get("weather").and_then(|v| v.as_str()).map(to_id);
+                let terrain = mv.get("terrain").and_then(|v| v.as_str()).map(to_id);
+                let side_condition = mv.get("sideCondition").and_then(|v| v.as_str()).map(to_id);
+                let pseudo_weather = mv.get("pseudoWeather").and_then(|v| v.as_str()).map(to_id);
+                let self_switch = mv.get("selfSwitch").is_some();
+
+                let boosts = parse_boosts(mv.get("boosts"));
+                let self_boosts = parse_boosts(mv.get("self").and_then(|s| s.get("boosts")));
+
+                let secondary = mv.get("secondary").and_then(|sec| {
+                    if !sec.is_object() {
+                        return None;
+                    }
+                    Some(SecondaryEffect {
+                        chance: sec.get("chance").and_then(|v| v.as_u64()).unwrap_or(100) as u8,
+                        status: sec.get("status").and_then(|v| v.as_str()).map(String::from),
+                        volatile_status: sec
+                            .get("volatileStatus")
+                            .and_then(|v| v.as_str())
+                            .map(String::from),
+                        boosts: parse_boosts(sec.get("boosts")),
+                        self_boosts: parse_boosts(sec.get("self").and_then(|s| s.get("boosts"))),
+                    })
+                });
+
+                let flags = mv.get("flags").and_then(|v| v.as_object());
+                let flag = |k: &str| flags.and_then(|f| f.get(k)).is_some();
+
+                let ignore_immunity_false = mv.get("ignoreImmunity") == Some(&serde_json::Value::Bool(false));
+                let ignore_defensive = mv.get("ignoreDefensive").and_then(|v| v.as_bool()).unwrap_or(false);
+                let override_defensive_stat = mv
+                    .get("overrideDefensiveStat")
+                    .and_then(|v| v.as_str())
+                    .and_then(stat_index_non_hp)
+                    .map(|x| x as u8);
+                let override_offensive_stat = mv
+                    .get("overrideOffensiveStat")
+                    .and_then(|v| v.as_str())
+                    .and_then(stat_index_non_hp)
+                    .map(|x| x as u8);
+
+                let callbacks: Vec<String> = mv
+                    .get("callbacks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let core_ref = mv.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                let support = if is_implemented_move(&id) {
+                    SupportStatus::Implemented
+                } else if callbacks.is_empty() && !core_ref && mv.get("secondaries").is_none() {
+                    SupportStatus::Generic
+                } else {
+                    SupportStatus::Unsupported
+                };
+
+                moves_by_id.insert(id.clone(), i);
+                moves.push(MoveData {
+                    idx: (i + 1) as u16,
+                    id,
+                    name,
+                    move_type,
+                    category,
+                    base_power,
+                    accuracy,
+                    pp,
+                    no_pp_boosts,
+                    priority,
+                    crit_ratio,
+                    will_crit,
+                    target,
+                    drain,
+                    recoil,
+                    heal,
+                    multihit,
+                    status,
+                    volatile_status,
+                    weather,
+                    terrain,
+                    side_condition,
+                    pseudo_weather,
+                    self_switch,
+                    boosts,
+                    self_boosts,
+                    secondary,
+                    contact: flag("contact"),
+                    protectable: flag("protect"),
+                    sound: flag("sound"),
+                    defrost: flag("defrost"),
+                    slicing: flag("slicing"),
+                    punching: flag("punch"),
+                    biting: flag("bite"),
+                    bullet: flag("bullet"),
+                    ignore_immunity_false,
+                    ignore_defensive,
+                    override_defensive_stat,
+                    override_offensive_stat,
+                    callbacks,
+                    core_ref,
+                    support,
+                });
+            }
+        }
+
+        // Ensure Struggle exists as a synthetic move if not in learnsets
+        if !moves_by_id.contains_key("struggle") {
+            let i = moves.len();
+            moves_by_id.insert("struggle".to_string(), i);
+            moves.push(MoveData {
+                idx: (i + 1) as u16,
+                id: "struggle".to_string(),
+                name: "Struggle".to_string(),
+                move_type: TypeId::Typeless,
+                category: MoveCategory::Physical,
+                base_power: 50,
+                accuracy: 0,
+                pp: 1,
+                no_pp_boosts: true,
+                priority: 0,
+                crit_ratio: 1,
+                will_crit: false,
+                target: "randomNormal".to_string(),
+                drain: None,
+                recoil: None,
+                heal: None,
+                multihit: MultiHit::Single,
+                status: None,
+                volatile_status: None,
+                weather: None,
+                terrain: None,
+                side_condition: None,
+                pseudo_weather: None,
+                self_switch: false,
+                boosts: BoostsDelta::default(),
+                self_boosts: BoostsDelta::default(),
+                secondary: None,
+                contact: true,
+                protectable: false,
+                sound: false,
+                defrost: false,
+                slicing: false,
+                punching: false,
+                biting: false,
+                bullet: false,
+                ignore_immunity_false: false,
+                ignore_defensive: false,
+                override_defensive_stat: None,
+                override_offensive_stat: None,
+                callbacks: vec![],
+                core_ref: false,
+                support: SupportStatus::Implemented,
+            });
+        }
+
+        // Items
+        let mut items = Vec::new();
+        let mut items_by_id = HashMap::new();
+        let mut mega_table = HashMap::new();
+        if let Some(arr) = root.get("items").and_then(|v| v.as_array()) {
+            for (i, iv) in arr.iter().enumerate() {
+                let id = iv["id"].as_str().unwrap_or("").to_string();
+                let name = iv["name"].as_str().unwrap_or(&id).to_string();
+                let mega_evolves = iv.get("megaEvolves").and_then(|v| v.as_str()).map(to_id);
+                let mega_stone = iv.get("megaStone").and_then(|v| v.as_str()).map(to_id);
+                let is_mega_stone = mega_stone.is_some();
+                if let (Some(base), Some(mega)) = (&mega_evolves, &mega_stone) {
+                    if let Some(&mega_idx) = species_by_id.get(mega) {
+                        mega_table.insert((base.clone(), id.clone()), mega_idx);
+                    }
+                }
+                let is_berry = iv.get("isBerry").and_then(|v| v.as_bool()).unwrap_or(false);
+                let callbacks: Vec<String> = iv
+                    .get("callbacks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let core_ref = iv.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
+                let support = if is_implemented_item(&id, is_mega_stone) {
+                    SupportStatus::Implemented
+                } else if callbacks.is_empty() && !core_ref {
+                    SupportStatus::Generic
+                } else {
+                    SupportStatus::Unsupported
+                };
+
+                items_by_id.insert(id.clone(), i);
+                items.push(ItemData {
+                    idx: (i + 1) as u16,
+                    id,
+                    name,
+                    mega_evolves,
+                    mega_stone,
+                    is_berry,
+                    callbacks,
+                    core_ref,
+                    support,
+                });
+            }
+        }
+        // Also populate mega_table from species.required_item in case Showdown marks it on species
+        for (idx, sp) in species.iter().enumerate() {
+            if sp.is_mega {
+                if let (Some(base), Some(req_item)) = (&sp.battle_only, &sp.required_item) {
+                    mega_table
+                        .entry((base.clone(), req_item.clone()))
+                        .or_insert(idx);
+                }
+            }
+        }
+
+        // Abilities
+        let mut abilities = Vec::new();
+        let mut abilities_by_id = HashMap::new();
+        if let Some(arr) = root.get("abilities").and_then(|v| v.as_array()) {
+            for (i, av) in arr.iter().enumerate() {
+                let id = av["id"].as_str().unwrap_or("").to_string();
+                let name = av["name"].as_str().unwrap_or(&id).to_string();
+                let callbacks: Vec<String> = av
+                    .get("callbacks")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                let core_ref = av.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
+                let support = if is_implemented_ability(&id) {
+                    SupportStatus::Implemented
+                } else if callbacks.is_empty() && !core_ref {
+                    SupportStatus::Generic
+                } else {
+                    SupportStatus::Unsupported
+                };
+
+                abilities_by_id.insert(id.clone(), i);
+                abilities.push(AbilityData {
+                    idx: (i + 1) as u16,
+                    id,
+                    name,
+                    callbacks,
+                    core_ref,
+                    support,
+                });
+            }
+        }
+
+        // Learnsets
+        let mut learnsets = HashMap::new();
+        if let Some(ls) = root.get("learnsets").and_then(|v| v.as_object()) {
+            for (sp_id, mv_arr) in ls {
+                if let Some(a) = mv_arr.as_array() {
+                    learnsets.insert(
+                        sp_id.clone(),
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect(),
+                    );
+                }
+            }
+        }
+
+        Ok(Self {
+            format_id,
+            format_name,
+            showdown_commit,
+            species,
+            species_by_id,
+            moves,
+            moves_by_id,
+            items,
+            items_by_id,
+            abilities,
+            abilities_by_id,
+            natures,
+            type_chart,
+            mega_table,
+            learnsets,
+        })
+    }
+
+    pub fn species_idx(&self, id: &str) -> Option<usize> {
+        self.species_by_id.get(&to_id(id)).copied()
+    }
+
+    pub fn move_idx(&self, id: &str) -> Option<usize> {
+        self.moves_by_id.get(&to_id(id)).copied()
+    }
+
+    pub fn item_idx(&self, id: &str) -> Option<usize> {
+        let key = to_id(id);
+        if key.is_empty() {
+            return None;
+        }
+        self.items_by_id.get(&key).copied()
+    }
+
+    pub fn ability_idx(&self, id: &str) -> Option<usize> {
+        let key = to_id(id);
+        if key.is_empty() {
+            return None;
+        }
+        self.abilities_by_id.get(&key).copied()
+    }
+
+    /// Type effectiveness exponent in log2 units (None = immune, Some(-2..=+2)).
+    pub fn type_effectiveness(&self, atk: TypeId, def_types: [TypeId; 2], has_second: bool) -> Option<i8> {
+        let Some(ai) = atk.index() else {
+            return Some(0);
+        };
+        let mut exp: i8 = 0;
+        let check = |def: TypeId| -> Option<i8> {
+            let di = def.index()?;
+            match self.type_chart[ai][di] {
+                0 => None,
+                1 => Some(-1),
+                4 => Some(1),
+                _ => Some(0),
+            }
+        };
+        exp += check(def_types[0])?;
+        if has_second && def_types[1] != def_types[0] {
+            exp += check(def_types[1])?;
+        }
+        Some(exp)
+    }
+
+    /// Honest coverage report over the loaded format (zero hidden skips).
+    pub fn support_report(&self) -> SupportSummary {
+        let mut generic_moves = 0;
+        let mut implemented_moves = 0;
+        let mut unsupported_moves = Vec::new();
+        for m in &self.moves {
+            if m.id == "struggle" {
+                continue;
+            }
+            match m.support {
+                SupportStatus::Generic => generic_moves += 1,
+                SupportStatus::Implemented => implemented_moves += 1,
+                SupportStatus::Unsupported => unsupported_moves.push(m.id.clone()),
+            }
+        }
+        let mut supported_items = 0;
+        let mut unsupported_items = Vec::new();
+        for it in &self.items {
+            if it.support == SupportStatus::Unsupported {
+                unsupported_items.push(it.id.clone());
+            } else {
+                supported_items += 1;
+            }
+        }
+        let mut supported_abilities = 0;
+        let mut unsupported_abilities = Vec::new();
+        for ab in &self.abilities {
+            if ab.support == SupportStatus::Unsupported {
+                unsupported_abilities.push(ab.id.clone());
+            } else {
+                supported_abilities += 1;
+            }
+        }
+        let total_moves = generic_moves + implemented_moves + unsupported_moves.len();
+        SupportSummary {
+            format_id: self.format_id.clone(),
+            total_moves,
+            supported_moves: generic_moves + implemented_moves,
+            generic_moves,
+            implemented_moves,
+            unsupported_moves,
+            total_items: self.items.len(),
+            supported_items,
+            unsupported_items,
+            total_abilities: self.abilities.len(),
+            supported_abilities,
+            unsupported_abilities,
+        }
+    }
+
+    /// Parse Showdown packed team (`Species|Nick|Item|Ability|Moves|Nature|EVs|Gender|IVs|Shiny|Level|...]`
+    /// separated by `]`) OR standard Poképaste export text.
+    pub fn parse_team(&self, text: &str, default_level: u8) -> Result<Vec<TeamSet>, String> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err("empty team string".to_string());
+        }
+        if !trimmed.contains('\n') && trimmed.contains('|') {
+            self.parse_packed_team(trimmed, default_level)
+        } else {
+            self.parse_export_team(trimmed, default_level)
+        }
+    }
+
+    fn parse_packed_team(&self, packed: &str, default_level: u8) -> Result<Vec<TeamSet>, String> {
+        let mut sets = Vec::new();
+        for entry in packed.split(']') {
+            if entry.trim().is_empty() {
+                continue;
+            }
+            let fields: Vec<&str> = entry.split('|').collect();
+            let name = fields.first().copied().unwrap_or("").trim().to_string();
+            let species_raw = fields.get(1).copied().unwrap_or("").trim();
+            let species = if species_raw.is_empty() {
+                to_id(&name)
+            } else {
+                to_id(species_raw)
+            };
+            let item = to_id(fields.get(2).copied().unwrap_or(""));
+            let ability_raw = fields.get(3).copied().unwrap_or("").trim();
+            let ability = if ability_raw.is_empty() {
+                self.species_idx(&species)
+                    .and_then(|idx| self.species[idx].abilities.first().cloned())
+                    .unwrap_or_default()
+            } else {
+                // Showdown packed format allows "0", "1", "H" slot codes
+                match ability_raw {
+                    "0" | "1" | "H" => self
+                        .species_idx(&species)
+                        .and_then(|idx| {
+                            let a = &self.species[idx].abilities;
+                            match ability_raw {
+                                "0" => a.first(),
+                                "1" => a.get(1).or_else(|| a.first()),
+                                _ => a.last(),
+                            }
+                            .cloned()
+                        })
+                        .unwrap_or_default(),
+                    _ => to_id(ability_raw),
+                }
+            };
+            let moves: Vec<String> = fields
+                .get(4)
+                .copied()
+                .unwrap_or("")
+                .split(',')
+                .map(to_id)
+                .filter(|m| !m.is_empty())
+                .collect();
+            let nature_raw = fields.get(5).copied().unwrap_or("").trim();
+            let nature = if nature_raw.is_empty() {
+                "serious".to_string()
+            } else {
+                to_id(nature_raw)
+            };
+            let mut evs = [0u8; 6];
+            if let Some(ev_str) = fields.get(6) {
+                for (i, part) in ev_str.split(',').take(6).enumerate() {
+                    if let Ok(v) = part.trim().parse::<u8>() {
+                        evs[i] = v;
+                    }
+                }
+            }
+            let gender = fields.get(7).copied().unwrap_or("").trim().to_string();
+            let mut ivs = [31u8; 6];
+            if let Some(iv_str) = fields.get(8) {
+                for (i, part) in iv_str.split(',').take(6).enumerate() {
+                    if let Ok(v) = part.trim().parse::<u8>() {
+                        ivs[i] = v;
+                    }
+                }
+            }
+            let level = fields
+                .get(10)
+                .and_then(|s| s.trim().parse::<u8>().ok())
+                .unwrap_or(default_level);
+
+            sets.push(TeamSet {
+                name: if name.is_empty() { species.clone() } else { name },
+                species,
+                item,
+                ability,
+                moves,
+                nature,
+                evs,
+                ivs,
+                gender,
+                level,
+            });
+        }
+        Ok(sets)
+    }
+
+    fn parse_export_team(&self, text: &str, default_level: u8) -> Result<Vec<TeamSet>, String> {
+        let mut sets = Vec::new();
+        for block in text.split("\n\n") {
+            let lines: Vec<&str> = block
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.is_empty() {
+                continue;
+            }
+            let first = lines[0];
+            let (left, item_part) = match first.split_once('@') {
+                Some((l, r)) => (l.trim(), to_id(r)),
+                None => (first.trim(), String::new()),
+            };
+            // Strip optional gender "(M)" / "(F)" and nickname "Nick (Species)"
+            let mut gender = String::new();
+            let mut clean_left = left.to_string();
+            if clean_left.ends_with("(M)") {
+                gender = "M".to_string();
+                clean_left = clean_left[..clean_left.len() - 3].trim().to_string();
+            } else if clean_left.ends_with("(F)") {
+                gender = "F".to_string();
+                clean_left = clean_left[..clean_left.len() - 3].trim().to_string();
+            }
+            let species = if let (Some(lp), Some(rp)) = (clean_left.rfind('('), clean_left.rfind(')')) {
+                if rp > lp {
+                    to_id(&clean_left[lp + 1..rp])
+                } else {
+                    to_id(&clean_left)
+                }
+            } else {
+                to_id(&clean_left)
+            };
+
+            let mut ability = String::new();
+            let mut nature = "serious".to_string();
+            let mut evs = [0u8; 6];
+            let mut ivs = [31u8; 6];
+            let mut level = default_level;
+            let mut moves = Vec::new();
+
+            for &line in &lines[1..] {
+                if let Some(rest) = line.strip_prefix("Ability:") {
+                    ability = to_id(rest);
+                } else if let Some(rest) = line.strip_prefix("Level:") {
+                    if let Ok(lv) = rest.trim().parse::<u8>() {
+                        level = lv;
+                    }
+                } else if let Some(rest) = line.strip_prefix("EVs:") {
+                    Self::parse_stat_line(rest, &mut evs);
+                } else if let Some(rest) = line.strip_prefix("SPs:") {
+                    Self::parse_stat_line(rest, &mut evs);
+                } else if let Some(rest) = line.strip_prefix("IVs:") {
+                    Self::parse_stat_line(rest, &mut ivs);
+                } else if let Some(rest) = line.strip_suffix("Nature") {
+                    nature = to_id(rest);
+                } else if let Some(rest) = line.strip_prefix('-') {
+                    moves.push(to_id(rest));
+                }
+            }
+            if ability.is_empty() {
+                ability = self
+                    .species_idx(&species)
+                    .and_then(|idx| self.species[idx].abilities.first().cloned())
+                    .unwrap_or_default();
+            }
+            sets.push(TeamSet {
+                name: species.clone(),
+                species,
+                item: item_part,
+                ability,
+                moves,
+                nature,
+                evs,
+                ivs,
+                gender,
+                level,
+            });
+        }
+        Ok(sets)
+    }
+
+    fn parse_stat_line(rest: &str, out: &mut [u8; 6]) {
+        for chunk in rest.split('/') {
+            let parts: Vec<&str> = chunk.split_whitespace().collect();
+            if parts.len() >= 2 {
+                if let Ok(val) = parts[0].parse::<u8>() {
+                    let idx = match parts[1].to_ascii_lowercase().as_str() {
+                        "hp" => Some(0),
+                        "atk" => Some(1),
+                        "def" => Some(2),
+                        "spa" => Some(3),
+                        "spd" => Some(4),
+                        "spe" => Some(5),
+                        _ => None,
+                    };
+                    if let Some(i) = idx {
+                        out[i] = val;
+                    }
+                }
+            }
+        }
+    }
+}

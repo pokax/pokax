@@ -2309,10 +2309,7 @@ impl BattleEngine {
             return false;
         };
         let item = &self.dex.items[item_idx];
-        if item.is_mega_stone && self.dex.is_own_mega_stone(mon.base_species_idx, item_idx) {
-            return false;
-        }
-        true
+        !(item.is_mega_stone && self.dex.is_own_mega_stone(mon.base_species_idx, item_idx))
     }
 
     pub(super) fn apply_stat_boost(

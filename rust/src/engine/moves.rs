@@ -2166,9 +2166,9 @@ impl BattleEngine {
 
         // Uproar `onTryHit`: wakes any active sleeping Pokémon on either side!
         if mv.id == "uproar" {
-            for s in 0..2 {
-                if let Some(mid) = self.state.sides[s].active[0] {
-                    let m = &mut self.state.sides[s].pokemon[mid as usize];
+            for sd in &mut self.state.sides {
+                if let Some(mid) = sd.active[0] {
+                    let m = &mut sd.pokemon[mid as usize];
                     if !m.fainted && m.status == Status::Slp {
                         m.status = Status::None;
                         m.status_turns = 0;

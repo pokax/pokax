@@ -795,8 +795,8 @@ impl BattleEngine {
             }
             self.state.field.gravity = 5;
             // Gravity `onFieldStart` cancels Fly / Bounce (semi-invulnerable Sky) and Magnet Rise
-            for s in 0..2 {
-                if let Some(m) = self.state.sides[s].active_mon_mut(0) {
+            for sd in &mut self.state.sides {
+                if let Some(m) = sd.active_mon_mut(0) {
                     if !m.fainted {
                         if m.semi_invuln == crate::state::SemiInvuln::Sky {
                             m.semi_invuln = crate::state::SemiInvuln::None;

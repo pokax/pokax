@@ -179,11 +179,13 @@ class PokeVecEnv(VecEnv):
         ruleset_config: Optional[RulesetConfig] = None,
         seed: int = 0,
         auto_reset: bool = True,
+        reuse_buffers: bool = False,
         dex: Optional[Dex] = None,
         dex_path: Optional[str] = None,
     ):
         self.ruleset_config = self.DEFAULT_CONFIG if ruleset_config is None else ruleset_config
         self.dex = dex if dex is not None else load_dex(self.ruleset_config.format_id, dex_path)
+        self.reuse_buffers = bool(reuse_buffers)
         self._vec = VecEngine(
             self.dex,
             self.ruleset_config.to_json(),
@@ -192,18 +194,66 @@ class PokeVecEnv(VecEnv):
             int(seed),
             bool(auto_reset),
         )
+        self._obs_bufs: Optional[Dict[str, np.ndarray]] = None
 
     @property
     def num_envs(self) -> int:
         return int(self._vec.num_envs)
 
-    def step(self, actions: np.ndarray, *, as_jax: bool = False) -> Dict[str, Any]:
+    def alloc_obs_buffers(self) -> Dict[str, np.ndarray]:
+        """Allocate a reusable dict of contiguous NumPy buffers for `observe_into`/`step_into`."""
+        return self.observation.alloc_batch_obs_buffers(self.num_envs)
+
+    def _get_reusable_buffers(self) -> Dict[str, np.ndarray]:
+        if self._obs_bufs is None:
+            self._obs_bufs = self.alloc_obs_buffers()
+        return self._obs_bufs
+
+    def _step_actions(self, actions: np.ndarray) -> None:
         arr = np.ascontiguousarray(actions, dtype=np.int64)
         if arr.shape != (self.num_envs, 2):
             raise ValueError(f"Expected actions shape ({self.num_envs}, 2), got {arr.shape}")
-        self._vec.step_bytes(arr.tobytes())
-        return self.observe(privileged=False, as_jax=as_jax)
+        self._vec.step_array(arr)
+
+    def observe_into(
+        self, out: Dict[str, np.ndarray], *, privileged: bool = False
+    ) -> Dict[str, np.ndarray]:
+        """Write batched observations directly into caller-owned NumPy buffers (zero copy/alloc)."""
+        self._vec.observe_batch_into(out, privileged=privileged)
+        return out
+
+    def step_into(
+        self,
+        actions: np.ndarray,
+        out: Dict[str, np.ndarray],
+        *,
+        privileged: bool = False,
+    ) -> Dict[str, np.ndarray]:
+        """Step all `B` battles in parallel and write next observations directly into `out`."""
+        self._step_actions(actions)
+        self._vec.observe_batch_into(out, privileged=privileged)
+        return out
+
+    def step(
+        self,
+        actions: np.ndarray,
+        *,
+        privileged: bool = False,
+        as_jax: bool = False,
+    ) -> Dict[str, Any]:
+        self._step_actions(actions)
+        return self.observe(privileged=privileged, as_jax=as_jax)
 
     def observe(self, *, privileged: bool = False, as_jax: bool = False) -> Dict[str, Any]:
-        raw = self._vec.observe_batch_raw(privileged=privileged)
-        return self.observation.decode_batch_obs(raw, as_jax=as_jax)
+        if as_jax:
+            # Safe to reuse internal staging buffers: `jnp.asarray` copies into immutable XLA buffers.
+            bufs = self._get_reusable_buffers()
+            self._vec.observe_batch_into(bufs, privileged=privileged)
+            return self.observation.to_jax_obs(bufs)
+        if self.reuse_buffers:
+            bufs = self._get_reusable_buffers()
+            self._vec.observe_batch_into(bufs, privileged=privileged)
+            return bufs
+        out = self.alloc_obs_buffers()
+        self._vec.observe_batch_into(out, privileged=privileged)
+        return out

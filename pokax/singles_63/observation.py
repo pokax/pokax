@@ -91,6 +91,44 @@ def decode_single_obs(raw: Dict[str, Any], *, as_jax: bool = False) -> Dict[str,
     }
 
 
+def batch_obs_specs(batch_size: int) -> Dict[str, Tuple[Tuple[int, ...], Any]]:
+    """Static `(shape, dtype)` layout for batched observations across `B` parallel battles."""
+    b = int(batch_size)
+    return {
+        "global": ((b, 2, GLOBAL_DIM), np.float32),
+        "pokemon_entities": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MON_FEAT_DIM), np.float32),
+        "pokemon_ids": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, 3), np.int32),
+        "move_entities": (
+            (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES, MOVE_FEAT_DIM),
+            np.float32,
+        ),
+        "move_ids": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES), np.int32),
+        "move_physics": ((b, 2, MAX_MOVES, MOVE_PHYSICS_DIM), np.float32),
+        "event_history": ((b, 2, EVENT_HISTORY_LEN, EVENT_FEAT_DIM), np.float32),
+        "preview_mask": ((b, 2, PREVIEW_ACTION_DIM), np.bool_),
+        "battle_mask": ((b, 2, BATTLE_ACTION_DIM), np.bool_),
+        "phase": ((b,), np.int32),
+        "needs_action": ((b, 2), np.bool_),
+        "rewards": ((b, 2), np.float32),
+        "terminated": ((b,), np.bool_),
+    }
+
+
+def alloc_batch_obs_buffers(batch_size: int) -> Dict[str, np.ndarray]:
+    """Allocate C-contiguous writable NumPy arrays for zero-copy `VecEngine.observe_batch_into`."""
+    return {
+        key: np.empty(shape, dtype=dtype)
+        for key, (shape, dtype) in batch_obs_specs(batch_size).items()
+    }
+
+
+def to_jax_obs(obs: Dict[str, np.ndarray]) -> Dict[str, Any]:
+    """Copy a batched NumPy observation dict into immutable `jax.Array`s."""
+    import jax.numpy as jnp
+
+    return {k: jnp.asarray(v) for k, v in obs.items()}
+
+
 def decode_batch_obs(raw: Dict[str, Any], *, as_jax: bool = False) -> Dict[str, Any]:
     """Decode zero-copy Rust batched bytearrays from `VecEngine.observe_batch_raw`."""
     b = int(raw["batch_size"])

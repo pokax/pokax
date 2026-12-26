@@ -45,6 +45,24 @@ pub struct BatchObsBuffers {
     pub terminated: Vec<u8>,        // (B,)
 }
 
+/// Borrowed mutable flat slices for zero-copy batched observation encoding (e.g. directly into
+/// NumPy arrays via Python's buffer protocol or into a reusable `BatchObsBuffers`).
+pub struct BatchObsSlicesMut<'a> {
+    pub global: &'a mut [f32],
+    pub pokemon_entities: &'a mut [f32],
+    pub pokemon_ids: &'a mut [i32],
+    pub move_entities: &'a mut [f32],
+    pub move_ids: &'a mut [i32],
+    pub move_physics: &'a mut [f32],
+    pub event_history: &'a mut [f32],
+    pub preview_mask: &'a mut [u8],
+    pub battle_mask: &'a mut [u8],
+    pub phase: &'a mut [i32],
+    pub needs_action: &'a mut [u8],
+    pub rewards: &'a mut [f32],
+    pub terminated: &'a mut [u8],
+}
+
 impl BatchObsBuffers {
     pub fn new(b: usize) -> Self {
         Self {
@@ -68,6 +86,24 @@ impl BatchObsBuffers {
     pub fn ensure_size(&mut self, b: usize) {
         if self.batch_size != b {
             *self = Self::new(b);
+        }
+    }
+
+    pub fn as_slices_mut(&mut self) -> BatchObsSlicesMut<'_> {
+        BatchObsSlicesMut {
+            global: &mut self.global,
+            pokemon_entities: &mut self.pokemon_entities,
+            pokemon_ids: &mut self.pokemon_ids,
+            move_entities: &mut self.move_entities,
+            move_ids: &mut self.move_ids,
+            move_physics: &mut self.move_physics,
+            event_history: &mut self.event_history,
+            preview_mask: &mut self.preview_mask,
+            battle_mask: &mut self.battle_mask,
+            phase: &mut self.phase,
+            needs_action: &mut self.needs_action,
+            rewards: &mut self.rewards,
+            terminated: &mut self.terminated,
         }
     }
 }
@@ -194,17 +230,14 @@ impl VecEngine {
             })
     }
 
-    /// Encode all `B` battles (both viewers `[0, 1]`) in parallel directly into reusable `out`.
-    pub fn observe_batch_into(
+    /// Encode all `B` battles (both viewers `[0, 1]`) in parallel directly into borrowed flat slices.
+    pub fn observe_batch_slices(
         &self,
         privileged: bool,
         last_rewards: Option<&[[f32; 2]]>,
-        out: &mut BatchObsBuffers,
-    ) {
+        out: BatchObsSlicesMut<'_>,
+    ) -> Result<(), String> {
         let b = self.engines.len();
-        out.ensure_size(b);
-        let dex = &self.dex;
-
         let glb_stride = 2 * GLOBAL_DIM;
         let mon_e_stride = 2 * MON_ENTITIES_FLAT;
         let mon_i_stride = 2 * MON_IDS_FLAT;
@@ -215,6 +248,36 @@ impl VecEngine {
         let pmask_stride = 2 * PREVIEW_ACTION_DIM;
         let bmask_stride = 2 * BATTLE_ACTION_DIM;
 
+        let check_len = |name: &str, got: usize, expected: usize| -> Result<(), String> {
+            if got != expected {
+                return Err(format!(
+                    "observe_batch_slices: buffer '{name}' len {got} != expected {expected}"
+                ));
+            }
+            Ok(())
+        };
+        check_len("global", out.global.len(), b * glb_stride)?;
+        check_len(
+            "pokemon_entities",
+            out.pokemon_entities.len(),
+            b * mon_e_stride,
+        )?;
+        check_len("pokemon_ids", out.pokemon_ids.len(), b * mon_i_stride)?;
+        check_len("move_entities", out.move_entities.len(), b * mov_e_stride)?;
+        check_len("move_ids", out.move_ids.len(), b * mov_i_stride)?;
+        check_len("move_physics", out.move_physics.len(), b * phys_stride)?;
+        check_len("event_history", out.event_history.len(), b * hist_stride)?;
+        check_len("preview_mask", out.preview_mask.len(), b * pmask_stride)?;
+        check_len("battle_mask", out.battle_mask.len(), b * bmask_stride)?;
+        check_len("phase", out.phase.len(), b)?;
+        check_len("needs_action", out.needs_action.len(), b * 2)?;
+        check_len("rewards", out.rewards.len(), b * 2)?;
+        check_len("terminated", out.terminated.len(), b)?;
+        if let Some(rr) = last_rewards {
+            check_len("last_rewards", rr.len(), b)?;
+        }
+
+        let dex = &self.dex;
         self.engines
             .par_iter()
             .enumerate()
@@ -305,6 +368,20 @@ impl VecEngine {
                     }
                 },
             );
+        Ok(())
+    }
+
+    /// Encode all `B` battles (both viewers `[0, 1]`) in parallel directly into reusable `out`.
+    pub fn observe_batch_into(
+        &self,
+        privileged: bool,
+        last_rewards: Option<&[[f32; 2]]>,
+        out: &mut BatchObsBuffers,
+    ) {
+        let b = self.engines.len();
+        out.ensure_size(b);
+        self.observe_batch_slices(privileged, last_rewards, out.as_slices_mut())
+            .expect("BatchObsBuffers lengths always match VecEngine batch size");
     }
 
     /// Allocate a fresh `BatchObsBuffers` and fill it in parallel.

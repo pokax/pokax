@@ -77,7 +77,9 @@ class VecEnv(abc.ABC):
     """Rayon-parallel batched environment interface returning static-shape arrays for JAX."""
 
     @abc.abstractmethod
-    def step(self, actions: np.ndarray) -> Dict[str, Any]: ...
+    def step(
+        self, actions: np.ndarray, *, privileged: bool = False, as_jax: bool = False
+    ) -> Dict[str, Any]: ...
 
     @abc.abstractmethod
     def observe(self, *, privileged: bool = False, as_jax: bool = False) -> Dict[str, Any]: ...

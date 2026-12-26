@@ -205,6 +205,86 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
     assert obs["global"].shape == (16, 2, 44)
 
 
+def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
+    from pokax.singles_63.observation import decode_batch_obs
+
+    vec_a = pokax.make(
+        "champions_singles_regmd",
+        num_envs=8,
+        team_pool=[TEAM_PARITY_1, TEAM_PARITY_2],
+        seed=321,
+        reuse_buffers=False,
+    )
+    vec_b = pokax.make(
+        "champions_singles_regmd",
+        num_envs=8,
+        team_pool=[TEAM_PARITY_1, TEAM_PARITY_2],
+        seed=321,
+        reuse_buffers=True,
+    )
+
+    # 1. Bit-exact parity between observe_batch_into (zero-copy) and legacy observe_batch_raw
+    for priv in (False, True):
+        obs_into = vec_a.observe(privileged=priv)
+        obs_raw = decode_batch_obs(vec_a._vec.observe_batch_raw(privileged=priv))
+        for k in obs_raw:
+            np.testing.assert_array_equal(obs_into[k], obs_raw[k], err_msg=f"priv={priv} key={k}")
+
+    # 2. Non-aliasing guarantee when reuse_buffers=False vs in-place reuse when reuse_buffers=True
+    obs_a0 = vec_a.observe()
+    snap_a0 = obs_a0["global"].copy()
+    obs_b0 = vec_b.observe()
+    obs_jax0 = vec_b.observe(as_jax=True)
+    snap_jax0 = np.asarray(obs_jax0["global"]).copy()
+
+    acts0 = np.zeros((8, 2), dtype=np.int64)
+    obs_a1 = vec_a.step(acts0)
+    obs_b1 = vec_b.step(acts0)
+    assert obs_a1["global"] is not obs_a0["global"]
+    np.testing.assert_array_equal(obs_a0["global"], snap_a0)
+    assert obs_b1["global"] is obs_b0["global"]
+    for k in obs_a1:
+        np.testing.assert_array_equal(obs_a1[k], obs_b1[k], err_msg=f"step1 key={k}")
+    # JAX arrays must remain immutable even when internal staging buffer is reused
+    np.testing.assert_array_equal(np.asarray(obs_jax0["global"]), snap_jax0)
+
+    # 3. Direct zero-copy write into slices of a pre-allocated (T, B, ...) rollout buffer
+    horizon = 4
+    specs_buf = vec_a.alloc_obs_buffers()
+    rollout = {k: np.empty((horizon, *v.shape), dtype=v.dtype) for k, v in specs_buf.items()}
+    for t in range(horizon):
+        p_act = np.argmax(obs_a1["preview_mask"], axis=-1)
+        b_act = np.argmax(obs_a1["battle_mask"], axis=-1)
+        acts = np.where(obs_a1["phase"][:, None] == 0, p_act, b_act).astype(np.int64)
+        step_slice = {k: v[t] for k, v in rollout.items()}
+        vec_a.step_into(acts, step_slice)
+        obs_b1 = vec_b.step(acts)
+        obs_a1 = step_slice
+        for k in obs_b1:
+            np.testing.assert_array_equal(rollout[k][t], obs_b1[k], err_msg=f"t={t} key={k}")
+
+    # 4. Rust buffer validation: overlapping, read-only, and wrong-dtype buffers are rejected
+    bad_overlap = vec_a.alloc_obs_buffers()
+    bad_overlap["terminated"] = bad_overlap["needs_action"][:, 0]  # non-contiguous view
+    with pytest.raises(ValueError):
+        vec_a.observe_into(bad_overlap)
+
+    bad_overlap2 = vec_a.alloc_obs_buffers()
+    bad_overlap2["terminated"] = bad_overlap2["needs_action"].ravel()[:8]  # contiguous overlap!
+    with pytest.raises(ValueError):
+        vec_a.observe_into(bad_overlap2)
+
+    bad_ro = vec_a.alloc_obs_buffers()
+    bad_ro["global"].setflags(write=False)
+    with pytest.raises(ValueError):
+        vec_a.observe_into(bad_ro)
+
+    bad_dtype = vec_a.alloc_obs_buffers()
+    bad_dtype["global"] = bad_dtype["global"].astype(np.float64)
+    with pytest.raises(ValueError):
+        vec_a.observe_into(bad_dtype)
+
+
 def test_team_preview_zero_sum_nash_and_qre_solvers() -> None:
     # Rock-Paper-Scissors payoff matrix: unique Nash & QRE is (1/3, 1/3, 1/3), value = 0
     rps = np.array(

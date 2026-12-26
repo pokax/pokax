@@ -6,14 +6,17 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use pyo3::buffer::{ElementType, PyUntypedBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyDict, PyList};
 
-use crate::batch::{BatchObsBuffers, VecEngine};
+use crate::batch::{BatchObsBuffers, BatchObsSlicesMut, VecEngine};
 use crate::dex::Dex;
 use crate::encode::{
-    encode_privileged, encode_tracker, EncodedObs, GLOBAL_DIM, MON_FEAT_DIM, MOVE_FEAT_DIM,
+    encode_privileged, encode_tracker, EncodedObs, EVENT_HISTORY_FLAT, GLOBAL_DIM,
+    MON_ENTITIES_FLAT, MON_FEAT_DIM, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM,
+    MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT,
 };
 use crate::engine::BattleEngine;
 use crate::physics::MOVE_PHYSICS_DIM;
@@ -29,20 +32,24 @@ use crate::ruleset::{RulesetConfig, RulesetSpec};
 use crate::tracker::{Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
 
 fn f32_to_bytearray<'py>(py: Python<'py>, data: &[f32]) -> PyResult<Bound<'py, PyByteArray>> {
-    let nbytes = data.len() * 4;
+    let nbytes = std::mem::size_of_val(data);
     PyByteArray::new_with(py, nbytes, |dst| {
-        for (chunk, &val) in dst.chunks_exact_mut(4).zip(data.iter()) {
-            chunk.copy_from_slice(&val.to_ne_bytes());
+        // SAFETY: `f32` has no padding bytes and `nbytes == dst.len()`; copying directly preserves
+        // native-endian representation identically to `f32::to_ne_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst.as_mut_ptr(), nbytes);
         }
         Ok(())
     })
 }
 
 fn i32_to_bytearray<'py>(py: Python<'py>, data: &[i32]) -> PyResult<Bound<'py, PyByteArray>> {
-    let nbytes = data.len() * 4;
+    let nbytes = std::mem::size_of_val(data);
     PyByteArray::new_with(py, nbytes, |dst| {
-        for (chunk, &val) in dst.chunks_exact_mut(4).zip(data.iter()) {
-            chunk.copy_from_slice(&val.to_ne_bytes());
+        // SAFETY: `i32` has no padding bytes and `nbytes == dst.len()`; copying directly preserves
+        // native-endian representation identically to `i32::to_ne_bytes`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), dst.as_mut_ptr(), nbytes);
         }
         Ok(())
     })
@@ -568,11 +575,178 @@ impl PyTracker {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ExpectedDtype {
+    F32,
+    I32,
+    I64,
+    U8OrBool,
+}
+
+#[inline]
+fn is_native_endian_prefix(byte: u8) -> bool {
+    #[cfg(target_endian = "little")]
+    {
+        byte == b'@' || byte == b'=' || byte == b'<'
+    }
+    #[cfg(target_endian = "big")]
+    {
+        byte == b'@' || byte == b'=' || byte == b'>' || byte == b'!'
+    }
+}
+
+fn validate_buffer_dtype(
+    buf: &PyUntypedBuffer,
+    name: &str,
+    expected: ExpectedDtype,
+) -> PyResult<()> {
+    let fmt = buf.format();
+    let bytes = fmt.to_bytes();
+    if bytes.len() > 1 && !is_native_endian_prefix(bytes[0]) {
+        return Err(PyValueError::new_err(format!(
+            "buffer '{name}' has non-native endian format {:?}",
+            fmt
+        )));
+    }
+    let et = ElementType::from_format(fmt);
+    let (ok, expected_size, expected_align, label) = match expected {
+        ExpectedDtype::F32 => (
+            et == ElementType::Float { bytes: 4 },
+            4,
+            std::mem::align_of::<f32>(),
+            "float32",
+        ),
+        ExpectedDtype::I32 => (
+            et == ElementType::SignedInteger { bytes: 4 },
+            4,
+            std::mem::align_of::<i32>(),
+            "int32",
+        ),
+        ExpectedDtype::I64 => (
+            et == ElementType::SignedInteger { bytes: 8 },
+            8,
+            std::mem::align_of::<i64>(),
+            "int64",
+        ),
+        ExpectedDtype::U8OrBool => (
+            matches!(
+                et,
+                ElementType::UnsignedInteger { bytes: 1 } | ElementType::Bool
+            ),
+            1,
+            std::mem::align_of::<u8>(),
+            "bool/uint8",
+        ),
+    };
+    if !ok || buf.item_size() != expected_size {
+        return Err(PyValueError::new_err(format!(
+            "buffer '{name}' expected dtype {label} (itemsize={expected_size}), got format={fmt:?} itemsize={}",
+            buf.item_size()
+        )));
+    }
+    if buf.item_count() > 0
+        && (buf.buf_ptr().is_null() || buf.buf_ptr().align_offset(expected_align) != 0)
+    {
+        return Err(PyValueError::new_err(format!(
+            "buffer '{name}' pointer is null or misaligned for {label}"
+        )));
+    }
+    Ok(())
+}
+
+struct PinnedOutBuf {
+    buf: PyUntypedBuffer,
+    ptr: *mut u8,
+    len: usize,
+    byte_len: usize,
+}
+
+fn extract_writable_out_buf(
+    out: &Bound<'_, PyDict>,
+    key: &str,
+    expected: ExpectedDtype,
+    expected_len: usize,
+) -> PyResult<PinnedOutBuf> {
+    let Some(val) = out.get_item(key)? else {
+        return Err(PyValueError::new_err(format!(
+            "observe_batch_into: missing required output buffer '{key}'"
+        )));
+    };
+    let buf = PyUntypedBuffer::get(&val)?;
+    if buf.readonly() {
+        return Err(PyValueError::new_err(format!(
+            "observe_batch_into: buffer '{key}' is read-only"
+        )));
+    }
+    if !buf.is_c_contiguous() {
+        return Err(PyValueError::new_err(format!(
+            "observe_batch_into: buffer '{key}' must be C-contiguous"
+        )));
+    }
+    validate_buffer_dtype(&buf, key, expected)?;
+    let got_len = buf.item_count();
+    if got_len != expected_len {
+        return Err(PyValueError::new_err(format!(
+            "observe_batch_into: buffer '{key}' has {got_len} elements, expected {expected_len}"
+        )));
+    }
+    let ptr = buf.buf_ptr().cast::<u8>();
+    let byte_len = buf.len_bytes();
+    Ok(PinnedOutBuf {
+        buf,
+        ptr,
+        len: got_len,
+        byte_len,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct RawTypedPtr<T> {
+    ptr: *mut T,
+    len: usize,
+}
+
+// SAFETY: `RawTypedPtr<T>` is only constructed from pinned, writable, aligned, non-overlapping
+// `PyUntypedBuffer`s whose lifetime spans the entire `py.detach` closure.
+unsafe impl<T> Send for RawTypedPtr<T> {}
+
+impl<T> RawTypedPtr<T> {
+    fn from_pinned(p: &PinnedOutBuf) -> Self {
+        let ptr = if p.len == 0 {
+            std::ptr::NonNull::<T>::dangling().as_ptr()
+        } else {
+            p.ptr.cast::<T>()
+        };
+        Self { ptr, len: p.len }
+    }
+
+    unsafe fn into_mut_slice<'a>(self) -> &'a mut [T] {
+        // SAFETY: Caller guarantees exclusive non-overlapping ownership, alignment, and live backing buffer.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+struct RawBatchObsPtrs {
+    global: RawTypedPtr<f32>,
+    pokemon_entities: RawTypedPtr<f32>,
+    pokemon_ids: RawTypedPtr<i32>,
+    move_entities: RawTypedPtr<f32>,
+    move_ids: RawTypedPtr<i32>,
+    move_physics: RawTypedPtr<f32>,
+    event_history: RawTypedPtr<f32>,
+    preview_mask: RawTypedPtr<u8>,
+    battle_mask: RawTypedPtr<u8>,
+    phase: RawTypedPtr<i32>,
+    needs_action: RawTypedPtr<u8>,
+    rewards: RawTypedPtr<f32>,
+    terminated: RawTypedPtr<u8>,
+}
+
 #[pyclass(name = "VecEngine", module = "pokax._core")]
 pub struct PyVecEngine {
     inner: VecEngine,
     last_rewards: Vec<[f32; 2]>,
-    obs_buf: BatchObsBuffers,
+    obs_buf: Option<BatchObsBuffers>,
     action_scratch: Vec<[usize; 2]>,
 }
 
@@ -602,7 +776,7 @@ impl PyVecEngine {
         Ok(Self {
             inner,
             last_rewards: vec![[0.0, 0.0]; num_envs],
-            obs_buf: BatchObsBuffers::new(num_envs),
+            obs_buf: None,
             action_scratch: vec![[0, 0]; num_envs],
         })
     }
@@ -616,6 +790,54 @@ impl PyVecEngine {
         let inner = &mut self.inner;
         let last_rewards = &mut self.last_rewards;
         py.detach(|| inner.step_into(&actions, last_rewards))
+            .map_err(PyValueError::new_err)
+    }
+
+    /// Zero-copy step: reads any C-contiguous native-endian `int64` buffer of `B * 2` elements
+    /// (e.g. a NumPy `(B, 2)` int64 array) directly via the Python buffer protocol.
+    fn step_array(&mut self, py: Python<'_>, actions: &Bound<'_, PyAny>) -> PyResult<()> {
+        let n = self.inner.engines.len();
+        let buf = PyUntypedBuffer::get(actions)?;
+        if !buf.is_c_contiguous() {
+            buf.release(py);
+            return Err(PyValueError::new_err(
+                "step_array: actions buffer must be C-contiguous",
+            ));
+        }
+        if let Err(e) = validate_buffer_dtype(&buf, "actions", ExpectedDtype::I64) {
+            buf.release(py);
+            return Err(e);
+        }
+        if buf.item_count() != n * 2 {
+            let got = buf.item_count();
+            buf.release(py);
+            return Err(PyValueError::new_err(format!(
+                "step_array: expected {} int64 elements for ({}, 2) actions, got {}",
+                n * 2,
+                n,
+                got
+            )));
+        }
+        self.action_scratch.resize(n, [0, 0]);
+        if n > 0 {
+            // SAFETY: Validated non-null, 8-byte aligned, C-contiguous `i64` buffer of length `n * 2`.
+            let slice = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<i64>(), n * 2) };
+            for (slot, pair) in self.action_scratch.iter_mut().zip(slice.chunks_exact(2)) {
+                let (a0, a1) = (pair[0], pair[1]);
+                if a0 < 0 || a1 < 0 {
+                    buf.release(py);
+                    return Err(PyValueError::new_err(format!(
+                        "negative action index ({a0}, {a1})"
+                    )));
+                }
+                *slot = [a0 as usize, a1 as usize];
+            }
+        }
+        buf.release(py);
+        let inner = &mut self.inner;
+        let actions_ref = &self.action_scratch;
+        let last_rewards = &mut self.last_rewards;
+        py.detach(|| inner.step_into(actions_ref, last_rewards))
             .map_err(PyValueError::new_err)
     }
 
@@ -649,17 +871,152 @@ impl PyVecEngine {
             .map_err(PyValueError::new_err)
     }
 
+    /// Zero-copy, zero-allocation batched observation writer: encodes all `B` battles in parallel
+    /// via Rayon directly into a caller-supplied dict of writable C-contiguous NumPy arrays.
+    #[pyo3(signature = (out, privileged=false))]
+    fn observe_batch_into(
+        &self,
+        py: Python<'_>,
+        out: &Bound<'_, PyDict>,
+        privileged: bool,
+    ) -> PyResult<()> {
+        let b = self.inner.engines.len();
+        let p_global =
+            extract_writable_out_buf(out, "global", ExpectedDtype::F32, b * 2 * GLOBAL_DIM)?;
+        let p_mon_e = extract_writable_out_buf(
+            out,
+            "pokemon_entities",
+            ExpectedDtype::F32,
+            b * 2 * MON_ENTITIES_FLAT,
+        )?;
+        let p_mon_i =
+            extract_writable_out_buf(out, "pokemon_ids", ExpectedDtype::I32, b * 2 * MON_IDS_FLAT)?;
+        let p_mov_e = extract_writable_out_buf(
+            out,
+            "move_entities",
+            ExpectedDtype::F32,
+            b * 2 * MOVE_ENTITIES_FLAT,
+        )?;
+        let p_mov_i =
+            extract_writable_out_buf(out, "move_ids", ExpectedDtype::I32, b * 2 * MOVE_IDS_FLAT)?;
+        let p_phys = extract_writable_out_buf(
+            out,
+            "move_physics",
+            ExpectedDtype::F32,
+            b * 2 * MOVE_PHYSICS_FLAT,
+        )?;
+        let p_hist = extract_writable_out_buf(
+            out,
+            "event_history",
+            ExpectedDtype::F32,
+            b * 2 * EVENT_HISTORY_FLAT,
+        )?;
+        let p_pmask = extract_writable_out_buf(
+            out,
+            "preview_mask",
+            ExpectedDtype::U8OrBool,
+            b * 2 * PREVIEW_ACTION_DIM,
+        )?;
+        let p_bmask = extract_writable_out_buf(
+            out,
+            "battle_mask",
+            ExpectedDtype::U8OrBool,
+            b * 2 * BATTLE_ACTION_DIM,
+        )?;
+        let p_phase = extract_writable_out_buf(out, "phase", ExpectedDtype::I32, b)?;
+        let p_needs =
+            extract_writable_out_buf(out, "needs_action", ExpectedDtype::U8OrBool, b * 2)?;
+        let p_rew = extract_writable_out_buf(out, "rewards", ExpectedDtype::F32, b * 2)?;
+        let p_term = extract_writable_out_buf(out, "terminated", ExpectedDtype::U8OrBool, b)?;
+
+        let pinned = [
+            p_global, p_mon_e, p_mon_i, p_mov_e, p_mov_i, p_phys, p_hist, p_pmask, p_bmask,
+            p_phase, p_needs, p_rew, p_term,
+        ];
+
+        // Verify all 13 output buffer memory ranges are pairwise disjoint for strict `&mut` soundness.
+        for i in 0..pinned.len() {
+            if pinned[i].byte_len == 0 {
+                continue;
+            }
+            let s_i = pinned[i].ptr as usize;
+            let e_i = s_i.saturating_add(pinned[i].byte_len);
+            for j in (i + 1)..pinned.len() {
+                if pinned[j].byte_len == 0 {
+                    continue;
+                }
+                let s_j = pinned[j].ptr as usize;
+                let e_j = s_j.saturating_add(pinned[j].byte_len);
+                if s_i.max(s_j) < e_i.min(e_j) {
+                    for p in pinned {
+                        p.buf.release(py);
+                    }
+                    return Err(PyValueError::new_err(
+                        "observe_batch_into: output buffers must not overlap in memory",
+                    ));
+                }
+            }
+        }
+
+        let ptrs = RawBatchObsPtrs {
+            global: RawTypedPtr::from_pinned(&pinned[0]),
+            pokemon_entities: RawTypedPtr::from_pinned(&pinned[1]),
+            pokemon_ids: RawTypedPtr::from_pinned(&pinned[2]),
+            move_entities: RawTypedPtr::from_pinned(&pinned[3]),
+            move_ids: RawTypedPtr::from_pinned(&pinned[4]),
+            move_physics: RawTypedPtr::from_pinned(&pinned[5]),
+            event_history: RawTypedPtr::from_pinned(&pinned[6]),
+            preview_mask: RawTypedPtr::from_pinned(&pinned[7]),
+            battle_mask: RawTypedPtr::from_pinned(&pinned[8]),
+            phase: RawTypedPtr::from_pinned(&pinned[9]),
+            needs_action: RawTypedPtr::from_pinned(&pinned[10]),
+            rewards: RawTypedPtr::from_pinned(&pinned[11]),
+            terminated: RawTypedPtr::from_pinned(&pinned[12]),
+        };
+
+        let inner = &self.inner;
+        let last_rewards = &self.last_rewards;
+        let res = py.detach(move || {
+            // SAFETY: All 13 buffers are pinned by `pinned`, pairwise disjoint, writable,
+            // C-contiguous, properly aligned, and exact length for `b` environments.
+            let slices = unsafe {
+                BatchObsSlicesMut {
+                    global: ptrs.global.into_mut_slice(),
+                    pokemon_entities: ptrs.pokemon_entities.into_mut_slice(),
+                    pokemon_ids: ptrs.pokemon_ids.into_mut_slice(),
+                    move_entities: ptrs.move_entities.into_mut_slice(),
+                    move_ids: ptrs.move_ids.into_mut_slice(),
+                    move_physics: ptrs.move_physics.into_mut_slice(),
+                    event_history: ptrs.event_history.into_mut_slice(),
+                    preview_mask: ptrs.preview_mask.into_mut_slice(),
+                    battle_mask: ptrs.battle_mask.into_mut_slice(),
+                    phase: ptrs.phase.into_mut_slice(),
+                    needs_action: ptrs.needs_action.into_mut_slice(),
+                    rewards: ptrs.rewards.into_mut_slice(),
+                    terminated: ptrs.terminated.into_mut_slice(),
+                }
+            };
+            inner.observe_batch_slices(privileged, Some(last_rewards), slices)
+        });
+
+        for p in pinned {
+            p.buf.release(py);
+        }
+        res.map_err(PyValueError::new_err)
+    }
+
     #[pyo3(signature = (privileged=false))]
     fn observe_batch_raw<'py>(
         &mut self,
         py: Python<'py>,
         privileged: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let b = self.inner.engines.len();
         let inner = &self.inner;
         let last_rewards = &self.last_rewards;
-        let obs_buf = &mut self.obs_buf;
+        let obs_buf = self.obs_buf.get_or_insert_with(|| BatchObsBuffers::new(b));
         py.detach(|| inner.observe_batch_into(privileged, Some(last_rewards), obs_buf));
-        batch_obs_to_pydict(py, &self.obs_buf)
+        batch_obs_to_pydict(py, obs_buf)
     }
 }
 

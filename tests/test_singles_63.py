@@ -515,6 +515,190 @@ def test_m25_random_pool_regmd_fuzz_parity() -> None:
     assert rc == 0
 
 
+def test_m4_live_websocket_showdown_server_bot_end_to_end() -> None:
+    """End-to-end live RFC-6455 WebSocket test of `ShowdownServerBot` playing a real
+    Reg M-D 6-choose-3 battle backed by pinned Pokémon Showdown (`refsim/server.js`)."""
+    import asyncio
+    import base64
+    import hashlib
+    import struct
+
+    from pokax.common.ps_bridge import (
+        ShowdownRefClient,
+        ShowdownServerBot,
+        pack_showdown_team,
+        to_ps_id,
+    )
+
+    packed1 = pack_showdown_team(TEAM_PARITY_1)
+    assert "]" in packed1 and "charizarditey" in packed1
+
+    ws_magic = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+    async def _send_ws(writer: asyncio.StreamWriter, text: str) -> None:
+        data = text.encode("utf-8")
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(n)
+        elif n < (1 << 16):
+            hdr.append(126)
+            hdr.extend(struct.pack("!H", n))
+        else:
+            hdr.append(127)
+            hdr.extend(struct.pack("!Q", n))
+        writer.write(bytes(hdr) + data)
+        await writer.drain()
+
+    async def _recv_ws(reader: asyncio.StreamReader) -> str | None:
+        try:
+            head = await reader.readexactly(2)
+        except (asyncio.IncompleteReadError, ConnectionError):
+            return None
+        opcode = head[0] & 0x0F
+        masked = (head[1] & 0x80) != 0
+        length = head[1] & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", await reader.readexactly(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", await reader.readexactly(8))[0]
+        mask = await reader.readexactly(4) if masked else b""
+        data = await reader.readexactly(length) if length > 0 else b""
+        if masked:
+            data = bytes(b ^ mask[i & 3] for i, b in enumerate(data))
+        if opcode == 0x8:
+            return None
+        return data.decode("utf-8")
+
+    async def _run_match() -> None:
+        env = pokax.make("champions_singles_regmd")
+        clients: dict[str, asyncio.StreamWriter] = {}
+        teams_by_user: dict[str, str] = {}
+        room_id = "battle-gen9championsbssregmd-1"
+
+        with ShowdownRefClient(Path(__file__).resolve().parent.parent) as ref:
+
+            async def _push_ps_obs(obs_ps: dict) -> None:
+                for side_key, uname in (("p1", "pokaxbot1"), ("p2", "pokaxbot2")):
+                    w = clients.get(uname)
+                    if w is None:
+                        continue
+                    lines = [f">{room_id}"]
+                    lines.extend(obs_ps["logs"][side_key])
+                    req = obs_ps["requests"][side_key]
+                    if req is not None:
+                        lines.append("|request|" + json.dumps(req, separators=(",", ":")))
+                    if len(lines) > 1:
+                        await _send_ws(w, "\n".join(lines))
+
+            async def _handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                ws_key = ""
+                while True:
+                    line = await reader.readline()
+                    if line in (b"\r\n", b"\n", b""):
+                        break
+                    s = line.decode("latin-1").strip()
+                    if s.lower().startswith("sec-websocket-key:"):
+                        ws_key = s.split(":", 1)[1].strip()
+                accept = base64.b64encode(
+                    hashlib.sha1((ws_key + ws_magic).encode("ascii")).digest()
+                ).decode("ascii")
+                writer.write(
+                    (
+                        "HTTP/1.1 101 Switching Protocols\r\n"
+                        "Upgrade: websocket\r\n"
+                        "Connection: Upgrade\r\n"
+                        f"Sec-WebSocket-Accept: {accept}\r\n\r\n"
+                    ).encode("ascii")
+                )
+                await writer.drain()
+                await _send_ws(writer, "|challstr|4|deadbeef")
+
+                uid = ""
+                try:
+                    while True:
+                        msg = await _recv_ws(reader)
+                        if msg is None:
+                            break
+                        if "|" not in msg:
+                            continue
+                        room, cmd = msg.split("|", 1)
+                        if cmd.startswith("/trn "):
+                            uname = cmd[5:].split(",", 1)[0].strip()
+                            uid = to_ps_id(uname)
+                            clients[uid] = writer
+                            await _send_ws(writer, f"|updateuser| {uname}|1|1|{{}}")
+                        elif cmd.startswith("/utm "):
+                            teams_by_user[uid] = cmd[5:].strip()
+                        elif cmd.startswith("/challenge "):
+                            target, fmt = [x.strip() for x in cmd[11:].split(",", 1)]
+                            tw = clients.get(to_ps_id(target))
+                            if tw is not None:
+                                payload = json.dumps({"challengesFrom": {uid: fmt}, "challengeTo": None})
+                                await _send_ws(tw, f"|updatechallenges|{payload}")
+                        elif cmd.startswith("/accept "):
+                            challenger = to_ps_id(cmd[8:].strip())
+                            resp = ref.call(
+                                {
+                                    "cmd": "start",
+                                    "id": room_id,
+                                    "format": "gen9championsbssregmd",
+                                    "seed": "sodium,112233445566778899aabbccddeeff00",
+                                    "p1": {"name": challenger, "team": teams_by_user[challenger]},
+                                    "p2": {"name": uid, "team": teams_by_user[uid]},
+                                }
+                            )
+                            await _push_ps_obs(resp["obs"])
+                        elif room == room_id and cmd.startswith("/choose "):
+                            choice = cmd[8:].split("|", 1)[0].strip()
+                            side = "p1" if uid == "pokaxbot1" else "p2"
+                            resp = ref.call(
+                                {"cmd": "choose", "id": room_id, "side": side, "choice": choice}
+                            )
+                            await _push_ps_obs(resp["obs"])
+                finally:
+                    writer.close()
+
+            server = await asyncio.start_server(_handle, "127.0.0.1", 0)
+            port = server.sockets[0].getsockname()[1]
+            url = f"ws://127.0.0.1:{port}/showdown/websocket"
+
+            bot1 = ShowdownServerBot(
+                "PokaxBot1",
+                SplitActor(RandomPreviewActor(), MaxDamageBattleActor()),
+                TEAM_PARITY_1,
+                server_url=url,
+                dex=env.dex,
+                seed=11,
+            )
+            bot2 = ShowdownServerBot(
+                "PokaxBot2",
+                SplitActor(RandomPreviewActor(), RandomBattleActor()),
+                TEAM_PARITY_2,
+                server_url=url,
+                dex=env.dex,
+                seed=22,
+            )
+
+            async with server:
+                t2 = asyncio.create_task(bot2.run(challenge_user=None, max_games=1, timeout=20.0))
+                await asyncio.sleep(0.05)
+                r1, r2 = await asyncio.gather(
+                    bot1.run(challenge_user="PokaxBot2", max_games=1, timeout=20.0), t2
+                )
+
+            ref.call({"cmd": "close", "id": room_id})
+            assert len(r1) == 1 and len(r2) == 1
+            assert r1[0].room_id == room_id and r2[0].room_id == room_id
+            assert r1[0].side == 0 and r2[0].side == 1
+            assert r1[0].turns >= 1 and r1[0].steps >= 2
+            assert r1[0].winner_name == r2[0].winner_name
+            assert r1[0].won != r2[0].won or r1[0].winner_name is None
+
+    asyncio.run(_run_match())
+
+
+
 
 
 

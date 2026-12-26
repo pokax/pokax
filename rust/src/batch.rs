@@ -16,16 +16,8 @@ use crate::encode::{
 };
 use crate::engine::BattleEngine;
 use crate::pkai::{Phase, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
-use crate::rng::Rng;
+use crate::rng::{Rng, DOMAIN_BATTLE_RNG, DOMAIN_TEAM_SAMPLE};
 use crate::ruleset::RulesetConfig;
-
-#[inline]
-fn mix_seed(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    x ^ (x >> 31)
-}
 
 pub struct BatchObsBuffers {
     pub batch_size: usize,
@@ -114,25 +106,32 @@ pub struct VecEngine {
     pub team_pool: Vec<Vec<TeamSet>>,
     pub engines: Vec<BattleEngine>,
     pub auto_reset: bool,
-    env_seeds: Vec<u64>,
+    root_seed: u64,
+    /// Strictly monotonic per-environment episode counter `(root_seed, env_id, episode_id)`
+    /// fed into ChaCha20 key derivation — provably cycle-free over $2^{64}$ episodes/env.
+    env_episodes: Vec<u64>,
 }
 
 fn spawn_headless_battle(
     dex: &Arc<Dex>,
     config: &RulesetConfig,
     team_pool: &[Vec<TeamSet>],
-    seed_state: &mut u64,
+    root_seed: u64,
+    env_id: usize,
+    episode_counter: &mut u64,
 ) -> Result<BattleEngine, String> {
-    *seed_state = mix_seed(*seed_state);
-    let mut r = Rng::from_u64(*seed_state);
+    let ep = *episode_counter;
+    *episode_counter = ep.wrapping_add(1);
+    let mut team_rng = Rng::from_key(root_seed, env_id as u64, ep, DOMAIN_TEAM_SAMPLE);
+    let battle_rng = Rng::from_key(root_seed, env_id as u64, ep, DOMAIN_BATTLE_RNG);
     let n = team_pool.len() as u32;
-    let i0 = r.random(n) as usize;
-    let i1 = r.random(n) as usize;
+    let i0 = team_rng.random(n) as usize;
+    let i1 = team_rng.random(n) as usize;
     BattleEngine::new_headless_from_sets(
         Arc::clone(dex),
         config.clone(),
         [team_pool[i0].as_slice(), team_pool[i1].as_slice()],
-        r,
+        battle_rng,
     )
 }
 
@@ -153,13 +152,11 @@ impl VecEngine {
             team_pool.push(dex.parse_team(t, config.level_cap)?);
         }
 
-        let mut env_seeds: Vec<u64> = (0..num_envs)
-            .map(|i| mix_seed(seed ^ ((i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))))
-            .collect();
-
-        let engines: Result<Vec<BattleEngine>, String> = env_seeds
+        let mut env_episodes: Vec<u64> = vec![0u64; num_envs];
+        let engines: Result<Vec<BattleEngine>, String> = env_episodes
             .par_iter_mut()
-            .map(|s| spawn_headless_battle(&dex, &config, &team_pool, s))
+            .enumerate()
+            .map(|(env_id, ep)| spawn_headless_battle(&dex, &config, &team_pool, seed, env_id, ep))
             .collect();
 
         Ok(Self {
@@ -168,7 +165,8 @@ impl VecEngine {
             team_pool,
             engines: engines?,
             auto_reset,
-            env_seeds,
+            root_seed: seed,
+            env_episodes,
         })
     }
 
@@ -201,33 +199,39 @@ impl VecEngine {
         let config = &self.config;
         let team_pool = &self.team_pool;
         let auto_reset = self.auto_reset;
+        let root_seed = self.root_seed;
 
         self.engines
             .par_iter_mut()
-            .zip(self.env_seeds.par_iter_mut())
+            .enumerate()
+            .zip(self.env_episodes.par_iter_mut())
             .zip(actions.par_iter())
             .zip(rewards_out.par_iter_mut())
-            .try_for_each(|(((eng, seed_st), &act), rew_slot)| -> Result<(), String> {
-                if eng.state.phase == Phase::Terminal {
-                    *rew_slot = [0.0, 0.0];
-                    return Ok(());
-                }
-                eng.step_indices(act)?;
-                let now_term = eng.state.phase == Phase::Terminal;
-                *rew_slot = if now_term {
-                    match eng.state.winner {
-                        Some(0) => [1.0, -1.0],
-                        Some(1) => [-1.0, 1.0],
-                        _ => [0.0, 0.0],
+            .try_for_each(
+                |((((env_id, eng), ep_cnt), &act), rew_slot)| -> Result<(), String> {
+                    if eng.state.phase == Phase::Terminal {
+                        *rew_slot = [0.0, 0.0];
+                        return Ok(());
                     }
-                } else {
-                    [0.0, 0.0]
-                };
-                if now_term && auto_reset {
-                    *eng = spawn_headless_battle(dex, config, team_pool, seed_st)?;
-                }
-                Ok(())
-            })
+                    eng.step_indices(act)?;
+                    let now_term = eng.state.phase == Phase::Terminal;
+                    *rew_slot = if now_term {
+                        match eng.state.winner {
+                            Some(0) => [1.0, -1.0],
+                            Some(1) => [-1.0, 1.0],
+                            _ => [0.0, 0.0],
+                        }
+                    } else {
+                        [0.0, 0.0]
+                    };
+                    if now_term && auto_reset {
+                        *eng = spawn_headless_battle(
+                            dex, config, team_pool, root_seed, env_id, ep_cnt,
+                        )?;
+                    }
+                    Ok(())
+                },
+            )
     }
 
     /// Encode all `B` battles (both viewers `[0, 1]`) in parallel directly into borrowed flat slices.

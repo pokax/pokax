@@ -1,9 +1,15 @@
 //! Deterministic PRNG supporting both:
 //! 1. Exact Pokémon Showdown `SodiumRNG` (ChaCha20 with nonce `LibsodiumDRG`)
 //!    for bit-exact differential verification against `refsim/server.js`.
-//! 2. Fast `Xoshiro256++` for high-throughput RL self-play.
+//! 2. Fast `Xoshiro256++` (period $2^{256}-1$) with ChaCha20 counter-based domain-separated
+//!    key derivation (`from_key`) and Blackman–Vigna `jump()` / `long_jump()` stream splitting
+//!    for cycle-free, statistically independent parallel RL self-play.
 
 const SODIUM_NONCE: &[u8; 12] = b"LibsodiumDRG";
+
+/// Domain separator tags for counter-based PRNG key derivation (`Rng::from_key`).
+pub const DOMAIN_BATTLE_RNG: u64 = 0x4241_5454_4C45_524E; // "BATTLERN"
+pub const DOMAIN_TEAM_SAMPLE: u64 = 0x5445_414D_504F_4F4C; // "TEAMPOOL"
 
 #[derive(Clone, Debug)]
 enum Backend {
@@ -66,17 +72,112 @@ fn chacha20_block(key: &[u8; 32]) -> [u8; 64] {
 }
 
 impl Rng {
-    /// Fast Xoshiro256++ PRNG for self-play.
+    /// Fast Xoshiro256++ PRNG for self-play seeded from a single `u64` via SplitMix64.
     pub fn from_u64(seed: u64) -> Self {
         let mut st = seed;
-        let state = [
+        let mut state = [
             splitmix64(&mut st),
             splitmix64(&mut st),
             splitmix64(&mut st),
             splitmix64(&mut st),
         ];
+        if state == [0; 4] {
+            state[0] = 1;
+        }
         Self {
             backend: Backend::Xoshiro(state),
+        }
+    }
+
+    /// Counter-based, domain-separated 256-bit Xoshiro256++ PRNG derived via 20-round ChaCha20 PRF
+    /// from `(root_seed, stream_id, episode_id, domain)`.
+    ///
+    /// Guarantees:
+    /// - Strictly monotonic `episode_id` counter ($2^{64}$ unique episodes per stream, zero short cycles).
+    /// - Cryptographically independent 256-bit states across parallel `stream_id`s and `domain`s
+    ///   (e.g. `DOMAIN_TEAM_SAMPLE` vs `DOMAIN_BATTLE_RNG`).
+    /// - $2^{256} - 1$ intra-episode period (all-zero forbidden state explicitly guarded).
+    pub fn from_key(root_seed: u64, stream_id: u64, episode_id: u64, domain: u64) -> Self {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&root_seed.to_le_bytes());
+        key[8..16].copy_from_slice(&stream_id.to_le_bytes());
+        key[16..24].copy_from_slice(&episode_id.to_le_bytes());
+        key[24..32].copy_from_slice(&domain.to_le_bytes());
+        let block = chacha20_block(&key);
+        let mut state = [
+            u64::from_le_bytes(block[0..8].try_into().unwrap()),
+            u64::from_le_bytes(block[8..16].try_into().unwrap()),
+            u64::from_le_bytes(block[16..24].try_into().unwrap()),
+            u64::from_le_bytes(block[24..32].try_into().unwrap()),
+        ];
+        if state == [0; 4] {
+            state[0] = 1;
+        }
+        Self {
+            backend: Backend::Xoshiro(state),
+        }
+    }
+
+    /// Counter-based, domain-separated Showdown-compatible `SodiumRNG` derived via ChaCha20 PRF.
+    pub fn sodium_from_key(root_seed: u64, stream_id: u64, episode_id: u64, domain: u64) -> Self {
+        let mut key = [0u8; 32];
+        key[0..8].copy_from_slice(&root_seed.to_le_bytes());
+        key[8..16].copy_from_slice(&stream_id.to_le_bytes());
+        key[16..24].copy_from_slice(&episode_id.to_le_bytes());
+        key[24..32].copy_from_slice(&domain.to_le_bytes());
+        let block = chacha20_block(&key);
+        let mut sodium_key = [0u8; 32];
+        sodium_key.copy_from_slice(&block[..32]);
+        Self {
+            backend: Backend::Sodium(sodium_key),
+        }
+    }
+
+    /// Advance a Xoshiro256++ stream by $2^{128}$ steps (Blackman–Vigna jump polynomial),
+    /// producing provably non-overlapping substreams. For `Sodium`, advances one ChaCha20 rekey.
+    pub fn jump(&mut self) {
+        const JUMP: [u64; 4] = [
+            0x180e_c6d3_3cfd_0aba,
+            0xd5a6_1266_f0c9_392c,
+            0xa958_2618_e03f_c9aa,
+            0x39ab_dc45_29b1_661c,
+        ];
+        self.apply_xoshiro_jump(&JUMP);
+    }
+
+    /// Advance a Xoshiro256++ stream by $2^{192}$ steps (Blackman–Vigna long-jump polynomial)
+    /// for multi-node distributed training shards.
+    pub fn long_jump(&mut self) {
+        const LONG_JUMP: [u64; 4] = [
+            0x76e1_5d3e_fefd_cbbf,
+            0xc500_4e44_1c52_2fb3,
+            0x7771_0069_854e_e241,
+            0x3910_9bb0_2acb_e635,
+        ];
+        self.apply_xoshiro_jump(&LONG_JUMP);
+    }
+
+    fn apply_xoshiro_jump(&mut self, poly: &[u64; 4]) {
+        match &mut self.backend {
+            Backend::Xoshiro(s) => {
+                let mut acc = [0u64; 4];
+                for &word in poly {
+                    for b in 0..64 {
+                        if (word & (1u64 << b)) != 0 {
+                            acc[0] ^= s[0];
+                            acc[1] ^= s[1];
+                            acc[2] ^= s[2];
+                            acc[3] ^= s[3];
+                        }
+                        let _ = Self::next_xoshiro(s);
+                    }
+                }
+                *s = acc;
+            }
+            Backend::Sodium(key) => {
+                let block = chacha20_block(key);
+                key.copy_from_slice(&block[..32]);
+            }
         }
     }
 
@@ -214,5 +315,38 @@ mod tests {
             ),
             (5, 61, 4, false, 5)
         );
+    }
+
+    #[test]
+    fn counter_based_keys_and_jumps_are_independent_and_deterministic() {
+        let mut a1 = Rng::from_key(42, 0, 0, DOMAIN_BATTLE_RNG);
+        let mut a2 = Rng::from_key(42, 0, 0, DOMAIN_BATTLE_RNG);
+        let mut b = Rng::from_key(42, 1, 0, DOMAIN_BATTLE_RNG);
+        let mut c = Rng::from_key(42, 0, 1, DOMAIN_BATTLE_RNG);
+        let mut d = Rng::from_key(42, 0, 0, DOMAIN_TEAM_SAMPLE);
+
+        let seq_a1: Vec<u32> = (0..16).map(|_| a1.next_u32()).collect();
+        let seq_a2: Vec<u32> = (0..16).map(|_| a2.next_u32()).collect();
+        let seq_b: Vec<u32> = (0..16).map(|_| b.next_u32()).collect();
+        let seq_c: Vec<u32> = (0..16).map(|_| c.next_u32()).collect();
+        let seq_d: Vec<u32> = (0..16).map(|_| d.next_u32()).collect();
+
+        assert_eq!(seq_a1, seq_a2);
+        assert_ne!(seq_a1, seq_b);
+        assert_ne!(seq_a1, seq_c);
+        assert_ne!(seq_a1, seq_d);
+        assert_ne!(seq_b, seq_c);
+
+        // Jump & long_jump preserve determinism and diverge immediately
+        let mut j1 = Rng::from_key(42, 0, 0, DOMAIN_BATTLE_RNG);
+        let mut j2 = j1.clone();
+        j1.jump();
+        j2.long_jump();
+        assert_ne!(j1.next_u32(), j2.next_u32());
+        assert_ne!(j1.next_u32(), seq_a1[1]);
+
+        // Sodium counter-based seeding produces a valid 64-hex showdown seed
+        let s = Rng::sodium_from_key(42, 3, 7, DOMAIN_BATTLE_RNG);
+        assert!(s.showdown_seed().unwrap().starts_with("sodium,"));
     }
 }

@@ -954,8 +954,50 @@ impl BattleEngine {
         }
     }
 
+    /// Official Pokémon Judge Tiebreaker at `max_turns`:
+    /// 1. Remaining unfainted brought Pokémon count
+    /// 2. Remaining team HP percentage (`sum(hp) / sum(max_hp)` across all brought Pokémon,
+    ///    compared via exact `u64` cross-multiplication with zero floating-point drift)
+    /// 3. Total raw remaining HP (`sum(hp)` across all brought Pokémon)
+    /// 4. Exact tie -> `None` (draw)
+    pub(super) fn judge_turn_limit_winner(&self) -> Option<u8> {
+        let mut alive = [0u8; 2];
+        let mut cur_hp = [0u64; 2];
+        let mut max_hp = [0u64; 2];
+        for s in 0..2 {
+            for p in &self.state.sides[s].pokemon {
+                if !p.brought {
+                    continue;
+                }
+                max_hp[s] += p.max_hp as u64;
+                if !p.fainted {
+                    alive[s] += 1;
+                    cur_hp[s] += p.hp as u64;
+                }
+            }
+        }
+        if alive[0] != alive[1] {
+            return Some(if alive[0] > alive[1] { 0 } else { 1 });
+        }
+        let lhs = cur_hp[0] * max_hp[1];
+        let rhs = cur_hp[1] * max_hp[0];
+        if lhs != rhs {
+            return Some(if lhs > rhs { 0 } else { 1 });
+        }
+        if cur_hp[0] != cur_hp[1] {
+            return Some(if cur_hp[0] > cur_hp[1] { 0 } else { 1 });
+        }
+        None
+    }
+
     pub(super) fn finish_battle(&mut self, reason: &str) {
-        let w = self.check_winner().filter(|&x| x < 2);
+        let w = if reason == "turn_limit" {
+            self.check_winner()
+                .filter(|&x| x < 2)
+                .or_else(|| self.judge_turn_limit_winner())
+        } else {
+            self.check_winner().filter(|&x| x < 2)
+        };
         self.state.winner = w;
         self.state.end_reason = Some(reason.to_string());
         self.state.phase = Phase::Terminal;

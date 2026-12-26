@@ -1159,4 +1159,86 @@ mod tests {
         assert_eq!(full.state.winner, headless.state.winner);
         assert_eq!(full.rng.showdown_seed(), headless.rng.showdown_seed());
     }
+
+    #[test]
+    fn turn_limit_judge_follows_alive_hp_pct_raw_hp_hierarchy() {
+        let dex_json = include_str!("../../tests/fixtures/mini_regmd_dex.json");
+        let dex = Arc::new(Dex::from_json(dex_json).unwrap());
+        let team_a = "Charizard @ Charizardite Y\nAbility: Blaze\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Flamethrower\n- Air Slash\n- Protect\n- Roost\n\nHeatran @ Leftovers\nAbility: Flash Fire\nLevel: 50\nEVs: 32 HP / 32 SpA / 2 SpD\nModest Nature\n- Flamethrower\n- Flash Cannon\n- Earth Power\n- Stealth Rock\n\nScizor @ Choice Band\nAbility: Technician\nLevel: 50\nEVs: 32 HP / 32 Atk / 2 Def\nAdamant Nature\n- Bullet Punch\n- Iron Head\n- Close Combat\n- Knock Off\n";
+        let team_b = "Garchomp @ Focus Sash\nAbility: Rough Skin\nLevel: 50\nEVs: 2 HP / 32 Atk / 32 Spe\nJolly Nature\n- Earthquake\n- Dragon Claw\n- Rock Slide\n- Swords Dance\n\nGholdengo @ Life Orb\nAbility: Good as Gold\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Shadow Ball\n- Make It Rain\n- Nasty Plot\n- Recover\n\nLatios @ Choice Specs\nAbility: Levitate\nLevel: 50\nEVs: 2 HP / 32 SpA / 32 Spe\nTimid Nature\n- Psychic\n- Ice Beam\n- Thunderbolt\n- Surf\n";
+        let mut cfg = RulesetConfig::champions_singles_reg_md(false);
+        cfg.max_turns = 200;
+        let s0 = dex.parse_team(team_a, cfg.level_cap).unwrap();
+        let s1 = dex.parse_team(team_b, cfg.level_cap).unwrap();
+        let mut eng = BattleEngine::new_from_sets(
+            Arc::clone(&dex),
+            cfg,
+            [s0, s1],
+            Rng::from_key(7, 0, 0, crate::rng::DOMAIN_BATTLE_RNG),
+            false,
+        )
+        .unwrap();
+        // Complete team preview (bring all 3)
+        eng.step_indices([0, 0]).unwrap();
+
+        // Normalize max_hp/hp for exact deterministic tiebreak cases
+        for s in 0..2 {
+            for p in &mut eng.state.sides[s].pokemon {
+                p.max_hp = 100;
+                p.hp = 100;
+                p.fainted = false;
+            }
+        }
+        // Case 1: Alive count differs (side 0 has 3 alive, side 1 has 2 alive even with higher raw HP)
+        eng.state.sides[0].pokemon[0].hp = 10;
+        eng.state.sides[0].pokemon[1].hp = 10;
+        eng.state.sides[0].pokemon[2].hp = 10;
+        eng.state.sides[1].pokemon[0].max_hp = 200;
+        eng.state.sides[1].pokemon[0].hp = 200;
+        eng.state.sides[1].pokemon[1].max_hp = 200;
+        eng.state.sides[1].pokemon[1].hp = 200;
+        eng.state.sides[1].pokemon[2].hp = 0;
+        eng.state.sides[1].pokemon[2].fainted = true;
+        assert_eq!(eng.judge_turn_limit_winner(), Some(0));
+
+        // Case 2: Alive count tied (2 vs 2), higher total HP% wins even with lower raw HP
+        // Side 0: (80+80+0)/(100+100+100) = 160/300 = 53.33%
+        // Side 1: (100+100+0)/(200+200+200) = 200/600 = 33.33%
+        eng.state.sides[0].pokemon[0].hp = 80;
+        eng.state.sides[0].pokemon[1].hp = 80;
+        eng.state.sides[0].pokemon[2].hp = 0;
+        eng.state.sides[0].pokemon[2].fainted = true;
+        eng.state.sides[1].pokemon[0].max_hp = 200;
+        eng.state.sides[1].pokemon[0].hp = 100;
+        eng.state.sides[1].pokemon[1].max_hp = 200;
+        eng.state.sides[1].pokemon[1].hp = 100;
+        eng.state.sides[1].pokemon[2].max_hp = 200;
+        eng.state.sides[1].pokemon[2].hp = 0;
+        eng.state.sides[1].pokemon[2].fainted = true;
+        assert_eq!(eng.judge_turn_limit_winner(), Some(0));
+
+        // Case 3: Alive count tied (2 vs 2) AND exact HP% tied (50% vs 50%), higher raw HP wins
+        // Side 0: 150/300 = 50%; Side 1: 300/600 = 50% -> Side 1 wins on raw HP (300 > 150)
+        eng.state.sides[0].pokemon[0].hp = 75;
+        eng.state.sides[0].pokemon[1].hp = 75;
+        eng.state.sides[1].pokemon[0].hp = 150;
+        eng.state.sides[1].pokemon[1].hp = 150;
+        assert_eq!(eng.judge_turn_limit_winner(), Some(1));
+
+        // Case 4: Exact tie on alive, HP%, and raw HP -> Draw (None)
+        for p in &mut eng.state.sides[1].pokemon {
+            p.max_hp = 100;
+        }
+        eng.state.sides[1].pokemon[0].hp = 75;
+        eng.state.sides[1].pokemon[1].hp = 75;
+        assert_eq!(eng.judge_turn_limit_winner(), None);
+
+        // Trigger actual turn_limit finish at turn == max_turns with side 0 ahead
+        eng.state.sides[0].pokemon[0].hp = 76;
+        eng.state.field.turn = 200;
+        eng.advance_to_next_turn();
+        assert_eq!(eng.state.phase, Phase::Terminal);
+        assert_eq!(eng.state.winner, Some(0));
+        assert_eq!(eng.state.end_reason.as_deref(), Some("turn_limit"));
+    }
 }

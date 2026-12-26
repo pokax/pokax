@@ -9,16 +9,21 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkA
 
 - **Format-Family & Frozen Ruleset Architecture** (modeled after `mahjax`):
   - Structural format subpackages: `pokax/singles_63/` (6-choose-3 Singles, Lv.50, **Regulation Set M-D**) with clean sibling slots for future `doubles_64/` (VGC) and `singles_66/`.
-  - Static frozen `RulesetConfig` presets (`CHAMPIONS_REG_MD` CTS, `CHAMPIONS_REG_MD_OTS` OTS, `SV_BSS`) mapped 1:1 to Rust.
+  - Static frozen `RulesetConfig` presets (`CHAMPIONS_REG_MD` CTS, `CHAMPIONS_REG_MD_OTS` OTS) mapped 1:1 to Rust.
 - **Rust Exact Core + Static-Shape Zero-Copy JAX Batches** (inspired by `Ninjask`):
-  - Data-driven `Dex` exported from pinned Pokémon Showdown (`gen9championsbssregmd`, commit `54ec6f086812`).
-  - Exact `SodiumRNG` (ChaCha20) for bit-exact differential verification against `refsim/server.js`.
+  - Data-driven `Dex` exported from pinned Pokémon Showdown (`gen9championsbssregmd`, commit `54ec6f086812`) with zero-shot static attribute feature tables (`species_features[N+1, 27]`, `move_features[M+1, 48]`, `item_features[I+1, 5]`, `ability_features[A+1, 4]`, `type_chart[18, 18]`).
+  - Exact `SodiumRNG` (ChaCha20) for bit-exact differential verification against `refsim/server.js`, plus counter-based ChaCha20 key derivation `Rng::from_key(root_seed, env_id, episode_id, domain)` in `VecEngine` (cycle-free over $2^{64}$ episodes/env).
   - Explicit `SupportStatus` honesty gate (`support_report()`) — zero silent skips or inflated counts:
-    - **Moves**: `427 / 520` supported (82.1%)
+    - **Moves**: `520 / 520` supported (**100.0%**)
     - **Items**: `178 / 178` supported (**100.0%**)
-    - **Abilities**: `196 / 236` supported (83.1%)
-  - Verified **600+ / 600+** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all 304 eligible Reg M-D species, 427 moves, 178 items, and 196 abilities) with **100.0% legal action mask parity**, **100.0% PRNG seed / HP / status / boost / faint / winner parity**, and **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`).
-  - Rayon-parallel `Singles63VecEnv` (~64,000 env-steps/s at `B=128` on CPU) outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`global[44]`, `pokemon_entities[2,6,49]`, `move_entities[2,6,4,12]`, `move_physics[4,12]`, `event_history[32,10]`, `preview_mask[120]`, `battle_mask[16]`).
+    - **Abilities**: `236 / 236` supported (**100.0%**)
+  - Verified **2,000 / 2,000** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all eligible Reg M-D species, 520 moves, 178 items, and 236 abilities) with **100.0% legal action mask parity**, **100.0% PRNG seed / HP / status / boost / faint / winner parity**, official 200-turn Judge tiebreaker (`alive brought → HP% → total raw HP`), and **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`).
+  - Rayon-parallel `Singles63VecEnv` outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`global[44]`, `pokemon_entities[2,6,49]`, `move_entities[2,6,4,12]`, `move_physics[4,12]`, `event_history[32,10]`, `preview_mask[120]`, `battle_mask[16]`).
+- **Pure-JAX R-NaD Training Stack (`pokax/rl/`)**:
+  - **BattleNet**: 3-level Hierarchical Entity-Transformer (Intra-Mon Move Encoder + Pre-LN RMSNorm/QK-Norm/SwiGLU Entity Transformer over `17` tokens + Event History Cross-Attention + Single-Layer GRU) with Entity-Pointer action heads, **Asymmetric Privileged Critic** (`observe_privileged()`), and **Aux-Belief Head** (predicting hidden opponent ability/item/moves/speed).
+  - **Exact R-NaD**: simultaneous + asymmetric (`ForceSwitch`) zero-sum regularized reward transformation, smooth moving KL anchor $\pi_{\text{reg}}$, backward V-trace, and NeuRD thresholded logit dynamics in pure functional JAX (zero Flax/Optax deps).
+  - **Double-Buffered Rollout Runner (`DoubleBufferedVecRunner`)**: overlaps GIL-released Rust Rayon CPU stepping with JAX GPU/TPU inference.
+  - **Standalone 2-Layer Team Preview Set-Transformer (`PreviewNet`)** + zero-sum QRE equilibrium solver (`PreviewQREActor`).
 - **`PkAI v3.0` Standalone Pure-Rust Protocol Crate (`crates/pkai` → [`pokax/pkai`](https://github.com/pokax/pkai) / [`crates.io/crates/pkai`](https://crates.io/crates/pkai))** (inspired by `equim-chan/mortal` + AlphaStar):
   - Zero-simulator-dependency Rust crate (`serde`, `serde_json`, `zstd`, `flate2` only) mounted as Git submodule at `crates/pkai` — supports Singles, Doubles (`active_slots=2`, joint actions), Champions Mega / Mega-Z, SV Terastallization, Revival Blessing (`Revive`), Transform (`MoveSetChange`), Illusion `|replace|`, and strict viewer isolation (`p1`, `p2`, `spectator`, `omniscient`).
   - Native Rust Zstd/Gzip `.pkai.jsonl.zst` writer & Rayon-parallel `ReplayLoader` pairing every actionable `Request` with its recorded `Choice` for Behavioral Cloning / Offline RL.
@@ -50,8 +55,11 @@ pytest -v
 python scripts/verify_parity.py --games 50
 python scripts/fuzz_parity.py --games 200 --seed 2000
 
-# 4. Run Colab GPU / JAX end-to-end starter (ReplayLoader BC + Rayon VecEnv RL + 60x60 QRE Preview)
-python examples/train_jax_singles63.py --steps 10 --num-envs 16 --bc-games 4 --eval-games 4
+# 4. Verify real Pokémon Showdown replays and optionally export `.pkai.jsonl.zst`
+python scripts/verify_replays.py --inputs path/to/replays/ --export-dir pkai_replays/
+
+# 5. Run Colab GPU / JAX pure-JAX R-NaD self-play trainer (BattleNet + 2-Layer PreviewNet)
+python examples/train_jax_rnad.py --updates 10 --num-envs 16 --horizon 16 --eval-games 4
 ```
 
 ## Live Local Pokémon Showdown Server Usage

@@ -250,3 +250,130 @@ Jolly Nature
 - Dragon Dance
 - Protect
 """
+
+# M2.1 parity teams exercising U-turn, Volt Switch, Flip Turn, Parting Shot, Fire/Ice Fang,
+# Knock Off vs Mega Stones, Regenerator, Clear Body, Good as Gold, and Stealth Rock.
+TEAM_PIVOT_1 = """\
+Scizor @ Choice Band
+Ability: Technician
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- U-turn
+- Bullet Punch
+- Knock Off
+- Iron Head
+
+Incineroar @ Leftovers
+Ability: Intimidate
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Parting Shot
+- Darkest Lariat
+- Flare Blitz
+- Fire Fang
+
+Rotom-Wash @ Choice Scarf
+Ability: Levitate
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Volt Switch
+- Hydro Pump
+- Thunderbolt
+- Shadow Ball
+
+Garchomp @ Focus Sash
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Fire Fang
+- Stealth Rock
+
+Charizard @ Charizardite Y
+Ability: Blaze
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Flamethrower
+- Air Slash
+- Dragon Pulse
+- Protect
+
+Slowbro @ Sitrus Berry
+Ability: Regenerator
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Surf
+- Psychic
+- Ice Beam
+- Slack Off
+"""
+
+TEAM_PIVOT_2 = """\
+Dragapult @ Choice Specs
+Ability: Clear Body
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- U-turn
+- Shadow Ball
+- Draco Meteor
+- Flamethrower
+
+Heatran @ Heatranite
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Flamethrower
+- Flash Cannon
+- Earth Power
+- Stealth Rock
+
+Gyarados @ Sitrus Berry
+Ability: Intimidate
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Waterfall
+- Ice Fang
+- Earthquake
+- Dragon Dance
+
+Greninja @ Life Orb
+Ability: Torrent
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Flip Turn
+- Surf
+- Ice Beam
+- Dark Pulse
+
+Gholdengo @ Leftovers
+Ability: Good as Gold
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Shadow Ball
+- Flash Cannon
+- Thunderbolt
+- Recover
+
+Tyranitar @ Assault Vest
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Crunch
+- Rock Slide
+- Ice Fang
+- Earthquake
+"""
+

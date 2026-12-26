@@ -177,10 +177,12 @@ pub struct MoveData {
     pub self_switch: bool,
     pub boosts: BoostsDelta,
     pub self_boosts: BoostsDelta,
-    pub secondary: Option<SecondaryEffect>,
+    pub secondaries: Vec<SecondaryEffect>,
     pub contact: bool,
     pub protectable: bool,
     pub sound: bool,
+    pub pulse: bool,
+    pub powder: bool,
     pub defrost: bool,
     pub slicing: bool,
     pub punching: bool,
@@ -200,8 +202,7 @@ pub struct ItemData {
     pub idx: u16,
     pub id: String,
     pub name: String,
-    pub mega_evolves: Option<String>,
-    pub mega_stone: Option<String>,
+    pub is_mega_stone: bool,
     pub is_berry: bool,
     pub callbacks: Vec<String>,
     pub core_ref: bool,
@@ -709,7 +710,7 @@ impl Dex {
                 let boosts = parse_boosts(mv.get("boosts"));
                 let self_boosts = parse_boosts(mv.get("self").and_then(|s| s.get("boosts")));
 
-                let secondary = mv.get("secondary").and_then(|sec| {
+                let parse_sec = |sec: &serde_json::Value| -> Option<SecondaryEffect> {
                     if !sec.is_object() {
                         return None;
                     }
@@ -723,7 +724,15 @@ impl Dex {
                         boosts: parse_boosts(sec.get("boosts")),
                         self_boosts: parse_boosts(sec.get("self").and_then(|s| s.get("boosts"))),
                     })
-                });
+                };
+                let secondaries: Vec<SecondaryEffect> =
+                    if let Some(arr) = mv.get("secondaries").and_then(|v| v.as_array()) {
+                        arr.iter().filter_map(parse_sec).collect()
+                    } else if let Some(sec) = mv.get("secondary").and_then(parse_sec) {
+                        vec![sec]
+                    } else {
+                        Vec::new()
+                    };
 
                 let flags = mv.get("flags").and_then(|v| v.as_object());
                 let flag = |k: &str| flags.and_then(|f| f.get(k)).is_some();
@@ -750,7 +759,7 @@ impl Dex {
 
                 let support = if is_implemented_move(&id) {
                     SupportStatus::Implemented
-                } else if callbacks.is_empty() && !core_ref && mv.get("secondaries").is_none() {
+                } else if callbacks.is_empty() && !core_ref {
                     SupportStatus::Generic
                 } else {
                     SupportStatus::Unsupported
@@ -784,10 +793,12 @@ impl Dex {
                     self_switch,
                     boosts,
                     self_boosts,
-                    secondary,
+                    secondaries,
                     contact: flag("contact"),
                     protectable: flag("protect"),
                     sound: flag("sound"),
+                    pulse: flag("pulse"),
+                    powder: flag("powder"),
                     defrost: flag("defrost"),
                     slicing: flag("slicing"),
                     punching: flag("punch"),
@@ -835,10 +846,12 @@ impl Dex {
                 self_switch: false,
                 boosts: BoostsDelta::default(),
                 self_boosts: BoostsDelta::default(),
-                secondary: None,
+                secondaries: Vec::new(),
                 contact: true,
                 protectable: false,
                 sound: false,
+                pulse: false,
+                powder: false,
                 defrost: false,
                 slicing: false,
                 punching: false,
@@ -854,7 +867,7 @@ impl Dex {
             });
         }
 
-        // Items
+        // Items (modern Showdown stores `megaStone` as a map `{ baseSpecies: megaSpecies }`)
         let mut items = Vec::new();
         let mut items_by_id = HashMap::new();
         let mut mega_table = HashMap::new();
@@ -862,12 +875,25 @@ impl Dex {
             for (i, iv) in arr.iter().enumerate() {
                 let id = iv["id"].as_str().unwrap_or("").to_string();
                 let name = iv["name"].as_str().unwrap_or(&id).to_string();
-                let mega_evolves = iv.get("megaEvolves").and_then(|v| v.as_str()).map(to_id);
-                let mega_stone = iv.get("megaStone").and_then(|v| v.as_str()).map(to_id);
-                let is_mega_stone = mega_stone.is_some();
-                if let (Some(base), Some(mega)) = (&mega_evolves, &mega_stone) {
-                    if let Some(&mega_idx) = species_by_id.get(mega) {
-                        mega_table.insert((base.clone(), id.clone()), mega_idx);
+                let mut is_mega_stone = false;
+                if let Some(ms_obj) = iv.get("megaStone").and_then(|v| v.as_object()) {
+                    is_mega_stone = !ms_obj.is_empty();
+                    for (base_name, mega_val) in ms_obj {
+                        if let Some(mega_name) = mega_val.as_str() {
+                            let base_id = to_id(base_name);
+                            let mega_id = to_id(mega_name);
+                            if let Some(&mega_idx) = species_by_id.get(&mega_id) {
+                                mega_table.insert((base_id, id.clone()), mega_idx);
+                            }
+                        }
+                    }
+                } else if let (Some(base), Some(mega)) = (
+                    iv.get("megaEvolves").and_then(|v| v.as_str()).map(to_id),
+                    iv.get("megaStone").and_then(|v| v.as_str()).map(to_id),
+                ) {
+                    is_mega_stone = true;
+                    if let Some(&mega_idx) = species_by_id.get(&mega) {
+                        mega_table.insert((base, id.clone()), mega_idx);
                     }
                 }
                 let is_berry = iv.get("isBerry").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -890,8 +916,7 @@ impl Dex {
                     idx: (i + 1) as u16,
                     id,
                     name,
-                    mega_evolves,
-                    mega_stone,
+                    is_mega_stone,
                     is_berry,
                     callbacks,
                     core_ref,

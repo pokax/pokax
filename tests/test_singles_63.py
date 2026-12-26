@@ -14,7 +14,7 @@ from pokax._core import Tracker
 
 import pokax
 from pokax.arena import Arena, SplitActor
-from pokax.common.constants import ViewerIdx
+from pokax.common.constants import Phase, ViewerIdx
 from pokax.common.ps_bridge import ShowdownRefClient, run_pkai_match_on_showdown
 from pokax.pkai import (
     PKAI_VERSION,
@@ -39,6 +39,7 @@ from pokax.singles_63 import (
     solve_zero_sum_nash,
     solve_zero_sum_qre,
 )
+from pokax.singles_63.action import preview_index_to_pkai
 from pokax.singles_63.constants import CANONICAL_60_MASK, PREVIEW_ACTION_DIM
 from pokax.singles_63.observation import decode_single_obs, extract_preview_obs
 from pokax.singles_63.players import (
@@ -46,7 +47,14 @@ from pokax.singles_63.players import (
     RandomBattleActor,
     RandomPreviewActor,
 )
-from tests.fixtures import TEAM_PARITY_1, TEAM_PARITY_2, TEAM_REGMD_A, TEAM_REGMD_B
+from tests.fixtures import (
+    TEAM_PARITY_1,
+    TEAM_PARITY_2,
+    TEAM_PIVOT_1,
+    TEAM_PIVOT_2,
+    TEAM_REGMD_A,
+    TEAM_REGMD_B,
+)
 
 
 def test_factory_and_presets() -> None:
@@ -378,5 +386,82 @@ def test_pkai_v2_multi_mode_doubles_tera_illusion_and_ruleset_header() -> None:
     )
     with pytest.raises(ValueError):
         cand.validate_action_json(json.dumps(bad_double_tera))
+
+
+def _assert_showdown_parity_games(
+    team1: str, team2: str, num_games: int, seed_base: int, tag: str
+) -> None:
+    env = pokax.make("champions_singles_regmd")
+    with ShowdownRefClient() as client:
+        for name, team in (("t1", team1), ("t2", team2)):
+            v = client.call({"cmd": "validate", "format": "gen9championsbssregmd", "team": team})
+            assert v["problems"] is None, f"{tag} {name} invalid: {v['problems']}"
+
+        for g in range(num_games):
+            k = seed_base + g
+            seed_hex = f"{k:016x}{k * 0x9E3779B97F4A7C15 & 0xFFFFFFFFFFFFFFFF:016x}"
+            sodium_seed = f"sodium,{seed_hex}"
+            rng = np.random.default_rng(10_000 + k)
+            env.reset(team1, team2, sodium_seed=sodium_seed)
+            bid = f"{tag}_{g}"
+            ps_resp = client.call(
+                {
+                    "cmd": "start",
+                    "id": bid,
+                    "format": "gen9championsbssregmd",
+                    "seed": sodium_seed,
+                    "p1": {"name": "P1", "team": team1},
+                    "p2": {"name": "P2", "team": team2},
+                }
+            )
+            ps_state = ps_resp["state"]
+            step_i = 0
+            while not env.engine.terminated and step_i < 150:
+                step_i += 1
+                phase = Phase(env.engine.phase)
+                obs0, obs1 = env.observe(0), env.observe(1)
+                acts = [15, 15]
+                ps_choices: list[str | None] = [None, None]
+                for s, ob in ((0, obs0), (1, obs1)):
+                    if not env.engine.needs_action(s):
+                        continue
+                    if phase == Phase.TEAM_PREVIEW:
+                        act_idx = int(rng.choice(np.flatnonzero(ob["preview_mask"])))
+                        pkai_act = preview_index_to_pkai(act_idx)
+                    else:
+                        act_idx = int(rng.choice(np.flatnonzero(ob["battle_mask"])))
+                        pkai_act = decode_battle_action(act_idx)
+                    acts[s] = act_idx
+                    ps_choices[s] = pkai_action_to_showdown(pkai_act, env.engine.party_order(s))
+                env.step((acts[0], acts[1]))
+                for s, side_name in ((0, "p1"), (1, "p2")):
+                    if ps_choices[s] is not None:
+                        r = client.call({"cmd": "choose", "id": bid, "side": side_name, "choice": ps_choices[s]})
+                        ps_obs, ps_state = r["obs"], r["state"]
+                        assert not ps_obs["errors"]["p1"] and not ps_obs["errors"]["p2"], ps_obs["errors"]
+                pk_state = env.state_projection()
+                assert ps_state["seed"] == pk_state["seed"], f"{tag} g={g} step={step_i} PRNG diverged"
+                assert ps_state["ended"] == pk_state["ended"]
+                for s_idx in range(2):
+                    ps_side = ps_state["sides"][s_idx]
+                    pk_side = pk_state["sides"][s_idx]
+                    assert ps_side["pokemonLeft"] == pk_side["pokemonLeft"]
+                    pk_by_id = {m["mon_id"]: m for m in pk_side["pokemon"]}
+                    for pos, mon_id in enumerate(pk_side["partyOrder"]):
+                        if pos >= len(ps_side["pokemon"]):
+                            continue
+                        ps_m = ps_side["pokemon"][pos]
+                        pk_m = pk_by_id[mon_id]
+                        for field in ("species", "hp", "maxhp", "fainted", "status", "boosts"):
+                            assert ps_m[field] == pk_m[field], (
+                                f"{tag} g={g} step={step_i} side={s_idx} {pk_m['species']} {field}: "
+                                f"PS={ps_m[field]} vs PK={pk_m[field]}"
+                            )
+            client.call({"cmd": "close", "id": bid})
+
+
+def test_m21_pivot_fang_mega_parity_against_showdown() -> None:
+    _assert_showdown_parity_games(TEAM_PIVOT_1, TEAM_PIVOT_2, num_games=40, seed_base=501, tag="m21")
+
 
 

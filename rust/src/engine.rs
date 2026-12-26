@@ -51,6 +51,10 @@ pub struct BattleEngine {
     /// Full omniscient PkAI log for replay archiving (optional, enabled via `record_log`).
     pub record_log: bool,
     pub full_log: Vec<PkAIEvent>,
+    /// Queued remaining turn actions suspended during a mid-turn pivot (`U-turn`, `Volt Switch`,
+    /// `Flip Turn`, `Parting Shot`, `Eject Button`) until replacement switches in.
+    pending_queue: Vec<QueuedAction>,
+    mid_turn_pivot: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -122,6 +126,8 @@ impl BattleEngine {
             trackers: [Tracker::new(0), Tracker::new(1)],
             record_log,
             full_log: Vec::new(),
+            pending_queue: Vec::new(),
+            mid_turn_pivot: false,
         };
         engine.emit_initial_events();
         Ok(engine)
@@ -505,12 +511,51 @@ impl BattleEngine {
                 return Err(format!("mon_id {to_mon} is not a legal switch target for side {side}"));
             }
             self.state.sides[side].pending_force_switch = false;
-            self.switch_in_mon(side, to_mon, "switch", true);
+            if self.mid_turn_pivot {
+                self.trigger_switch_out_abilities(side);
+            }
+            let reason = if self.mid_turn_pivot { "pivot" } else { "switch" };
+            self.switch_in_mon(side, to_mon, reason, true);
             switched_sides.push(side);
         }
 
         if !switched_sides.is_empty() {
             self.trigger_simultaneous_switch_in_abilities(&switched_sides);
+        }
+
+        // If we paused mid-turn for a pivot (`U-turn`/`Volt Switch`/`Flip Turn`/`Parting Shot`),
+        // resume the remaining queued actions (e.g. slower opponent's move) before Residual!
+        if self.mid_turn_pivot {
+            if self.check_winner().is_some() {
+                self.mid_turn_pivot = false;
+                self.pending_queue.clear();
+                self.finish_battle("ko");
+                self.emit_requests();
+                return Ok(());
+            }
+            // If entry hazards fainted the pivot replacement, ask for another ForceSwitch first!
+            let mut need_another = false;
+            for &side in &switched_sides {
+                let dead = self.state.sides[side]
+                    .active_mon(0)
+                    .is_none_or(|p| p.fainted);
+                if dead && !self.state.sides[side].bench_alive_mon_ids().is_empty() {
+                    self.state.sides[side].pending_force_switch = true;
+                    need_another = true;
+                }
+            }
+            if need_another {
+                self.state.phase = Phase::ForceSwitch;
+                self.emit_requests();
+                return Ok(());
+            }
+            self.mid_turn_pivot = false;
+            let mut rem = std::mem::take(&mut self.pending_queue);
+            for item in &mut rem {
+                item.speed = self.effective_action_speed(item.side);
+            }
+            self.sort_queue(&mut rem);
+            return self.execute_action_queue(rem);
         }
 
         // Check if entry hazards caused a faint
@@ -521,6 +566,20 @@ impl BattleEngine {
 
         self.advance_to_next_turn();
         Ok(())
+    }
+
+    fn trigger_switch_out_abilities(&mut self, side: usize) {
+        if let Some(cur) = self.state.sides[side].active_mon_mut(0) {
+            let ab = cur.ability_id(&self.dex).to_string();
+            if ab == "naturalcure" && cur.status != Status::None {
+                cur.status = Status::None;
+                cur.status_turns = 0;
+            }
+            if ab == "regenerator" && !cur.fainted && cur.hp < cur.max_hp {
+                let heal = (cur.max_hp / 3).max(1);
+                cur.hp = (cur.hp + heal).min(cur.max_hp);
+            }
+        }
     }
 
     fn resolve_turn(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
@@ -596,7 +655,10 @@ impl BattleEngine {
         }
 
         self.sort_queue(&mut queue);
+        self.execute_action_queue(queue)
+    }
 
+    fn execute_action_queue(&mut self, mut queue: Vec<QueuedAction>) -> Result<(), String> {
         // Execute queue dynamically (re-evaluating speed after Mega / paralysis / Tailwind / Trick Room)
         let mut idx = 0;
         while idx < queue.len() {
@@ -605,18 +667,7 @@ impl BattleEngine {
 
             match item.kind {
                 QueuedKind::Switch { to_mon } => {
-                    if let Some(cur) = self.state.sides[item.side].active_mon_mut(0) {
-                        // Natural Cure & Regenerator on switch-out
-                        let ab = cur.ability_id(&self.dex).to_string();
-                        if ab == "naturalcure" && cur.status != Status::None {
-                            cur.status = Status::None;
-                            cur.status_turns = 0;
-                        }
-                        if ab == "regenerator" && !cur.fainted && cur.hp < cur.max_hp {
-                            let heal = (cur.max_hp / 3).max(1);
-                            cur.hp = (cur.hp + heal).min(cur.max_hp);
-                        }
-                    }
+                    self.trigger_switch_out_abilities(item.side);
                     self.switch_in_mon(item.side, to_mon, "switch", true);
                     self.trigger_switch_in_ability(item.side);
                 }
@@ -653,24 +704,18 @@ impl BattleEngine {
                     self.sort_queue(&mut queue[idx..]);
 
                     if self.check_winner().is_some() {
+                        self.pending_queue.clear();
+                        self.mid_turn_pivot = false;
                         self.finish_battle("ko");
                         self.emit_requests();
                         return Ok(());
                     }
-                    // Mid-turn pivot (U-turn / Volt Switch / Flip Turn / Parting Shot)
+                    // Mid-turn pivot (U-turn / Volt Switch / Flip Turn / Parting Shot):
+                    // Pause remaining queue, request ForceSwitch for pivot side, then resume queue!
                     if pivot_triggered && !self.state.sides[item.side].bench_alive_mon_ids().is_empty() {
-                        // Defer remaining actions if opponent already moved; in Singles with 1 remaining action
-                        // we still finish opponent's move if opponent hasn't moved and isn't fainted after switch.
-                        // For clean M1 semantics, pause into ForceSwitch only if queue is drained, OR pick replacement now:
-                        // Note: in Showdown, pivot pauses immediately for ForceSwitch before the slower move executes!
-                        // For M1 exactness when slower side still has a queued move, let's handle end-of-turn ForceSwitch
-                        // cleanly if queue is empty, and for mid-turn pivot mark pending_force_switch:
                         self.state.sides[item.side].pending_force_switch = true;
-                        // Clear active slot until replacement arrives
-                        if let Some(cur) = self.state.sides[item.side].active_mon_mut(0) {
-                            cur.clear_volatiles_on_switch_out();
-                        }
-                        self.state.sides[item.side].active[0] = None;
+                        self.pending_queue = queue[idx..].to_vec();
+                        self.mid_turn_pivot = true;
                         self.state.phase = Phase::ForceSwitch;
                         self.emit_requests();
                         return Ok(());
@@ -679,6 +724,8 @@ impl BattleEngine {
             }
 
             if self.check_winner().is_some() {
+                self.pending_queue.clear();
+                self.mid_turn_pivot = false;
                 self.finish_battle("ko");
                 self.emit_requests();
                 return Ok(());
@@ -969,6 +1016,7 @@ impl BattleEngine {
         if self.state.sides[side].sticky_web && grounded {
             self.apply_stat_boost(side, 4, -1, true);
         }
+        self.check_hp_berries(side);
     }
 
     fn trigger_simultaneous_switch_in_abilities(&mut self, sides: &[usize]) {
@@ -1659,10 +1707,12 @@ impl BattleEngine {
             }
         }
 
-        // Life Orb recoil
+        // Life Orb recoil (suppressed by Magic Guard or Sheer Force on moves with secondaries)
         if hit_landed && total_damage > 0 && !self.state.sides[side].pokemon[mon_id as usize].fainted {
             let mon = &self.state.sides[side].pokemon[mon_id as usize];
-            if mon.item_id(&self.dex) == "lifeorb" && mon.ability_id(&self.dex) != "magicguard" {
+            let ab = mon.ability_id(&self.dex);
+            let sheer_suppressed = ab == "sheerforce" && !mv.secondaries.is_empty();
+            if mon.item_id(&self.dex) == "lifeorb" && ab != "magicguard" && !sheer_suppressed {
                 let dmg = (mon.max_hp / 10).max(1);
                 self.emit_public(PkAIEvent::RevealItem {
                     side: side as u8,
@@ -1681,15 +1731,13 @@ impl BattleEngine {
             self.apply_stat_boost(side, 4, 1, false);
         }
 
-        // Knock Off removes target item (except Mega Stones)
+        // Knock Off removes target item (respecting Mega Stone TakeItem & Sticky Hold)
         if hit_landed && mv.id == "knockoff" && !self.state.sides[opp].pokemon[opp_id as usize].fainted {
-            let can_remove = self.state.sides[opp].pokemon[opp_id as usize]
-                .item_idx
-                .is_some_and(|i| self.dex.items[i].mega_stone.is_none());
-            if can_remove && !self.state.sides[opp].pokemon[opp_id as usize].item_consumed {
-                let removed = self.state.sides[opp].pokemon[opp_id as usize]
-                    .item_id(&self.dex)
-                    .to_string();
+            let target = &self.state.sides[opp].pokemon[opp_id as usize];
+            let can_remove =
+                self.item_is_removable(target) && target.ability_id(&self.dex) != "stickyhold";
+            if can_remove {
+                let removed = target.item_id(&self.dex).to_string();
                 self.state.sides[opp].pokemon[opp_id as usize].item_consumed = true;
                 self.emit_public(PkAIEvent::RevealItem {
                     side: opp as u8,
@@ -1713,6 +1761,10 @@ impl BattleEngine {
         {
             self.apply_stat_boost(side, 0, 1, false);
         }
+
+        // Post-move HP berry triggers (Sitrus Berry after Knock Off / recoil / Life Orb / Rough Skin)
+        self.check_hp_berries(opp);
+        self.check_hp_berries(side);
 
         hit_landed && mv.self_switch && !self.state.sides[side].pokemon[mon_id as usize].fainted
     }
@@ -1901,6 +1953,12 @@ impl BattleEngine {
             });
             return false;
         }
+        if mv.id == "partingshot" {
+            let c1 = self.apply_stat_boost(opp, 0, -1, true);
+            let c2 = self.apply_stat_boost(opp, 2, -1, true);
+            let mirror = self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex) == "mirrorarmor";
+            return c1 || c2 || mirror;
+        }
         if let Some(st) = &mv.status {
             self.try_inflict_status(opp, Status::from_str(st), &mv.id);
         }
@@ -1984,7 +2042,7 @@ impl BattleEngine {
         let mut bp = mv.base_power as u32;
         if mv.id == "facade" && atk_mon.status != Status::None {
             bp *= 2;
-        } else if mv.id == "knockoff" && !def_mon.item_id(&self.dex).is_empty() {
+        } else if mv.id == "knockoff" && self.item_is_removable(&def_mon) {
             bp = modify_frac(bp, 3, 2);
         } else if mv.id == "acrobatics" && atk_mon.item_id(&self.dex).is_empty() {
             bp *= 2;
@@ -2015,7 +2073,7 @@ impl BattleEngine {
         if atk_ab == "reckless" && mv.recoil.is_some() {
             bp = poke_round_4096(bp, 4915);
         }
-        if atk_ab == "sheerforce" && mv.secondary.is_some() {
+        if atk_ab == "sheerforce" && !mv.secondaries.is_empty() {
             bp = poke_round_4096(bp, 5325);
         }
         // Terrain power boost (1.3x = 5325/4096 in Gen 8+/Champions)
@@ -2340,19 +2398,9 @@ impl BattleEngine {
                 self.apply_stat_boost(def_side, 0, 2, false);
                 self.apply_stat_boost(def_side, 2, 2, false);
             }
-            // Sitrus Berry
-            let hp = self.state.sides[def_side].pokemon[def_id as usize].hp;
-            let max_hp = self.state.sides[def_side].pokemon[def_id as usize].max_hp;
-            if def_item == "sitrusberry" && hp * 2 <= max_hp {
-                self.state.sides[def_side].pokemon[def_id as usize].item_consumed = true;
-                self.emit_public(PkAIEvent::RevealItem {
-                    side: def_side as u8,
-                    slot: 0,
-                    mon_id: def_id,
-                    item: "sitrusberry".to_string(),
-                    state: ItemState::Consumed,
-                });
-                self.heal_mon(def_side, (max_hp / 4).max(1), "sitrusberry");
+            // Sitrus Berry (skip during Knock Off so Knock Off removes item first, matching Showdown onAfterHit < onAfterMoveSecondary)
+            if mv.id != "knockoff" {
+                self.check_hp_berries(def_side);
             }
         }
 
@@ -2392,7 +2440,9 @@ impl BattleEngine {
     }
 
     fn apply_secondary(&mut self, atk_side: usize, def_side: usize, mv: &MoveData) {
-        let Some(sec) = &mv.secondary else { return };
+        if mv.secondaries.is_empty() {
+            return;
+        }
         let Some(atk_id) = self.state.sides[atk_side].active[0] else { return };
         let Some(def_id) = self.state.sides[def_side].active[0] else { return };
         let atk_ab = self.state.sides[atk_side].pokemon[atk_id as usize].ability_id(&self.dex);
@@ -2400,44 +2450,47 @@ impl BattleEngine {
         if atk_ab == "sheerforce" || def_item == "covertcloak" {
             return;
         }
-        let mut chance = sec.chance as u32;
-        if atk_ab == "serenegrace" {
-            chance = (chance * 2).min(100);
-        }
-        // Matches Showdown battle-actions.ts:1403: ALWAYS draws random(100) for each secondary!
-        let roll = self.rng.random(100);
-        if roll >= chance {
-            return;
-        }
-        let def_fainted = self.state.sides[def_side].pokemon[def_id as usize].fainted;
-        if !def_fainted {
-            if let Some(st) = &sec.status {
-                self.try_inflict_status(def_side, Status::from_str(st), &mv.id);
+        let serene_grace = atk_ab == "serenegrace";
+        for sec in &mv.secondaries {
+            let mut chance = sec.chance as u32;
+            if serene_grace {
+                chance = (chance * 2).min(100);
             }
-            if let Some(vs) = &sec.volatile_status {
-                if vs == "flinch"
-                    && self.state.sides[def_side].pokemon[def_id as usize].ability_id(&self.dex) != "innerfocus"
-                {
-                    self.state.sides[def_side].pokemon[def_id as usize].flinched = true;
-                } else if vs == "confusion"
-                    && self.state.sides[def_side].pokemon[def_id as usize].confusion_turns == 0
-                {
-                    self.state.sides[def_side].pokemon[def_id as usize].confusion_turns =
-                        self.rng.random_range(2, 6) as u8;
+            // Matches Showdown battle-actions.ts:1403: ALWAYS draws random(100) for each secondary!
+            let roll = self.rng.random(100);
+            if roll >= chance {
+                continue;
+            }
+            let def_fainted = self.state.sides[def_side].pokemon[def_id as usize].fainted;
+            if !def_fainted {
+                if let Some(st) = &sec.status {
+                    self.try_inflict_status(def_side, Status::from_str(st), &mv.id);
                 }
-            }
-            if !sec.boosts.is_empty() {
-                for (i, &d) in sec.boosts.values.iter().enumerate() {
-                    if d != 0 {
-                        self.apply_stat_boost(def_side, i, d, true);
+                if let Some(vs) = &sec.volatile_status {
+                    if vs == "flinch"
+                        && self.state.sides[def_side].pokemon[def_id as usize].ability_id(&self.dex) != "innerfocus"
+                    {
+                        self.state.sides[def_side].pokemon[def_id as usize].flinched = true;
+                    } else if vs == "confusion"
+                        && self.state.sides[def_side].pokemon[def_id as usize].confusion_turns == 0
+                    {
+                        self.state.sides[def_side].pokemon[def_id as usize].confusion_turns =
+                            self.rng.random_range(2, 6) as u8;
+                    }
+                }
+                if !sec.boosts.is_empty() {
+                    for (i, &d) in sec.boosts.values.iter().enumerate() {
+                        if d != 0 {
+                            self.apply_stat_boost(def_side, i, d, true);
+                        }
                     }
                 }
             }
-        }
-        if !sec.self_boosts.is_empty() && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
-            for (i, &d) in sec.self_boosts.values.iter().enumerate() {
-                if d != 0 {
-                    self.apply_stat_boost(atk_side, i, d, false);
+            if !sec.self_boosts.is_empty() && !self.state.sides[atk_side].pokemon[atk_id as usize].fainted {
+                for (i, &d) in sec.self_boosts.values.iter().enumerate() {
+                    if d != 0 {
+                        self.apply_stat_boost(atk_side, i, d, false);
+                    }
                 }
             }
         }
@@ -2595,14 +2648,31 @@ impl BattleEngine {
         true
     }
 
-    fn apply_stat_boost(&mut self, side: usize, stat_idx: usize, mut delta: i8, from_foe: bool) {
-        if delta == 0 || stat_idx >= 7 {
-            return;
+    fn item_is_removable(&self, mon: &PokemonState) -> bool {
+        if mon.item_consumed {
+            return false;
         }
-        let Some(mon_id) = self.state.sides[side].active[0] else { return };
+        let Some(item_idx) = mon.item_idx else {
+            return false;
+        };
+        let item = &self.dex.items[item_idx];
+        if item.is_mega_stone {
+            let base_sp = &self.dex.species[mon.base_species_idx].base_species;
+            if self.dex.mega_table.contains_key(&(base_sp.clone(), item.id.clone())) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn apply_stat_boost(&mut self, side: usize, stat_idx: usize, mut delta: i8, from_foe: bool) -> bool {
+        if delta == 0 || stat_idx >= 7 {
+            return false;
+        }
+        let Some(mon_id) = self.state.sides[side].active[0] else { return false };
         let mon = &self.state.sides[side].pokemon[mon_id as usize];
         if mon.fainted {
-            return;
+            return false;
         }
         let ab = mon.ability_id(&self.dex).to_string();
         if ab == "contrary" {
@@ -2613,7 +2683,7 @@ impl BattleEngine {
                 || (ab == "hypercutter" && stat_idx == 0)
                 || mon.item_id(&self.dex) == "clearamulet"
             {
-                return;
+                return false;
             }
         }
         let actual = {
@@ -2639,7 +2709,9 @@ impl BattleEngine {
                     self.apply_stat_boost(side, 2, 2, false);
                 }
             }
+            return true;
         }
+        false
     }
 
     fn run_residual_phase(&mut self) {
@@ -2860,6 +2932,32 @@ impl BattleEngine {
                 }
                 i = j;
             }
+        }
+        // 6. Upkeep berry triggers (Sitrus Berry after burn/poison/sand/Leech Seed)
+        for side in 0..2 {
+            self.check_hp_berries(side);
+        }
+    }
+
+    fn check_hp_berries(&mut self, side: usize) {
+        let Some(mon_id) = self.state.sides[side].active[0] else { return };
+        let mon = &self.state.sides[side].pokemon[mon_id as usize];
+        if mon.fainted || mon.item_consumed {
+            return;
+        }
+        let item = mon.item_id(&self.dex);
+        let hp = mon.hp;
+        let max_hp = mon.max_hp;
+        if item == "sitrusberry" && hp * 2 <= max_hp {
+            self.state.sides[side].pokemon[mon_id as usize].item_consumed = true;
+            self.emit_public(PkAIEvent::RevealItem {
+                side: side as u8,
+                slot: 0,
+                mon_id,
+                item: "sitrusberry".to_string(),
+                state: ItemState::Consumed,
+            });
+            self.heal_mon(side, (max_hp / 4).max(1), "sitrusberry");
         }
     }
 

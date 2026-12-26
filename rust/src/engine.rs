@@ -670,8 +670,8 @@ impl BattleEngine {
         self.flush_reactive_herbs();
         self.each_event_update(); // end of `runSwitch` action (`runAction:2399`)
                                   // Exact Showdown `start() -> endTurn()` transition into Turn 1: leads enter Turn 1 with `activeTurns = 1`!
-        for side in 0..2 {
-            if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
                 mon.active_turns = 1;
             }
         }
@@ -831,8 +831,8 @@ impl BattleEngine {
 
     fn resolve_turn(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
         // Reset per-turn flags
-        for side in 0..2 {
-            if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
                 mon.protected = false;
                 mon.protect_kind = ProtectKind::None;
                 mon.enduring = false;
@@ -1247,12 +1247,10 @@ impl BattleEngine {
             return true;
         }
         let mut need_switch = false;
-        for side in 0..2 {
-            let active_dead = self.state.sides[side]
-                .active_mon(0)
-                .is_none_or(|p| p.fainted);
-            if active_dead && !self.state.sides[side].bench_alive_mon_ids().is_empty() {
-                self.state.sides[side].pending_force_switch = true;
+        for side_state in &mut self.state.sides {
+            let active_dead = side_state.active_mon(0).is_none_or(|p| p.fainted);
+            if active_dead && !side_state.bench_alive_mon_ids().is_empty() {
+                side_state.pending_force_switch = true;
                 need_switch = true;
             }
         }
@@ -7715,8 +7713,8 @@ impl BattleEngine {
         }
 
         // 5. Decrement residual volatile durations (`gem`, `stall`, `chillyreception`)
-        for side in 0..2 {
-            if let Some(mon) = self.state.sides[side].active_mon_mut(0) {
+        for side_state in &mut self.state.sides {
+            if let Some(mon) = side_state.active_mon_mut(0) {
                 mon.gem_volatile = false;
                 mon.chilly_reception_vol = false;
                 if mon.stall_turns > 0 {

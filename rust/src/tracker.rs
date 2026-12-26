@@ -299,9 +299,9 @@ impl Tracker {
             event_history: [[0.0; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
             event_cursor: 0,
         };
-        for s in 0..2 {
-            for m in 0..6 {
-                t.sides[s].mons[m].mon_id = m as u8;
+        for side in &mut t.sides {
+            for (m, mon) in side.mons.iter_mut().enumerate() {
+                mon.mon_id = m as u8;
             }
         }
         t
@@ -511,36 +511,30 @@ impl Tracker {
                     if self.gravity > 0 {
                         self.gravity = self.gravity.saturating_sub(1).max(1);
                     }
-                    for s in 0..2 {
-                        if self.sides[s].reflect > 0 {
-                            self.sides[s].reflect = self.sides[s].reflect.saturating_sub(1).max(1);
+                    for side in &mut self.sides {
+                        if side.reflect > 0 {
+                            side.reflect = side.reflect.saturating_sub(1).max(1);
                         }
-                        if self.sides[s].light_screen > 0 {
-                            self.sides[s].light_screen =
-                                self.sides[s].light_screen.saturating_sub(1).max(1);
+                        if side.light_screen > 0 {
+                            side.light_screen = side.light_screen.saturating_sub(1).max(1);
                         }
-                        if self.sides[s].aurora_veil > 0 {
-                            self.sides[s].aurora_veil =
-                                self.sides[s].aurora_veil.saturating_sub(1).max(1);
+                        if side.aurora_veil > 0 {
+                            side.aurora_veil = side.aurora_veil.saturating_sub(1).max(1);
                         }
-                        if self.sides[s].tailwind > 0 {
-                            self.sides[s].tailwind =
-                                self.sides[s].tailwind.saturating_sub(1).max(1);
+                        if side.tailwind > 0 {
+                            side.tailwind = side.tailwind.saturating_sub(1).max(1);
                         }
-                        if self.sides[s].safeguard > 0 {
-                            self.sides[s].safeguard =
-                                self.sides[s].safeguard.saturating_sub(1).max(1);
+                        if side.safeguard > 0 {
+                            side.safeguard = side.safeguard.saturating_sub(1).max(1);
                         }
                         // Wish ticks 2 -> 1 at turn start; 1 -> 0 arrives via explicit SlotCondition("wish", false)
-                        if self.sides[s].wish_turns > 1 {
-                            self.sides[s].wish_turns -= 1;
+                        if side.wish_turns > 1 {
+                            side.wish_turns -= 1;
                         }
-                        for sl in 0..2 {
-                            if let Some(mid) = self.sides[s].active_mon_ids[sl] {
-                                let m = &mut self.sides[s].mons[mid as usize];
-                                if m.taunt_turns > 0 {
-                                    m.taunt_turns = m.taunt_turns.saturating_sub(1).max(1);
-                                }
+                        for mid in side.active_mon_ids.into_iter().flatten() {
+                            let m = &mut side.mons[mid as usize];
+                            if m.taunt_turns > 0 {
+                                m.taunt_turns = m.taunt_turns.saturating_sub(1).max(1);
                             }
                         }
                     }

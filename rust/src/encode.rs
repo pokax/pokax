@@ -147,9 +147,8 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
     global[19] = tracker.gravity as f32 / 5.0;
 
     // Own side conditions [20..=31] and opp side conditions [32..=43] (zero squashing!)
-    for s in 0..2 {
+    for (s, sd) in tracker.sides.iter().enumerate() {
         let base = 20 + s * 12;
-        let sd = &tracker.sides[s];
         global[base] = if sd.mega_used { 1.0 } else { 0.0 };
         global[base + 1] = if sd.stealth_rock { 1.0 } else { 0.0 };
         global[base + 2] = sd.spikes as f32 / 3.0;

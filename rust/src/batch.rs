@@ -196,18 +196,17 @@ impl VecEngine {
                         out.pokemon_entities
                             .extend_from_slice(&obs.pokemon_entities[s][m]);
                         out.pokemon_ids.extend_from_slice(&obs.pokemon_ids[s][m]);
-                        for k in 0..4 {
-                            out.move_entities
-                                .extend_from_slice(&obs.move_entities[s][m][k]);
+                        for mv in &obs.move_entities[s][m] {
+                            out.move_entities.extend_from_slice(mv);
                         }
                         out.move_ids.extend_from_slice(&obs.move_ids[s][m]);
                     }
                 }
-                for k in 0..4 {
-                    out.move_physics.extend_from_slice(&obs.move_physics[k]);
+                for phys in &obs.move_physics {
+                    out.move_physics.extend_from_slice(phys);
                 }
-                for h in 0..EVENT_HISTORY_LEN {
-                    out.event_history.extend_from_slice(&obs.event_history[h]);
+                for ev in &obs.event_history {
+                    out.event_history.extend_from_slice(ev);
                 }
                 out.preview_mask
                     .extend(obs.preview_mask.iter().map(|&v| u8::from(v)));

@@ -1,0 +1,21 @@
+# Build & package artifacts
+/target/
+/dist/
+/build/
+/*.egg-info/
+/__pycache__/
+*.pyc
+*.pyo
+*.so
+*.pyd
+
+# Local environments
+/.venv/
+/.pytest_cache/
+/.ruff_cache/
+/.mypy_cache/
+
+# Vendored Showdown & generated format bundles
+/third_party/pokemon-showdown/
+/pokax/data/formats/*.json
+/data/*.pkai.jsonl*

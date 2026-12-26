@@ -1,0 +1,274 @@
+"""End-to-end test suite for pokax 6-choose-3 Singles, PkAI protocol, Team Preview QRE,
+JAX batched VecEnv, and pinned Pokémon Showdown integration."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from pokax._core import Tracker
+
+import pokax
+from pokax.arena import Arena, SplitActor
+from pokax.common.constants import ViewerIdx
+from pokax.common.ps_bridge import ShowdownRefClient, run_pkai_match_on_showdown
+from pokax.pkai import (
+    ActionCandidate,
+    ReplayLoader,
+    read_pkai_jsonl,
+    validate_viewer_isolation,
+    write_pkai_jsonl,
+)
+from pokax.singles_63 import (
+    BattleAction,
+    decode_battle_action,
+    decode_preview_index,
+    encode_battle_action,
+    encode_preview_order,
+    expected_best_response,
+    solve_zero_sum_nash,
+    solve_zero_sum_qre,
+)
+from pokax.singles_63.constants import CANONICAL_60_MASK, PREVIEW_ACTION_DIM
+from pokax.singles_63.observation import decode_single_obs, extract_preview_obs
+from pokax.singles_63.players import (
+    MaxDamageBattleActor,
+    RandomBattleActor,
+    RandomPreviewActor,
+)
+from tests.fixtures import TEAM_PARITY_1, TEAM_PARITY_2, TEAM_REGMD_A, TEAM_REGMD_B
+
+
+def test_factory_and_presets() -> None:
+    assert "champions_singles_regmd" in pokax.available_envs()
+    assert "champions_singles_regmd_ots" in pokax.available_envs()
+
+    env_cts = pokax.make("champions_singles_regmd")
+    env_ots = pokax.make("champions_singles_regmd_ots")
+    assert not env_cts.ruleset_config.open_team_sheets
+    assert env_ots.ruleset_config.open_team_sheets
+    assert env_cts.num_players == 2
+    assert env_cts.num_preview_actions == 120
+    assert env_cts.num_battle_actions == 16
+    assert env_cts.dex.num_species >= 400
+    assert env_cts.dex.num_moves >= 500
+
+
+def test_action_codecs_roundtrip() -> None:
+    assert int(CANONICAL_60_MASK.sum()) == 60
+    for idx in range(PREVIEW_ACTION_DIM):
+        order = decode_preview_index(idx)
+        assert len(set(order)) == 3
+        assert encode_preview_order(order) == idx
+
+    for idx in range(16):
+        pkai_act = decode_battle_action(idx)
+        assert encode_battle_action(pkai_act) == idx
+    assert BattleAction.NOOP == 15
+
+
+def test_cts_zero_information_leakage_and_privileged_obs() -> None:
+    env = pokax.make("champions_singles_regmd")
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=42, record_log=True)
+
+    # Check PkAI event streams for p1 and p2 have ZERO CTS leaks
+    p1_events = env.drain_pkai_events(int(ViewerIdx.P1))
+    p2_events = env.drain_pkai_events(int(ViewerIdx.P2))
+    assert validate_viewer_isolation(p1_events, "p1") == []
+    assert validate_viewer_isolation(p2_events, "p2") == []
+
+    # Public observe() MUST hide opponent unrevealed items, abilities, and moves
+    obs0 = env.observe(0)
+    priv0 = env.observe_privileged(0)
+    # pokemon_ids shape (2, 6, 3): [species_id, ability_id, item_id]
+    assert np.all(obs0["pokemon_ids"][1, :, 1] == 0), "CTS leaked opp ability_ids!"
+    assert np.all(obs0["pokemon_ids"][1, :, 2] == 0), "CTS leaked opp item_ids!"
+    assert np.all(obs0["move_ids"][1] == 0), "CTS leaked opp move_ids!"
+    # Privileged observe_privileged() MUST reveal opponent full sets for centralized critics
+    assert np.all(priv0["pokemon_ids"][1, :, 1] > 0)
+    assert np.all(priv0["pokemon_ids"][1, :, 2] > 0)
+    assert np.any(priv0["move_ids"][1] > 0)
+
+    # Preview obs slice for dedicated Team Preview Neural Network
+    prev_obs = extract_preview_obs(obs0)
+    assert prev_obs["pokemon_entities"].shape == (2, 6, 36)
+    assert prev_obs["preview_mask"].shape == (120,)
+    assert int(prev_obs["preview_mask"].sum()) == 120
+
+
+def test_arena_split_actor_and_pkai_zst_replay_equivalence(tmp_path: Path) -> None:
+    env = pokax.make("champions_singles_regmd")
+    arena = Arena(env)
+    actor_smart = SplitActor(RandomPreviewActor(), MaxDamageBattleActor())
+    actor_rand = SplitActor(RandomPreviewActor(), RandomBattleActor())
+
+    zst_path = tmp_path / "match.pkai.jsonl.zst"
+    result = arena.play_match(
+        (actor_smart, actor_rand),
+        (TEAM_PARITY_1, TEAM_PARITY_2),
+        seed=7,
+        record_pkai_path=zst_path,
+    )
+    assert result.terminated
+    assert result.turns >= 1
+    assert zst_path.exists()
+
+    # Reload compressed replay and verify events round-trip cleanly
+    reloaded = list(read_pkai_jsonl(zst_path))
+    assert reloaded[0]["type"] == "start_battle"
+    assert reloaded[-2]["type"] == "end_battle" or reloaded[-1]["type"] == "end_battle"
+
+    # Also test plain JSONL writer/reader and Tracker equivalence against P1 stream
+    env2 = pokax.make("champions_singles_regmd")
+    env2.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=11)
+    p1_stream = env2.drain_pkai_events(int(ViewerIdx.P1))
+    env2.step((0, 0))
+    p1_stream.extend(env2.drain_pkai_events(int(ViewerIdx.P1)))
+    env2.step((0, 0))
+    p1_stream.extend(env2.drain_pkai_events(int(ViewerIdx.P1)))
+    assert validate_viewer_isolation(p1_stream, "p1") == []
+
+    jsonl_path = tmp_path / "p1_stream.pkai.jsonl"
+    write_pkai_jsonl(jsonl_path, p1_stream)
+    tracker = Tracker(env2.dex, 0)
+    for ev in read_pkai_jsonl(jsonl_path):
+        tracker.feed_pkai_json(json.dumps(ev))
+
+    obs_engine = env2.observe(0)
+    obs_tracker = decode_single_obs(tracker.observe_raw())
+    for key in ("global", "pokemon_entities", "pokemon_ids", "move_entities", "move_ids", "move_physics", "battle_mask"):
+        np.testing.assert_allclose(obs_engine[key], obs_tracker[key], atol=1e-6)
+
+
+def test_vec_env_rayon_and_jax_jit_interop() -> None:
+    vec = pokax.make(
+        "champions_singles_regmd",
+        num_envs=16,
+        team_pool=[TEAM_PARITY_1, TEAM_PARITY_2],
+        seed=123,
+    )
+    obs = vec.observe(as_jax=True)
+    assert isinstance(obs["pokemon_entities"], jax.Array)
+    assert obs["pokemon_entities"].shape == (16, 2, 2, 6, 36)
+    assert obs["move_physics"].shape == (16, 2, 4, 12)
+    assert obs["preview_mask"].shape == (16, 2, 120)
+    assert obs["battle_mask"].shape == (16, 2, 16)
+
+    @jax.jit
+    def select_first_legal(preview_mask: jax.Array, battle_mask: jax.Array, phase: jax.Array) -> jax.Array:
+        p_act = jnp.argmax(preview_mask.astype(jnp.int32), axis=-1)
+        b_act = jnp.argmax(battle_mask.astype(jnp.int32), axis=-1)
+        return jnp.where(phase[:, None] == 0, p_act, b_act)
+
+    # Run 30 batched steps through JAX JIT policy + Rayon Rust VecEngine
+    for _ in range(30):
+        acts = np.asarray(select_first_legal(obs["preview_mask"], obs["battle_mask"], obs["phase"]))
+        obs = vec.step(acts, as_jax=True)
+    assert obs["global"].shape == (16, 2, 34)
+
+
+def test_team_preview_zero_sum_nash_and_qre_solvers() -> None:
+    # Rock-Paper-Scissors payoff matrix: unique Nash & QRE is (1/3, 1/3, 1/3), value = 0
+    rps = np.array(
+        [
+            [0.0, -1.0, 1.0],
+            [1.0, 0.0, -1.0],
+            [-1.0, 1.0, 0.0],
+        ],
+        dtype=np.float32,
+    )
+    p_nash, q_nash, v_nash = solve_zero_sum_nash(rps, iters=600)
+    np.testing.assert_allclose(p_nash, [1 / 3, 1 / 3, 1 / 3], atol=0.03)
+    np.testing.assert_allclose(q_nash, [1 / 3, 1 / 3, 1 / 3], atol=0.03)
+    assert abs(v_nash) < 0.03
+
+    p_qre, q_qre, v_qre = solve_zero_sum_qre(rps, temperature=0.1, iters=200)
+    np.testing.assert_allclose(p_qre, [1 / 3, 1 / 3, 1 / 3], atol=1e-4)
+    np.testing.assert_allclose(q_qre, [1 / 3, 1 / 3, 1 / 3], atol=1e-4)
+    assert abs(v_qre) < 1e-4
+
+    # Strictly dominant row 0 over a 60x60 win-rate matrix
+    rng = np.random.default_rng(0)
+    M = rng.uniform(0.2, 0.6, size=(60, 60)).astype(np.float32)
+    M[7, :] = 0.95
+    pol, ev = expected_best_response(M, np.ones(60) / 60.0)
+    assert int(np.argmax(pol)) == 7
+    assert ev[7] == pytest.approx(0.95, abs=1e-5)
+
+
+def test_pkai_actors_run_directly_inside_real_showdown() -> None:
+    env = pokax.make("champions_singles_regmd")
+    actor0 = SplitActor(RandomPreviewActor(), MaxDamageBattleActor())
+    actor1 = SplitActor(RandomPreviewActor(), RandomBattleActor())
+
+    with ShowdownRefClient() as client:
+        # First validate our Reg M-D fixture teams with Showdown's official TeamValidator!
+        for name, team in (
+            ("TEAM_PARITY_1", TEAM_PARITY_1),
+            ("TEAM_PARITY_2", TEAM_PARITY_2),
+            ("TEAM_REGMD_A", TEAM_REGMD_A),
+            ("TEAM_REGMD_B", TEAM_REGMD_B),
+        ):
+            v = client.call({"cmd": "validate", "format": "gen9championsbssregmd", "team": team})
+            assert v["problems"] is None, f"{name} failed official Reg M-D validation: {v['problems']}"
+
+        res = run_pkai_match_on_showdown(
+            client,
+            env.dex,
+            (actor0, actor1),
+            (TEAM_REGMD_A, TEAM_REGMD_B),
+            battle_id="pytest_ps_match",
+            seed=99,
+        )
+        assert res["ended"] is True
+        assert res["winner"] in ("P1", "P2")
+        assert res["turns"] >= 1
+
+
+def test_rust_pkai_mortal_style_bound_checks_action_candidate_and_rayon_replay_loader(
+    tmp_path: Path,
+) -> None:
+    env = pokax.make("champions_singles_regmd")
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=55)
+
+    # 1. Mortal-style ActionCandidate bitmask + strict Rust reaction validation
+    cand = env.engine.action_candidate(0)
+    assert isinstance(cand, ActionCandidate)
+    assert cand.can_act is True
+    assert cand.phase == 0
+    assert cand.is_legal_preview(0) is True
+    cand.validate_action_json('{"type":"team_select","order":[0,1,2]}')
+    with pytest.raises(ValueError):
+        cand.validate_action_json('{"type":"move","slot":0,"move_slot":0}')
+
+    # 2. Mortal-style deserialization-time bound checks inside Rust serde
+    tr = Tracker(env.dex, 0)
+    with pytest.raises(ValueError):
+        tr.update('{"type":"faint","side":2,"slot":0,"mon_id":0}')
+    with pytest.raises(ValueError):
+        tr.update('{"type":"faint","side":0,"slot":0,"mon_id":6}')
+    with pytest.raises(ValueError):
+        tr.update('{"type":"boost","side":0,"slot":0,"mon_id":0,"stat":"atk","delta":9}')
+
+    # 3. Direct Rust `.pkai.jsonl.zst` & `.pkai.jsonl.gz` save + Rayon parallel ReplayLoader
+    arena = Arena(env)
+    actor = SplitActor(RandomPreviewActor(), MaxDamageBattleActor())
+    p_zst = tmp_path / "g1.pkai.jsonl.zst"
+    p_gz = tmp_path / "g2.pkai.jsonl.gz"
+    arena.play_match((actor, actor), (TEAM_PARITY_1, TEAM_PARITY_2), seed=101, record_pkai_path=p_zst)
+    arena.play_match((actor, actor), (TEAM_PARITY_1, TEAM_PARITY_2), seed=102, record_pkai_path=p_gz)
+
+    loader = ReplayLoader(env.dex)
+    episodes = loader.load_files([str(p_zst), str(p_gz)], viewer_side=0)
+    assert len(episodes) == 2
+    for ep in episodes:
+        assert ep["total_events"] > 10
+        assert len(ep["decision_obs"]) >= 2
+        first_obs = decode_single_obs(ep["decision_obs"][0])
+        assert first_obs["pokemon_entities"].shape == (2, 6, 36)
+        assert int(first_obs["preview_mask"].sum()) == 120
+

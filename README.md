@@ -1,6 +1,9 @@
 # pokax
 
-Pokémon Champions battle simulator featuring a **Rust exact core**, the **`PkAI v2.0`** multi-mode canonical event/action protocol, a **Mahjax-style** modular Python/JAX architecture, and a **live local Pokémon Showdown WebSocket bridge**.
+[![CI](https://github.com/pokax/pokax/actions/workflows/ci.yml/badge.svg)](https://github.com/pokax/pokax/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
+Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkAI v2.0`](https://github.com/pokax/pkai)** multi-mode canonical event/action protocol, a **Mahjax-style** modular Python/JAX architecture, and a **live local Pokémon Showdown WebSocket bridge**.
 
 ## Highlights
 
@@ -29,8 +32,9 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **`PkAI
 ## Quickstart
 
 ```bash
-# 0. Initialize the standalone `pkai` protocol submodule (if cloned without --recursive)
+# 0. Initialize the standalone `pkai` protocol submodule & local Git hooks (Husky + Commitlint)
 git submodule update --init --recursive
+npm install
 
 # 1. Build pinned Pokémon Showdown oracle & export Reg M-D format data
 ./scripts/setup_showdown.sh
@@ -69,4 +73,8 @@ bot = ShowdownServerBot(
 results = asyncio.run(bot.run(challenge_user=None, max_games=5))
 ```
 
-See [crates/pkai/docs/pkai_spec.md](crates/pkai/docs/pkai_spec.md) and [docs/architecture.md](docs/architecture.md) for full specifications.
+See [`crates/pkai/README.md`](crates/pkai/README.md), [`crates/pkai/docs/pkai_spec.md`](crates/pkai/docs/pkai_spec.md), [`docs/architecture.md`](docs/architecture.md), and [`CONTRIBUTING.md`](CONTRIBUTING.md) for full specifications and org development standards.
+
+## License
+
+[MIT](LICENSE)

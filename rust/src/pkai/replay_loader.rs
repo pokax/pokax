@@ -30,9 +30,9 @@ pub struct ReplaySample {
 
 fn action_to_index(action: &PkAIAction) -> i32 {
     match action {
-        PkAIAction::TeamSelect { order } => {
-            order_to_preview_index(order).map(|x| x as i32).unwrap_or(-1)
-        }
+        PkAIAction::TeamSelect { order } => order_to_preview_index(order)
+            .map(|x| x as i32)
+            .unwrap_or(-1),
         other => encode_singles_battle_action(other)
             .map(|x| x as i32)
             .unwrap_or(-1),
@@ -41,11 +41,7 @@ fn action_to_index(action: &PkAIAction) -> i32 {
 
 /// Replay a sequence of `PkAIEvent`s for `viewer_side` purely in Rust and extract paired
 /// `(decision_obs, chosen_actions)` samples (cf. Mortal's `GameplayLoader::load_events`).
-pub fn replay_events_to_samples(
-    events: &[PkAIEvent],
-    viewer_side: u8,
-    dex: &Dex,
-) -> ReplaySample {
+pub fn replay_events_to_samples(events: &[PkAIEvent], viewer_side: u8, dex: &Dex) -> ReplaySample {
     let mut tracker = Tracker::new(viewer_side as usize);
     let mut decision_obs = Vec::new();
     let mut chosen_actions = Vec::new();

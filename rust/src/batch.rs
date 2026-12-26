@@ -1,13 +1,11 @@
 //! Rayon-parallelized static-shape batched simulator (`VecEngine`) for JAX RL training.
 //! Eliminates ragged variable-length action buffers and secondary copies.
 
-use std::sync::Arc;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::dex::{Dex, TeamSet};
-use crate::encode::{
-    encode_privileged, encode_tracker, GLOBAL_DIM, MON_FEAT_DIM, MOVE_FEAT_DIM,
-};
+use crate::encode::{encode_privileged, encode_tracker, GLOBAL_DIM, MON_FEAT_DIM, MOVE_FEAT_DIM};
 use crate::engine::BattleEngine;
 use crate::physics::MOVE_PHYSICS_DIM;
 use crate::pkai::{Phase, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
@@ -139,7 +137,11 @@ impl VecEngine {
     }
 
     /// Encode all `B` battles (both viewers `[0, 1]`) in parallel into flat static-shape arrays.
-    pub fn observe_batch(&self, privileged: bool, last_rewards: Option<&[[f32; 2]]>) -> BatchObsBuffers {
+    pub fn observe_batch(
+        &self,
+        privileged: bool,
+        last_rewards: Option<&[[f32; 2]]>,
+    ) -> BatchObsBuffers {
         let b = self.engines.len();
         let dex = &self.dex;
         let encoded: Vec<_> = self
@@ -156,7 +158,12 @@ impl VecEngine {
                 } else {
                     encode_tracker(&eng.trackers[1], dex)
                 };
-                (o0, o1, eng.state.phase as i32, eng.state.phase == Phase::Terminal)
+                (
+                    o0,
+                    o1,
+                    eng.state.phase as i32,
+                    eng.state.phase == Phase::Terminal,
+                )
             })
             .collect();
 
@@ -186,10 +193,12 @@ impl VecEngine {
                 out.global.extend_from_slice(&obs.global);
                 for s in 0..2 {
                     for m in 0..6 {
-                        out.pokemon_entities.extend_from_slice(&obs.pokemon_entities[s][m]);
+                        out.pokemon_entities
+                            .extend_from_slice(&obs.pokemon_entities[s][m]);
                         out.pokemon_ids.extend_from_slice(&obs.pokemon_ids[s][m]);
                         for k in 0..4 {
-                            out.move_entities.extend_from_slice(&obs.move_entities[s][m][k]);
+                            out.move_entities
+                                .extend_from_slice(&obs.move_entities[s][m][k]);
                         }
                         out.move_ids.extend_from_slice(&obs.move_ids[s][m]);
                     }
@@ -200,8 +209,10 @@ impl VecEngine {
                 for h in 0..EVENT_HISTORY_LEN {
                     out.event_history.extend_from_slice(&obs.event_history[h]);
                 }
-                out.preview_mask.extend(obs.preview_mask.iter().map(|&v| u8::from(v)));
-                out.battle_mask.extend(obs.battle_mask.iter().map(|&v| u8::from(v)));
+                out.preview_mask
+                    .extend(obs.preview_mask.iter().map(|&v| u8::from(v)));
+                out.battle_mask
+                    .extend(obs.battle_mask.iter().map(|&v| u8::from(v)));
                 out.needs_action.push(u8::from(obs.needs_action));
             }
         }

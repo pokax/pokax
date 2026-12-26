@@ -31,7 +31,7 @@ impl Status {
         }
     }
 
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_id(s: &str) -> Self {
         match s {
             "brn" => Self::Brn,
             "par" => Self::Par,
@@ -231,17 +231,26 @@ impl PokemonState {
         config: &RulesetConfig,
         rng: &mut Rng,
     ) -> Result<Self, String> {
-        let species_idx = dex
-            .species_idx(&set.species)
-            .ok_or_else(|| format!("unknown species '{}' in format {}", set.species, dex.format_id))?;
+        let species_idx = dex.species_idx(&set.species).ok_or_else(|| {
+            format!(
+                "unknown species '{}' in format {}",
+                set.species, dex.format_id
+            )
+        })?;
         let sp_data = &dex.species[species_idx];
-        let nature = dex
-            .natures
-            .get(&set.nature)
-            .copied()
-            .unwrap_or(NatureData { plus: None, minus: None });
+        let nature = dex.natures.get(&set.nature).copied().unwrap_or(NatureData {
+            plus: None,
+            minus: None,
+        });
         let level = config.level_cap.min(set.level.max(1));
-        let stats = compute_stats(sp_data.base_stats, set.evs, set.ivs, nature, level, config.stat_system);
+        let stats = compute_stats(
+            sp_data.base_stats,
+            set.evs,
+            set.ivs,
+            nature,
+            level,
+            config.stat_system,
+        );
 
         let mut moves = Vec::with_capacity(4);
         for m_id in set.moves.iter().take(4) {
@@ -370,17 +379,26 @@ impl PokemonState {
     }
 
     pub fn ability_id<'a>(&self, dex: &'a Dex) -> &'a str {
-        self.ability_idx.map(|i| dex.abilities[i].id.as_str()).unwrap_or("")
+        self.ability_idx
+            .map(|i| dex.abilities[i].id.as_str())
+            .unwrap_or("")
     }
 
     pub fn item_id<'a>(&self, dex: &'a Dex) -> &'a str {
         if self.item_consumed {
             return "";
         }
-        self.item_idx.map(|i| dex.items[i].id.as_str()).unwrap_or("")
+        self.item_idx
+            .map(|i| dex.items[i].id.as_str())
+            .unwrap_or("")
     }
 
-    pub fn can_mega_evolve(&self, dex: &Dex, side_mega_used: bool, config: &RulesetConfig) -> Option<usize> {
+    pub fn can_mega_evolve(
+        &self,
+        dex: &Dex,
+        side_mega_used: bool,
+        config: &RulesetConfig,
+    ) -> Option<usize> {
         if side_mega_used || self.is_mega || self.fainted {
             return None;
         }
@@ -392,7 +410,9 @@ impl PokemonState {
             return None;
         }
         let sp_id = &dex.species[self.species_idx].id;
-        dex.mega_table.get(&(sp_id.clone(), item_id.to_string())).copied()
+        dex.mega_table
+            .get(&(sp_id.clone(), item_id.to_string()))
+            .copied()
     }
 
     pub fn clear_volatiles_on_switch_out(&mut self) {
@@ -619,7 +639,10 @@ impl SideState {
     }
 
     pub fn alive_brought_count(&self) -> usize {
-        self.pokemon.iter().filter(|p| p.brought && !p.fainted).count()
+        self.pokemon
+            .iter()
+            .filter(|p| p.brought && !p.fainted)
+            .count()
     }
 
     pub fn bench_alive_mon_ids(&self) -> Vec<u8> {
@@ -658,7 +681,10 @@ mod tests {
     #[test]
     fn champions_sp_stat_formula_matches_showdown() {
         // Charizard base: 78 / 84 / 78 / 109 / 85 / 100, Timid (+spe, -atk), SP: [0,0,0,32,2,32]
-        let timid = NatureData { plus: Some(5), minus: Some(1) };
+        let timid = NatureData {
+            plus: Some(5),
+            minus: Some(1),
+        };
         let stats = compute_stats(
             [78, 84, 78, 109, 85, 100],
             [0, 0, 0, 32, 2, 32],

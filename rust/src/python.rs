@@ -20,9 +20,9 @@ use crate::physics::MOVE_PHYSICS_DIM;
 use crate::pkai::{
     decode_singles_battle_action, decode_singles_preview_action, encode_singles_battle_action,
     is_canonical_preview_60, load_replay_files_parallel, order_to_preview_index,
-    pkai_to_showdown_choice, preview_index_to_order, read_events_file,
-    validate_viewer_isolation, write_events_file, ActionCandidate, Phase, PkAIAction, PkAIEvent,
-    ShowdownAdapter, Viewer, BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
+    pkai_to_showdown_choice, preview_index_to_order, read_events_file, validate_viewer_isolation,
+    write_events_file, ActionCandidate, Phase, PkAIAction, PkAIEvent, ShowdownAdapter, Viewer,
+    BATTLE_ACTION_DIM, PKAI_VERSION, PREVIEW_ACTION_DIM,
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, RulesetSpec};
@@ -97,11 +97,17 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
     Ok(d)
 }
 
-fn batch_obs_to_pydict<'py>(py: Python<'py>, buf: &BatchObsBuffers) -> PyResult<Bound<'py, PyDict>> {
+fn batch_obs_to_pydict<'py>(
+    py: Python<'py>,
+    buf: &BatchObsBuffers,
+) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     d.set_item("batch_size", buf.batch_size)?;
     d.set_item("global", f32_to_bytearray(py, &buf.global)?)?;
-    d.set_item("pokemon_entities", f32_to_bytearray(py, &buf.pokemon_entities)?)?;
+    d.set_item(
+        "pokemon_entities",
+        f32_to_bytearray(py, &buf.pokemon_entities)?,
+    )?;
     d.set_item("pokemon_ids", i32_to_bytearray(py, &buf.pokemon_ids)?)?;
     d.set_item("move_entities", f32_to_bytearray(py, &buf.move_entities)?)?;
     d.set_item("move_ids", i32_to_bytearray(py, &buf.move_ids)?)?;
@@ -131,7 +137,9 @@ impl PyDex {
     #[staticmethod]
     fn from_json(json_str: &str) -> PyResult<Self> {
         let dex = Dex::from_json(json_str).map_err(PyValueError::new_err)?;
-        Ok(Self { inner: Arc::new(dex) })
+        Ok(Self {
+            inner: Arc::new(dex),
+        })
     }
 
     #[staticmethod]
@@ -612,7 +620,10 @@ impl PyVecEngine {
         py: Python<'py>,
         privileged: bool,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let buf = py.detach(|| self.inner.observe_batch(privileged, Some(&self.last_rewards)));
+        let buf = py.detach(|| {
+            self.inner
+                .observe_batch(privileged, Some(&self.last_rewards))
+        });
         batch_obs_to_pydict(py, &buf)
     }
 }

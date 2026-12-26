@@ -36,8 +36,14 @@ fn encode_mon(
     terrain: Terrain,
 ) -> ([f32; MON_FEAT_DIM], [i32; 3]) {
     let mut f = [0.0f32; MON_FEAT_DIM];
-    let sp_id = mon.species_idx.map(|i| dex.species[i].idx as i32).unwrap_or(0);
-    let ab_id = mon.ability_idx.map(|i| dex.abilities[i].idx as i32).unwrap_or(0);
+    let sp_id = mon
+        .species_idx
+        .map(|i| dex.species[i].idx as i32)
+        .unwrap_or(0);
+    let ab_id = mon
+        .ability_idx
+        .map(|i| dex.abilities[i].idx as i32)
+        .unwrap_or(0);
     let it_id = if mon.item_consumed {
         0
     } else {
@@ -178,13 +184,33 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
                     move_ids[s][m][k] = md.idx as i32;
                     let mut mv_f = [0.0f32; MOVE_FEAT_DIM];
                     mv_f[0] = 1.0; // known
-                    mv_f[1] = if tm.max_pp > 0 { tm.pp as f32 / tm.max_pp as f32 } else { 0.0 };
+                    mv_f[1] = if tm.max_pp > 0 {
+                        tm.pp as f32 / tm.max_pp as f32
+                    } else {
+                        0.0
+                    };
                     mv_f[2] = (md.base_power as f32 / 150.0).min(2.0);
-                    mv_f[3] = if md.accuracy == 0 { 1.0 } else { md.accuracy as f32 / 100.0 };
+                    mv_f[3] = if md.accuracy == 0 {
+                        1.0
+                    } else {
+                        md.accuracy as f32 / 100.0
+                    };
                     mv_f[4] = md.priority as f32 / 5.0;
-                    mv_f[5] = if md.category == MoveCategory::Physical { 1.0 } else { 0.0 };
-                    mv_f[6] = if md.category == MoveCategory::Special { 1.0 } else { 0.0 };
-                    mv_f[7] = if md.category == MoveCategory::Status { 1.0 } else { 0.0 };
+                    mv_f[5] = if md.category == MoveCategory::Physical {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    mv_f[6] = if md.category == MoveCategory::Special {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    mv_f[7] = if md.category == MoveCategory::Status {
+                        1.0
+                    } else {
+                        0.0
+                    };
                     mv_f[8] = md.move_type as u8 as f32 / 18.0;
                     mv_f[9] = if md.self_switch { 1.0 } else { 0.0 };
                     mv_f[10] = if md.contact { 1.0 } else { 0.0 };

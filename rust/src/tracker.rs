@@ -187,7 +187,11 @@ impl TrackedMon {
                 let max_pp = m_idx
                     .map(|i| {
                         let m = &dex.moves[i];
-                        if m.no_pp_boosts { m.pp } else { (m.pp.min(20) / 5 + 1) * 4 }
+                        if m.no_pp_boosts {
+                            m.pp
+                        } else {
+                            (m.pp.min(20) / 5 + 1) * 4
+                        }
                     })
                     .unwrap_or(16);
                 slot.move_idx = m_idx;
@@ -305,7 +309,11 @@ impl Tracker {
 
     #[inline]
     fn rel_side(&self, abs_side: u8) -> usize {
-        if abs_side as usize == self.viewer_side { 0 } else { 1 }
+        if abs_side as usize == self.viewer_side {
+            0
+        } else {
+            1
+        }
     }
 
     fn push_event_token(&mut self, token: [f32; EVENT_FEAT_DIM]) {
@@ -353,7 +361,11 @@ impl Tracker {
                     let max_pp = midx
                         .map(|idx| {
                             let md = &dex.moves[idx];
-                            if md.no_pp_boosts { md.pp } else { (md.pp.min(20) / 5 + 1) * 4 }
+                            if md.no_pp_boosts {
+                                md.pp
+                            } else {
+                                (md.pp.min(20) / 5 + 1) * 4
+                            }
                         })
                         .unwrap_or(16);
                     mon.moves[j] = TrackedMove {
@@ -410,9 +422,16 @@ impl Tracker {
                 self.open_team_sheets = *open_team_sheets;
                 self.ruleset = *ruleset;
             }
-            PkAIEvent::TeamPreview { own_team, opp_team, .. } => {
+            PkAIEvent::TeamPreview {
+                own_team, opp_team, ..
+            } => {
                 Self::populate_preview_side(&mut self.sides[0], own_team, dex, true);
-                Self::populate_preview_side(&mut self.sides[1], opp_team, dex, self.open_team_sheets);
+                Self::populate_preview_side(
+                    &mut self.sides[1],
+                    opp_team,
+                    dex,
+                    self.open_team_sheets,
+                );
                 self.phase = Phase::TeamPreview;
             }
             PkAIEvent::Request {
@@ -526,7 +545,18 @@ impl Tracker {
                         }
                     }
                 }
-                self.push_event_token([1.0, 0.0, *turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                self.push_event_token([
+                    1.0,
+                    0.0,
+                    *turn as f32 / 50.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
             }
             PkAIEvent::Switch {
                 side,
@@ -560,7 +590,7 @@ impl Tracker {
                     mon.species_idx = dex.species_idx(species);
                     mon.hp_num = *hp_num;
                     mon.hp_den = *hp_den;
-                    mon.status = Status::from_str(status);
+                    mon.status = Status::from_id(status);
                     (mon.hp_frac(), mon.status as u8 as f32 / 6.0)
                 };
                 self.push_event_token([
@@ -601,9 +631,13 @@ impl Tracker {
                 mon.species_idx = dex.species_idx(species);
                 mon.hp_num = *hp_num;
                 mon.hp_den = *hp_den;
-                mon.status = Status::from_str(status);
+                mon.status = Status::from_id(status);
             }
-            PkAIEvent::SwapPositions { side, slot_a, slot_b } => {
+            PkAIEvent::SwapPositions {
+                side,
+                slot_a,
+                slot_b,
+            } => {
                 let rs = self.rel_side(*side);
                 let a = (*slot_a as usize).min(1);
                 let b = (*slot_b as usize).min(1);
@@ -635,7 +669,18 @@ impl Tracker {
                         mon.base_ability_idx = mon.ability_idx;
                     }
                 }
-                self.push_event_token([3.0, rs as f32, *mon_id as f32 / 5.0, 1.0, 0.0, self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0]);
+                self.push_event_token([
+                    3.0,
+                    rs as f32,
+                    *mon_id as f32 / 5.0,
+                    1.0,
+                    0.0,
+                    self.turn as f32 / 50.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
             }
             PkAIEvent::Terastallize {
                 side,
@@ -648,7 +693,18 @@ impl Tracker {
                 let mon = &mut self.sides[rs].mons[*mon_id as usize];
                 mon.terastallized = true;
                 mon.tera_type = Some(tera_type.clone());
-                self.push_event_token([3.5, rs as f32, *mon_id as f32 / 5.0, 1.0, 0.0, self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0]);
+                self.push_event_token([
+                    3.5,
+                    rs as f32,
+                    *mon_id as f32 / 5.0,
+                    1.0,
+                    0.0,
+                    self.turn as f32 / 50.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
             }
             PkAIEvent::FormeChange {
                 side,
@@ -730,12 +786,10 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let opp_rs = 1 - rs;
-                let opp_pressure = self.sides[opp_rs]
-                    .active_mon_ids[0]
-                    .is_some_and(|oid| {
-                        let om = &self.sides[opp_rs].mons[oid as usize];
-                        !om.fainted && om.ability_id == "pressure"
-                    });
+                let opp_pressure = self.sides[opp_rs].active_mon_ids[0].is_some_and(|oid| {
+                    let om = &self.sides[opp_rs].mons[oid as usize];
+                    !om.fainted && om.ability_id == "pressure"
+                });
                 let pressure_applies = opp_pressure
                     && dex.move_idx(move_id).is_some_and(|idx| {
                         let t = dex.moves[idx].target.as_str();
@@ -834,11 +888,22 @@ impl Tracker {
                 let rs = self.rel_side(*side);
                 let st_f = {
                     let mon = &mut self.sides[rs].mons[*mon_id as usize];
-                    mon.status = Status::from_str(status);
+                    mon.status = Status::from_id(status);
                     mon.status_turns = 0;
                     mon.status as u8 as f32 / 6.0
                 };
-                self.push_event_token([6.0, rs as f32, *mon_id as f32 / 5.0, st_f, self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                self.push_event_token([
+                    6.0,
+                    rs as f32,
+                    *mon_id as f32 / 5.0,
+                    st_f,
+                    self.turn as f32 / 50.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
             }
             PkAIEvent::CureStatus { side, mon_id, .. } => {
                 let rs = self.rel_side(*side);
@@ -1045,7 +1110,18 @@ impl Tracker {
                 if let Some(opp_mid) = self.sides[opp_rs].active_mon_ids[0] {
                     self.sides[opp_rs].mons[opp_mid as usize].partially_trapped = false;
                 }
-                self.push_event_token([7.0, rs as f32, *mon_id as f32 / 5.0, self.turn as f32 / 50.0, sl as f32, 0.0, 0.0, 0.0, 0.0, 0.0]);
+                self.push_event_token([
+                    7.0,
+                    rs as f32,
+                    *mon_id as f32 / 5.0,
+                    self.turn as f32 / 50.0,
+                    sl as f32,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                    0.0,
+                ]);
             }
             PkAIEvent::EndBattle { winner, .. } => {
                 self.phase = Phase::Terminal;

@@ -55,11 +55,26 @@ pub fn visible_speed_bounds(
         hi *= 1.5;
     }
     match mon.ability_id.as_str() {
-        "swiftswim" if weather == Weather::Rain => { lo *= 2.0; hi *= 2.0; }
-        "chlorophyll" if weather == Weather::Sun => { lo *= 2.0; hi *= 2.0; }
-        "sandrush" if weather == Weather::Sand => { lo *= 2.0; hi *= 2.0; }
-        "slushrush" if weather == Weather::Snow => { lo *= 2.0; hi *= 2.0; }
-        "surgesurfer" if terrain == Terrain::Electric => { lo *= 2.0; hi *= 2.0; }
+        "swiftswim" if weather == Weather::Rain => {
+            lo *= 2.0;
+            hi *= 2.0;
+        }
+        "chlorophyll" if weather == Weather::Sun => {
+            lo *= 2.0;
+            hi *= 2.0;
+        }
+        "sandrush" if weather == Weather::Sand => {
+            lo *= 2.0;
+            hi *= 2.0;
+        }
+        "slushrush" if weather == Weather::Snow => {
+            lo *= 2.0;
+            hi *= 2.0;
+        }
+        "surgesurfer" if terrain == Terrain::Electric => {
+            lo *= 2.0;
+            hi *= 2.0;
+        }
         _ => {}
     }
     (lo, hi)
@@ -69,7 +84,10 @@ pub fn visible_speed_bounds(
 /// against opponent's active mon using ONLY visible Tracker state.
 pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS_DIM]; 4] {
     let mut out = [[0.0f32; MOVE_PHYSICS_DIM]; 4];
-    let (Some(me_id), Some(opp_id)) = (tracker.sides[0].active_mon_id, tracker.sides[1].active_mon_id) else {
+    let (Some(me_id), Some(opp_id)) = (
+        tracker.sides[0].active_mon_id,
+        tracker.sides[1].active_mon_id,
+    ) else {
         return out;
     };
     let me = &tracker.sides[0].mons[me_id as usize];
@@ -96,14 +114,22 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
     );
     let trick_room = tracker.trick_room > 0;
     let outspeed_min = if trick_room {
-        if my_spe_hi < opp_spe_lo { 1.0 } else { 0.0 }
+        if my_spe_hi < opp_spe_lo {
+            1.0
+        } else {
+            0.0
+        }
     } else if my_spe_lo > opp_spe_hi {
         1.0
     } else {
         0.0
     };
     let outspeed_max = if trick_room {
-        if my_spe_lo <= opp_spe_hi { 1.0 } else { 0.0 }
+        if my_spe_lo <= opp_spe_hi {
+            1.0
+        } else {
+            0.0
+        }
     } else if my_spe_hi >= opp_spe_lo {
         1.0
     } else {
@@ -123,37 +149,61 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
 
     let (me_types, me_has_second) = me.effective_types(dex);
     let (opp_types, opp_has_second) = opp.effective_types(dex);
-    for slot in 0..4 {
-        let Some(m_idx) = me.moves[slot].move_idx else { continue };
+    for (slot, out_slot) in out.iter_mut().enumerate() {
+        let Some(m_idx) = me.moves[slot].move_idx else {
+            continue;
+        };
         let mv = &dex.moves[m_idx];
         let eff_exp = dex.type_effectiveness(mv.move_type, opp_types, opp_has_second);
         let eff_mult = match eff_exp {
             None => 0.0,
             Some(e) => 2.0f32.powi(e as i32),
         };
-        let is_stab = mv.move_type == me_types[0]
-            || (me_has_second && mv.move_type == me_types[1]);
+        let is_stab = mv.move_type == me_types[0] || (me_has_second && mv.move_type == me_types[1]);
 
-        let acc = if mv.accuracy == 0 { 1.0 } else { mv.accuracy as f32 / 100.0 };
+        let acc = if mv.accuracy == 0 {
+            1.0
+        } else {
+            mv.accuracy as f32 / 100.0
+        };
         let prio_norm = mv.priority as f32 / 5.0;
 
-        let (min_frac, max_frac, ko_prob) = if mv.category == MoveCategory::Status || mv.base_power == 0 || eff_mult == 0.0 {
+        let (min_frac, max_frac, ko_prob) = if mv.category == MoveCategory::Status
+            || mv.base_power == 0
+            || eff_mult == 0.0
+        {
             (0.0, 0.0, 0.0)
         } else {
             let is_phys = mv.category == MoveCategory::Physical;
-            let atk_base = me.known_stats.map(|s| if is_phys { s[1] } else { s[3] } as f32)
-                .unwrap_or_else(|| (if is_phys { me_sp.base_stats[1] } else { me_sp.base_stats[3] }) as f32 + 20.0);
+            let atk_base = me
+                .known_stats
+                .map(|s| if is_phys { s[1] } else { s[3] } as f32)
+                .unwrap_or_else(|| {
+                    (if is_phys {
+                        me_sp.base_stats[1]
+                    } else {
+                        me_sp.base_stats[3]
+                    }) as f32
+                        + 20.0
+                });
             let mut atk = atk_base * stage_mult(me.boosts[if is_phys { 0 } else { 2 }]);
             let mut def = (if is_phys { opp_def } else { opp_spd })
                 * stage_mult(opp.boosts[if is_phys { 1 } else { 3 }]);
             if !me.item_consumed {
-                if is_phys && me.item_id == "choiceband" { atk *= 1.5; }
-                if !is_phys && me.item_id == "choicespecs" { atk *= 1.5; }
+                if is_phys && me.item_id == "choiceband" {
+                    atk *= 1.5;
+                }
+                if !is_phys && me.item_id == "choicespecs" {
+                    atk *= 1.5;
+                }
             }
             if !opp.item_consumed && !is_phys && opp.item_id == "assaultvest" {
                 def *= 1.5;
             }
-            let base = (((2.0 * me.level as f32 / 5.0 + 2.0) * mv.base_power as f32 * atk / def.max(1.0)) / 50.0) + 2.0;
+            let base = (((2.0 * me.level as f32 / 5.0 + 2.0) * mv.base_power as f32 * atk
+                / def.max(1.0))
+                / 50.0)
+                + 2.0;
             let mut mult = eff_mult * if is_stab { 1.5 } else { 1.0 };
             if is_phys && me.status == Status::Brn && me.ability_id != "guts" && mv.id != "facade" {
                 mult *= 0.5;
@@ -162,11 +212,19 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
                 mult *= 1.3;
             }
             if tracker.weather == Weather::Sun {
-                if mv.move_type == TypeId::Fire { mult *= 1.5; }
-                if mv.move_type == TypeId::Water { mult *= 0.5; }
+                if mv.move_type == TypeId::Fire {
+                    mult *= 1.5;
+                }
+                if mv.move_type == TypeId::Water {
+                    mult *= 0.5;
+                }
             } else if tracker.weather == Weather::Rain {
-                if mv.move_type == TypeId::Water { mult *= 1.5; }
-                if mv.move_type == TypeId::Fire { mult *= 0.5; }
+                if mv.move_type == TypeId::Water {
+                    mult *= 1.5;
+                }
+                if mv.move_type == TypeId::Fire {
+                    mult *= 0.5;
+                }
             }
             if is_phys && (tracker.sides[1].reflect > 0 || tracker.sides[1].aurora_veil > 0) {
                 mult *= 0.5;
@@ -186,17 +244,32 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
             (min_d.min(2.0), max_d.min(2.0), ko)
         };
 
-        out[slot] = [
-            match eff_exp { None => -3.0, Some(e) => e as f32 } / 2.0,
+        *out_slot = [
+            match eff_exp {
+                None => -3.0,
+                Some(e) => e as f32,
+            } / 2.0,
             if is_stab { 1.0 } else { 0.0 },
             min_frac,
             max_frac,
             ko_prob,
             acc,
             prio_norm,
-            if mv.category == MoveCategory::Physical { 1.0 } else { 0.0 },
-            if mv.category == MoveCategory::Special { 1.0 } else { 0.0 },
-            if mv.category == MoveCategory::Status { 1.0 } else { 0.0 },
+            if mv.category == MoveCategory::Physical {
+                1.0
+            } else {
+                0.0
+            },
+            if mv.category == MoveCategory::Special {
+                1.0
+            } else {
+                0.0
+            },
+            if mv.category == MoveCategory::Status {
+                1.0
+            } else {
+                0.0
+            },
             outspeed_min,
             outspeed_max,
         ];

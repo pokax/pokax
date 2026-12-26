@@ -1,8 +1,8 @@
 //! Data-driven Dex loaded from pinned Pokémon Showdown format exports
 //! (`pokax/data/formats/<format>.json`) plus explicit Support Honesty Gate.
 
-use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 
 pub const NUM_TYPES: usize = 18;
 
@@ -57,7 +57,11 @@ impl TypeId {
 
     pub fn index(self) -> Option<usize> {
         let idx = self as usize;
-        if idx < NUM_TYPES { Some(idx) } else { None }
+        if idx < NUM_TYPES {
+            Some(idx)
+        } else {
+            None
+        }
     }
 
     pub fn as_str(self) -> &'static str {
@@ -995,7 +999,9 @@ impl Dex {
                 let heal = parse_pair(mv.get("heal"));
 
                 let multihit = match mv.get("multihit") {
-                    Some(serde_json::Value::Number(n)) => MultiHit::Fixed(n.as_u64().unwrap_or(1) as u8),
+                    Some(serde_json::Value::Number(n)) => {
+                        MultiHit::Fixed(n.as_u64().unwrap_or(1) as u8)
+                    }
                     Some(serde_json::Value::Array(a)) if a.len() == 2 => MultiHit::Range(
                         a[0].as_u64().unwrap_or(2) as u8,
                         a[1].as_u64().unwrap_or(5) as u8,
@@ -1016,13 +1022,17 @@ impl Dex {
 
                 let boosts = parse_boosts(mv.get("boosts"));
                 let self_boosts = parse_boosts(mv.get("self").and_then(|s| s.get("boosts")));
-                let self_boost_always = parse_boosts(mv.get("selfBoost").and_then(|s| s.get("boosts")));
+                let self_boost_always =
+                    parse_boosts(mv.get("selfBoost").and_then(|s| s.get("boosts")));
                 let locked_move = mv
                     .get("self")
                     .and_then(|s| s.get("volatileStatus"))
                     .and_then(|v| v.as_str())
                     == Some("lockedmove");
-                let force_switch = mv.get("forceSwitch").and_then(|v| v.as_bool()).unwrap_or(false);
+                let force_switch = mv
+                    .get("forceSwitch")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let ohko = match mv.get("ohko") {
                     Some(serde_json::Value::Bool(true)) => Some("normal".to_string()),
                     Some(serde_json::Value::String(s)) => Some(s.to_ascii_lowercase()),
@@ -1056,8 +1066,12 @@ impl Dex {
                 let flags = mv.get("flags").and_then(|v| v.as_object());
                 let flag = |k: &str| flags.and_then(|f| f.get(k)).is_some();
 
-                let ignore_immunity_false = mv.get("ignoreImmunity") == Some(&serde_json::Value::Bool(false));
-                let ignore_defensive = mv.get("ignoreDefensive").and_then(|v| v.as_bool()).unwrap_or(false);
+                let ignore_immunity_false =
+                    mv.get("ignoreImmunity") == Some(&serde_json::Value::Bool(false));
+                let ignore_defensive = mv
+                    .get("ignoreDefensive")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
                 let override_defensive_stat = mv
                     .get("overrideDefensiveStat")
                     .and_then(|v| v.as_str())
@@ -1072,7 +1086,11 @@ impl Dex {
                 let callbacks: Vec<String> = mv
                     .get("callbacks")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let core_ref = mv.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -1132,7 +1150,10 @@ impl Dex {
                     heal_flag: flag("heal"),
                     bypass_sub: flag("bypasssub"),
                     fail_encore: flag("failencore"),
-                    multi_accuracy: mv.get("multiaccuracy").and_then(|v| v.as_bool()).unwrap_or(false),
+                    multi_accuracy: mv
+                        .get("multiaccuracy")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false),
                     ignore_immunity_false,
                     ignore_defensive,
                     override_defensive_stat,
@@ -1239,7 +1260,11 @@ impl Dex {
                 let callbacks: Vec<String> = iv
                     .get("callbacks")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let core_ref = iv.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
                 let support = if is_implemented_item(&id, is_mega_stone) {
@@ -1284,7 +1309,11 @@ impl Dex {
                 let callbacks: Vec<String> = av
                     .get("callbacks")
                     .and_then(|v| v.as_array())
-                    .map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect())
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|x| x.as_str().map(String::from))
+                            .collect()
+                    })
                     .unwrap_or_default();
                 let core_ref = av.get("coreRef").and_then(|v| v.as_bool()).unwrap_or(false);
                 let support = if is_implemented_ability(&id) {
@@ -1366,7 +1395,12 @@ impl Dex {
     }
 
     /// Type effectiveness exponent in log2 units (None = immune, Some(-2..=+2)).
-    pub fn type_effectiveness(&self, atk: TypeId, def_types: [TypeId; 2], has_second: bool) -> Option<i8> {
+    pub fn type_effectiveness(
+        &self,
+        atk: TypeId,
+        def_types: [TypeId; 2],
+        has_second: bool,
+    ) -> Option<i8> {
         let Some(ai) = atk.index() else {
             return Some(0);
         };
@@ -1526,7 +1560,11 @@ impl Dex {
                 .unwrap_or(default_level);
 
             sets.push(TeamSet {
-                name: if name.is_empty() { species.clone() } else { name },
+                name: if name.is_empty() {
+                    species.clone()
+                } else {
+                    name
+                },
                 species,
                 item,
                 ability,
@@ -1567,15 +1605,16 @@ impl Dex {
                 gender = "F".to_string();
                 clean_left = clean_left[..clean_left.len() - 3].trim().to_string();
             }
-            let species = if let (Some(lp), Some(rp)) = (clean_left.rfind('('), clean_left.rfind(')')) {
-                if rp > lp {
-                    to_id(&clean_left[lp + 1..rp])
+            let species =
+                if let (Some(lp), Some(rp)) = (clean_left.rfind('('), clean_left.rfind(')')) {
+                    if rp > lp {
+                        to_id(&clean_left[lp + 1..rp])
+                    } else {
+                        to_id(&clean_left)
+                    }
                 } else {
                     to_id(&clean_left)
-                }
-            } else {
-                to_id(&clean_left)
-            };
+                };
 
             let mut ability = String::new();
             let mut nature = "serious".to_string();

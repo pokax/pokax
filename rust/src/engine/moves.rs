@@ -21,6 +21,7 @@ impl BattleEngine {
             return [false; 2];
         };
         let opp = 1 - side;
+        let atk_hp_before_move = self.state.sides[side].pokemon[mon_id as usize].hp;
 
         // Recharge turn (`mustrecharge` volatile: skip turn without deducting PP!)
         if self.state.sides[side].pokemon[mon_id as usize].must_recharge {
@@ -106,8 +107,6 @@ impl BattleEngine {
                         let m = &mut self.state.sides[side].pokemon[mon_id as usize];
                         m.move_last_turn_result = false;
                         m.move_last_turn_failed = true;
-                        m.locked_move_turns = 0;
-                        m.locked_move_slot = None;
                         m.two_turn_move_idx = None;
                         m.two_turn_turns = 0;
                         m.semi_invuln = crate::state::SemiInvuln::None;
@@ -151,8 +150,6 @@ impl BattleEngine {
                         let m = &mut self.state.sides[side].pokemon[mon_id as usize];
                         m.move_last_turn_result = false;
                         m.move_last_turn_failed = true;
-                        m.locked_move_turns = 0;
-                        m.locked_move_slot = None;
                         m.two_turn_move_idx = None;
                         m.two_turn_turns = 0;
                         m.semi_invuln = crate::state::SemiInvuln::None;
@@ -177,8 +174,6 @@ impl BattleEngine {
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = false;
             m.move_last_turn_failed = true;
-            m.locked_move_turns = 0;
-            m.locked_move_slot = None;
             m.two_turn_move_idx = None;
             m.two_turn_turns = 0;
             m.semi_invuln = crate::state::SemiInvuln::None;
@@ -221,8 +216,6 @@ impl BattleEngine {
                 m.move_last_turn_result = false;
                 m.move_last_turn_failed = true;
                 m.destiny_bond = false;
-                m.locked_move_turns = 0;
-                m.locked_move_slot = None;
                 m.two_turn_move_idx = None;
                 m.two_turn_turns = 0;
                 m.semi_invuln = crate::state::SemiInvuln::None;
@@ -288,8 +281,6 @@ impl BattleEngine {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
                 m.move_last_turn_result = false;
                 m.move_last_turn_failed = true;
-                m.locked_move_turns = 0;
-                m.locked_move_slot = None;
                 m.two_turn_move_idx = None;
                 m.two_turn_turns = 0;
                 m.semi_invuln = crate::state::SemiInvuln::None;
@@ -308,8 +299,6 @@ impl BattleEngine {
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = false;
             m.move_last_turn_failed = true;
-            m.locked_move_turns = 0;
-            m.locked_move_slot = None;
             m.two_turn_move_idx = None;
             m.two_turn_turns = 0;
             m.semi_invuln = crate::state::SemiInvuln::None;
@@ -332,8 +321,6 @@ impl BattleEngine {
                 let m = &mut self.state.sides[side].pokemon[mon_id as usize];
                 m.move_last_turn_result = false;
                 m.move_last_turn_failed = true;
-                m.locked_move_turns = 0;
-                m.locked_move_slot = None;
                 m.two_turn_move_idx = None;
                 m.two_turn_turns = 0;
                 m.semi_invuln = crate::state::SemiInvuln::None;
@@ -377,6 +364,24 @@ impl BattleEngine {
                 && mv.id == "uproar")
             || self.state.sides[side].pokemon[mon_id as usize].two_turn_move_idx == Some(move_idx);
         if let Some(slot) = move_slot {
+            // Mid-turn PP depletion (`Spite` / `Eerie Spell`): if PP dropped to 0 before this move runs, `cant|nopp`!
+            if !is_continuing_lock
+                && self.state.sides[side].pokemon[mon_id as usize]
+                    .moves_slice()
+                    .get(slot as usize)
+                    .is_some_and(|ms| ms.pp == 0)
+            {
+                let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                m.move_last_turn_result = false;
+                m.move_last_turn_failed = true;
+                self.emit_public(PkAIEvent::Cant {
+                    side: pk_side(side),
+                    slot: Slot::A,
+                    mon_id: pk_mon(mon_id),
+                    reason: "nopp".to_string(),
+                });
+                return [false; 2];
+            }
             let opp_pressure = self.state.sides[opp]
                 .active_mon(0)
                 .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "pressure")
@@ -419,6 +424,10 @@ impl BattleEngine {
                 self.emit_to(side, ev.clone());
                 self.emit_to(3, ev);
             }
+        } else if is_struggle {
+            let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+            mon.moved_this_turn = true;
+            mon.last_move_idx = None;
         }
         self.check_leppa_berry(side);
 
@@ -431,6 +440,13 @@ impl BattleEngine {
             opp_pending_move,
             None,
         );
+        // Exact Showdown `runEvent('AfterMove')`: `charge` and `lockedmove` share `(ord=false, pri=0, sub=2)`!
+        if !self.state.sides[side].pokemon[mon_id as usize].fainted
+            && self.state.sides[side].pokemon[mon_id as usize].charged
+            && self.state.sides[side].pokemon[mon_id as usize].locked_move_turns > 0
+        {
+            let _ = self.rng.random(2);
+        }
         // `Beak Blast` `onAfterMove`: remove heating volatile after Beak Blast finishes executing!
         if mv.id == "beakblast" && !self.state.sides[side].pokemon[mon_id as usize].fainted {
             self.state.sides[side].pokemon[mon_id as usize].beak_blast_charging = false;
@@ -442,6 +458,9 @@ impl BattleEngine {
         {
             self.state.sides[side].pokemon[mon_id as usize].charged = false;
         }
+        // Exact Showdown `champions/scripts.js:481`: check attacker Emergency Exit after self-damage
+        // (Substitute, Belly Drum, Curse, Clangorous Soul, recoil, Life Orb, contact recoil, etc.)!
+        self.check_emergency_exit(side, atk_hp_before_move);
         flags
     }
 
@@ -633,9 +652,19 @@ impl BattleEngine {
             }
         }
 
+        // Exact Showdown `runEvent('ModifyMove')`: `gravity` and `wonderroom` both hook `onModifyMove`.
+        // On Wonder Room's first `ModifyMove`, `state.target` is initially `undefined` (`subOrder=2` vs
+        // Gravity's `5`); subsequent `ModifyMove` calls tie at `subOrder=5` and draw `random(2)`!
+        if self.state.field.wonder_room > 0 {
+            if self.state.field.gravity > 0 && self.state.field.wonder_room_seen_move {
+                let _ = self.rng.random(2);
+            }
+            self.state.field.wonder_room_seen_move = true;
+        }
+
         // Stance Change (`onModifyMove` priority 1: runs AFTER `onBeforeMove` sleep/par/flinch/etc.,
-        // and BEFORE `King's Shield`/`Protect` stalling check!)
-        if !is_struggle {
+        // BEFORE `King's Shield`/`Protect` stalling check — including on `Struggle`!)
+        {
             let (is_stance, transformed, is_aegi) = {
                 let m = &self.state.sides[side].pokemon[mon_id as usize];
                 (
@@ -793,6 +822,41 @@ impl BattleEngine {
             mon.move_last_turn_result = succeeded;
             mon.move_last_turn_failed = !succeeded;
             if succeeded {
+                // Protean / Libero `onPrepareHit` runs after Protect/Endure stall succeeds (NOT if failed!).
+                if mv.move_type != TypeId::Typeless {
+                    let (is_protean, used, same_single) = {
+                        let m = &self.state.sides[side].pokemon[mon_id as usize];
+                        let ab = m.ability_id(&self.dex);
+                        (
+                            matches!(ab, "protean" | "libero"),
+                            m.protean_used,
+                            !m.has_second_type && m.types[0] == mv.move_type,
+                        )
+                    };
+                    if is_protean && !used && !same_single {
+                        let ab_name = self.state.sides[side].pokemon[mon_id as usize]
+                            .ability_id(&self.dex)
+                            .to_string();
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.types = [mv.move_type, mv.move_type];
+                        m.has_second_type = false;
+                        m.protean_used = true;
+                        self.emit_public(PkAIEvent::RevealAbility {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            ability: ab_name,
+                        });
+                        self.emit_public(PkAIEvent::TypeChange {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            types: vec![pk_type(mv.move_type)],
+                            added: false,
+                        });
+                    }
+                }
+                let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
                 match mv.id.as_str() {
                     "endure" => mon.enduring = true,
                     "spikyshield" => {
@@ -817,9 +881,27 @@ impl BattleEngine {
                 self.each_event_update_pre_faint();
                 self.each_event_update();
             } else {
+                let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
                 mon.protect_counter = 0;
                 mon.stall_turns = 0;
             }
+            return [false; 2];
+        }
+
+        // Singles `[notarget]` check (`adjacentAlly` moves like `Helping Hand`, `Coaching` fail BEFORE `onPrepareHit`/Protean!)
+        if mv.target == "adjacentAlly" {
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![],
+                spread: false,
+                failed: true,
+            });
             return [false; 2];
         }
 
@@ -1098,8 +1180,21 @@ impl BattleEngine {
             }
         }
 
-        // Protean / Libero (Gen 9 / Champions: once per switch-in, `onPrepareHit`)
-        if !is_struggle && mv.move_type != TypeId::Typeless {
+        // Protean / Libero (Gen 9 / Champions: once per switch-in, `onPrepareHit`;
+        // skips `callsMove` moves so type change triggers on the called move instead).
+        if !is_struggle
+            && mv.move_type != TypeId::Typeless
+            && !matches!(
+                mv.id.as_str(),
+                "sleeptalk"
+                    | "copycat"
+                    | "metronome"
+                    | "assist"
+                    | "mefirst"
+                    | "mirrormove"
+                    | "naturepower"
+            )
+        {
             let (is_protean, used, same_single) = {
                 let m = &self.state.sides[side].pokemon[mon_id as usize];
                 let ab = m.ability_id(&self.dex);
@@ -1459,7 +1554,7 @@ impl BattleEngine {
         if blocked_by_guard {
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = false;
-            m.move_last_turn_failed = true;
+            m.move_last_turn_failed = false; // `NOT_FAIL` (`null !== false`): does not double Stomping Tantrum!
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
                 side: pk_side(side),
@@ -1505,7 +1600,7 @@ impl BattleEngine {
         if blocked_by_protect {
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = false;
-            m.move_last_turn_failed = true;
+            m.move_last_turn_failed = false; // `protect.onTryHit` returns `NOT_FAIL` (`null !== false`)!
             self.finish_locked_move_on_abort(side, mon_id, &mv);
             self.emit_public(PkAIEvent::Move {
                 side: pk_side(side),
@@ -1573,12 +1668,8 @@ impl BattleEngine {
                 ability: "magicbounce".to_string(),
             });
             let (_bounced_ok, bounced_switch) = self.execute_reflected_status_move(
-                opp,
-                opp_id,
-                side,
-                mon_id,
-                &mv,
-                has_remaining_move,
+                opp, opp_id, side, mon_id, &mv,
+                false, // original caster already acted this turn (`!willMove(original_caster)`)
             );
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = false;
@@ -1588,99 +1679,15 @@ impl BattleEngine {
             return flags;
         }
 
-        // Ability & type-flag immunities (Good as Gold, Soundproof, Bulletproof, Overcoat, Grass vs Powder,
-        // Dark vs Prankster, Oblivious/Aroma Veil vs Taunt, Motor Drive, Flash Fire, Levitate, Water/Volt Absorb,
-        // Earth Eater, Storm Drain, Lightning Rod, Sap Sipper, Well-Baked Body).
-        // NOTE: In Pokémon Showdown, ability & type immunities run BEFORE hitStepAccuracy (so immune hits consume 0 RNG!).
-        let prankster_dark_blocked = ((self.state.sides[side].pokemon[mon_id as usize]
-            .ability_id(&self.dex)
-            == "prankster"
-            && mv.category == MoveCategory::Status)
-            || called_by.is_some_and(|(_, _, pr)| pr))
-            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Dark);
-        let powder_grass_blocked =
-            mv.powder && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Grass);
-        let leech_seed_grass_blocked = mv.id == "leechseed"
-            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Grass);
-        let attract_gender_blocked = mv.id == "attract" && {
-            let am = &self.state.sides[side].pokemon[mon_id as usize];
-            let om = &self.state.sides[opp].pokemon[opp_id as usize];
-            !matches!(
-                (am.gender, om.gender),
-                (crate::pkai::Gender::Male, crate::pkai::Gender::Female)
-                    | (crate::pkai::Gender::Female, crate::pkai::Gender::Male)
-            )
-        };
-        let octolock_ghost_blocked = mv.id == "octolock"
-            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Ghost);
-        let worryseed_imm_blocked = mv.id == "worryseed"
-            && matches!(
-                self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex),
-                "truant" | "insomnia"
-            );
-        let ability_flag_blocked = !mold_breaker
-            && ((mv.category == MoveCategory::Status && def_ab == "goodasgold")
-                || (mv.sound && def_ab == "soundproof")
-                || (mv.bullet && def_ab == "bulletproof")
-                || (mv.powder && def_ab == "overcoat")
-                || (matches!(mv.id.as_str(), "taunt" | "attract") && def_ab == "oblivious"));
-        if prankster_dark_blocked
-            || powder_grass_blocked
-            || leech_seed_grass_blocked
-            || attract_gender_blocked
-            || octolock_ghost_blocked
-            || worryseed_imm_blocked
-            || ability_flag_blocked
-        {
-            let reason = if prankster_dark_blocked {
-                "prankster".to_string()
-            } else if powder_grass_blocked {
-                "powder".to_string()
-            } else if leech_seed_grass_blocked {
-                "grass".to_string()
-            } else {
-                def_ab.clone()
-            };
-            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-            m.move_last_turn_result = false;
-            m.move_last_turn_failed = true;
-            self.finish_locked_move_on_abort(side, mon_id, &mv);
-            self.emit_public(PkAIEvent::Move {
-                side: pk_side(side),
-                slot: Slot::A,
-                mon_id: pk_mon(mon_id),
-                move_id: mv.id.clone(),
-                targets: vec![TargetRef {
-                    side: pk_side(opp),
-                    slot: Slot::A,
-                }],
-                spread: false,
-                failed: false,
-            });
-            if ability_flag_blocked {
-                self.emit_public(PkAIEvent::RevealAbility {
-                    side: pk_side(opp),
-                    slot: Slot::A,
-                    mon_id: pk_mon(opp_id),
-                    ability: def_ab.clone(),
-                });
-            }
-            self.emit_public(PkAIEvent::Immune {
-                side: pk_side(opp),
-                slot: Slot::A,
-                mon_id: pk_mon(opp_id),
-                reason,
-                move_id: None,
-                attacker: None,
-            });
-            self.apply_move_fail_recoil(side, mon_id, &mv);
-            return [false; 2];
-        }
-        // Type-absorbing / type-immunity abilities (apply to BOTH damaging AND status moves like Will-O-Wisp / Sleep Powder / Thunder Wave!)
+        // Exact Showdown hitStep ordering:
+        // 1. `hitStepTryHitEvent` (`onTryHit` abilities: Sap Sipper, Flash Fire, Water/Volt Absorb,
+        //    Motor Drive, Storm Drain, Lightning Rod, Dry Skin, Earth Eater, Well-Baked Body, Levitate)
+        //    runs BEFORE `hitStepTryImmunity` (`Leech Seed` vs Grass, Powder vs Grass, Prankster vs Dark)!
         if !mold_breaker {
             let blocked = match (def_ab.as_str(), mv.move_type) {
                 ("levitate", TypeId::Ground)
-                    if mv.category != MoveCategory::Status && self.state.field.gravity == 0 =>
+                    if mv.category != MoveCategory::Status
+                        && !self.is_grounded(&self.state.sides[opp].pokemon[opp_id as usize]) =>
                 {
                     self.emit_public(PkAIEvent::RevealAbility {
                         side: pk_side(opp),
@@ -1791,8 +1798,97 @@ impl BattleEngine {
                     attacker: None,
                 });
                 self.apply_move_fail_recoil(side, mon_id, &mv);
+                if let Some(fidx) = flung_item_idx {
+                    self.consume_flung_item(side, mon_id, fidx);
+                }
                 return [false; 2];
             }
+        }
+        // 2. `hitStepTryImmunity` & flag immunities (Prankster vs Dark, Grass vs Powder/Leech Seed,
+        //    Attract gender, Octolock vs Ghost, Good as Gold, Soundproof, Bulletproof, Overcoat, Oblivious).
+        let prankster_dark_blocked = ((self.state.sides[side].pokemon[mon_id as usize]
+            .ability_id(&self.dex)
+            == "prankster"
+            && mv.category == MoveCategory::Status)
+            || called_by.is_some_and(|(_, _, pr)| pr))
+            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Dark);
+        let powder_grass_blocked =
+            mv.powder && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Grass);
+        let leech_seed_grass_blocked = mv.id == "leechseed"
+            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Grass);
+        let attract_gender_blocked = mv.id == "attract" && {
+            let am = &self.state.sides[side].pokemon[mon_id as usize];
+            let om = &self.state.sides[opp].pokemon[opp_id as usize];
+            !matches!(
+                (am.gender, om.gender),
+                (crate::pkai::Gender::Male, crate::pkai::Gender::Female)
+                    | (crate::pkai::Gender::Female, crate::pkai::Gender::Male)
+            )
+        };
+        let octolock_ghost_blocked = mv.id == "octolock"
+            && self.state.sides[opp].pokemon[opp_id as usize].has_type(TypeId::Ghost);
+        let worryseed_imm_blocked = mv.id == "worryseed"
+            && matches!(
+                self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex),
+                "truant" | "insomnia"
+            );
+        let ability_flag_blocked = !mold_breaker
+            && ((mv.category == MoveCategory::Status && def_ab == "goodasgold")
+                || (mv.sound && def_ab == "soundproof")
+                || (mv.bullet && def_ab == "bulletproof")
+                || (mv.powder && def_ab == "overcoat")
+                || (matches!(mv.id.as_str(), "taunt" | "attract") && def_ab == "oblivious"));
+        if prankster_dark_blocked
+            || powder_grass_blocked
+            || leech_seed_grass_blocked
+            || attract_gender_blocked
+            || octolock_ghost_blocked
+            || worryseed_imm_blocked
+            || ability_flag_blocked
+        {
+            let reason = if prankster_dark_blocked {
+                "prankster".to_string()
+            } else if powder_grass_blocked {
+                "powder".to_string()
+            } else if leech_seed_grass_blocked {
+                "grass".to_string()
+            } else {
+                def_ab.clone()
+            };
+            let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+            m.move_last_turn_result = false;
+            m.move_last_turn_failed = true;
+            self.finish_locked_move_on_abort(side, mon_id, &mv);
+            self.emit_public(PkAIEvent::Move {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id: pk_mon(mon_id),
+                move_id: mv.id.clone(),
+                targets: vec![TargetRef {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                }],
+                spread: false,
+                failed: false,
+            });
+            if ability_flag_blocked {
+                self.emit_public(PkAIEvent::RevealAbility {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    ability: def_ab.clone(),
+                });
+            }
+            self.emit_public(PkAIEvent::Immune {
+                side: pk_side(opp),
+                slot: Slot::A,
+                mon_id: pk_mon(opp_id),
+                reason,
+                move_id: None,
+                attacker: None,
+            });
+            self.apply_move_fail_recoil(side, mon_id, &mv);
+            return [false; 2];
         }
 
         // Type immunity check (also BEFORE accuracy!; includes Air Balloon Ground immunity, Endeavor HP check, and OHKO immunities)
@@ -1875,12 +1971,18 @@ impl BattleEngine {
                 let def_ab_acc = def_mon.ability_id(&self.dex);
                 let ignore_eva = matches!(atk_ab_acc, "keeneye" | "illuminate" | "mindseye")
                     || mv.id == "darkestlariat";
-                let eva_stage = if ignore_eva && def_mon.boosts[6] > 0 {
+                let eva_stage = if atk_ab_acc == "unaware" || (ignore_eva && def_mon.boosts[6] > 0)
+                {
                     0
                 } else {
                     def_mon.boosts[6]
                 };
-                let stage = (atk_mon.boosts[5] - eva_stage).clamp(-6, 6);
+                let acc_stage = if !mold_breaker && def_ab_acc == "unaware" {
+                    0
+                } else {
+                    atk_mon.boosts[5]
+                };
+                let stage = (acc_stage - eva_stage).clamp(-6, 6);
                 if stage > 0 {
                     acc = acc * (3 + stage as u32) / 3;
                 } else if stage < 0 {
@@ -1972,14 +2074,16 @@ impl BattleEngine {
 
         // Targeted status moves (Will-O-Wisp, Thunder Wave, Toxic, Spore, Taunt, Leech Seed, Parting Shot, Screech, etc.)
         if mv.category == MoveCategory::Status {
-            let (succeeded, switched) =
+            let (succeeded, switched, hit_loop_update) =
                 self.execute_targeted_status(side, opp, &mv, has_remaining_move);
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
             m.move_last_turn_result = succeeded;
-            m.move_last_turn_failed = !succeeded;
-            // Note: `force_switch` status moves (Roar/Whirlwind) already ran `hitStepMoveHitLoop`'s
-            // two `eachEvent('Update')` calls BEFORE `dragIn` inside `execute_targeted_status`.
-            if succeeded && !mv.force_switch {
+            // `Heal Pulse` on full-HP target returns `NOT_FAIL` (does NOT double `Stomping Tantrum`!).
+            m.move_last_turn_failed = !succeeded && mv.id != "healpulse";
+            // Exact Showdown `hitStepMoveHitLoop`: runs 2x `eachEvent('Update')` iff `spreadMoveHit`
+            // returned a value `!== false` (hit succeeded, `Substitute` `onTryPrimaryHit -> null`,
+            // or `NOT_FAIL` like `Heal Pulse`). `force_switch` moves already ran them before `dragIn`.
+            if hit_loop_update && !mv.force_switch {
                 self.each_event_update_pre_faint();
                 self.each_event_update();
             }
@@ -2078,6 +2182,7 @@ impl BattleEngine {
             self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]) == "parentalbond"
                 && mv.multihit == MultiHit::Single
                 && mv.ohko.is_none()
+                && !mv.charge
                 && !is_selfdestruct_always
                 && !is_struggle
                 && mv.id != "finalgambit"
@@ -2117,6 +2222,7 @@ impl BattleEngine {
         };
 
         let mut total_damage: u32 = 0;
+        let mut non_sub_damage: u32 = 0;
         let mut hit_landed = false;
         let mut last_hit_sub = false;
         let mut self_dropped = false;
@@ -2159,6 +2265,9 @@ impl BattleEngine {
             let opp_enduring = self.state.sides[opp].pokemon[opp_id as usize].enduring;
             let (actual, hit_sub) = self.apply_hit_damage(side, opp, dmg, &mv, is_crit, eff);
             total_damage += actual as u32;
+            if !hit_sub {
+                non_sub_damage += actual as u32;
+            }
             hit_landed = true;
             last_hit_sub = hit_sub;
 
@@ -2213,6 +2322,37 @@ impl BattleEngine {
                     started_lock_this_turn = true;
                 }
             }
+            // Partial trapping (`volatileStatus: "partiallytrapped"`) runs inside `applyMoveHit`
+            // BEFORE `secondaries()` (King's Rock) AND BEFORE `eachEvent('Update')`!
+            if !hit_sub
+                && mv.volatile_status.as_deref() == Some("partiallytrapped")
+                && !self.state.sides[side].pokemon[mon_id as usize].fainted
+                && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+                && self.state.sides[opp].pokemon[opp_id as usize].partially_trapped_turns == 0
+            {
+                let atk_item = self
+                    .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
+                    .to_string();
+                let dur = if atk_item == "gripclaw" {
+                    8
+                } else {
+                    self.rng.random_range(5, 7) as u8
+                };
+                let band = atk_item == "bindingband";
+                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                om.partially_trapped_turns = dur;
+                om.partially_trapped_band = band;
+                self.emit_public(PkAIEvent::Volatile {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    volatile: "partiallytrapped".to_string(),
+                    active: true,
+                    detail: None,
+                    duration: None,
+                    sub_hp: None,
+                });
+            }
             // Exact Showdown `spreadMoveHit` (`champions/scripts.js:454`): `secondaries()` ALWAYS
             // rolls `random(100)` even when hitting a Substitute (suppressing only foe effects on sub)!
             self.apply_secondary(side, opp, &mv, hit_sub);
@@ -2226,6 +2366,16 @@ impl BattleEngine {
             // `hitStepMoveHitLoop` line 581 runs BEFORE `resolveFaints()` (line 589), so a mon
             // that just dropped to 0 HP is still in `getAllActive()` for `eachEvent('Update')`!
             self.each_event_update_pre_faint();
+            // Inside `resolveFaints()` (`faintMessages` -> `abilities.js:553`), a fainting
+            // `Cloud Nine` / `Air Lock` defender calls `eachEvent('WeatherChange')` while still in `getAllActive()`!
+            if self.state.sides[opp].pokemon[opp_id as usize].fainted
+                && matches!(
+                    self.eff_ability_id(&self.state.sides[opp].pokemon[opp_id as usize]),
+                    "cloudnine" | "airlock"
+                )
+            {
+                self.each_event_update_pre_faint();
+            }
             // Between hits of a multi-hit move, Sitrus/Oran Berry can trigger before the next hit
             if hit_i + 1 < hits {
                 self.check_hp_berries(opp);
@@ -2433,6 +2583,10 @@ impl BattleEngine {
             } else {
                 let cur_lock = self.state.sides[side].pokemon[mon_id as usize].locked_move_turns;
                 if cur_lock == 1 {
+                    // Exact Showdown `runEvent('AfterMove')`: `charge` and `lockedmove` tie BEFORE `lockedmove` ends!
+                    if self.state.sides[side].pokemon[mon_id as usize].charged {
+                        let _ = self.rng.random(2);
+                    }
                     let confuse_ok = {
                         let m = &mut self.state.sides[side].pokemon[mon_id as usize];
                         m.locked_move_turns = 0;
@@ -2471,37 +2625,6 @@ impl BattleEngine {
                     self.apply_stat_boost(side, st_i, delta, false);
                 }
             }
-        }
-        // Partial trapping (`Wrap`, `Bind`, `Fire Spin`, `Whirlpool`, `Sand Tomb`, `Infestation`, `Magma Storm`, `Snap Trap`, `Thunder Cage`)
-        if hit_landed
-            && !last_hit_sub
-            && mv.volatile_status.as_deref() == Some("partiallytrapped")
-            && !self.state.sides[side].pokemon[mon_id as usize].fainted
-            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
-            && self.state.sides[opp].pokemon[opp_id as usize].partially_trapped_turns == 0
-        {
-            let atk_item = self
-                .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
-            let dur = if atk_item == "gripclaw" {
-                8
-            } else {
-                self.rng.random_range(5, 7) as u8
-            };
-            let band = atk_item == "bindingband";
-            let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
-            om.partially_trapped_turns = dur;
-            om.partially_trapped_band = band;
-            self.emit_public(PkAIEvent::Volatile {
-                side: pk_side(opp),
-                slot: Slot::A,
-                mon_id: pk_mon(opp_id),
-                volatile: "partiallytrapped".to_string(),
-                active: true,
-                detail: None,
-                duration: None,
-                sub_hp: None,
-            });
         }
         {
             let m = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -2669,13 +2792,12 @@ impl BattleEngine {
             }
         }
 
-        // Thief / Covet steal target's removable item if user has no item (and didn't consume Gem this move)
+        // Thief / Covet steal target's removable item if user has no item (even if hit KO'd target!)
         if hit_landed
             && !last_hit_sub
             && matches!(mv.id.as_str(), "thief" | "covet")
             && !gem_active
             && !self.state.sides[side].pokemon[mon_id as usize].fainted
-            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
         {
             let atk_no_item = self.state.sides[side].pokemon[mon_id as usize]
                 .item_id(&self.dex)
@@ -2872,9 +2994,51 @@ impl BattleEngine {
             }
         }
 
-        // Life Orb recoil (`onAfterMoveSecondarySelf`: runs AFTER `AfterMoveSecondary` like Pickpocket,
-        // so Pickpocket stealing Life Orb prevents Life Orb recoil!)
-        if hit_landed && !self.state.sides[side].pokemon[mon_id as usize].fainted {
+        // Defender reactive switch items (`Eject Button` / `Red Card` — `onAfterMoveSecondary`,
+        // runs BEFORE `onAfterMoveSecondarySelf` like Life Orb recoil & Shell Bell!)
+        let mut forced_pivot_side: Option<usize> = None;
+        let mut red_card_dragged = false;
+        if hit_landed
+            && !last_hit_sub
+            && mv.category != MoveCategory::Status
+            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
+        {
+            let def_item = self
+                .eff_item_id(&self.state.sides[opp].pokemon[opp_id as usize])
+                .to_string();
+            if def_item == "ejectbutton" && !self.state.sides[opp].bench_alive_mon_ids().is_empty()
+            {
+                self.consume_held_item(opp, opp_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: "ejectbutton".to_string(),
+                    state: ItemState::Consumed,
+                });
+                forced_pivot_side = Some(opp);
+            } else if def_item == "redcard"
+                && !self.state.sides[side].pokemon[mon_id as usize].fainted
+                && !self.state.sides[side].bench_alive_mon_ids().is_empty()
+            {
+                self.consume_held_item(opp, opp_id);
+                self.emit_public(PkAIEvent::RevealItem {
+                    side: pk_side(opp),
+                    slot: Slot::A,
+                    mon_id: pk_mon(opp_id),
+                    item: "redcard".to_string(),
+                    state: ItemState::Consumed,
+                });
+                red_card_dragged = true;
+            }
+        }
+
+        // Life Orb recoil (`onAfterMoveSecondarySelf`: runs AFTER `AfterMoveSecondary` like Pickpocket & Red Card,
+        // so Pickpocket stealing Life Orb or Red Card dragging attacker out prevents Life Orb recoil!)
+        if hit_landed
+            && !red_card_dragged
+            && !self.state.sides[side].pokemon[mon_id as usize].fainted
+        {
             let mon = &self.state.sides[side].pokemon[mon_id as usize];
             let ab = self.eff_ability_id(mon);
             if self.eff_item_id(mon) == "lifeorb" && ab != "magicguard" && !atk_sheer_suppressed {
@@ -2897,6 +3061,7 @@ impl BattleEngine {
             && !last_hit_sub
             && !atk_sheer_suppressed
             && !gem_active
+            && !red_card_dragged
             && !mv.self_switch
             && mv.id != "fling"
             && mv.category != MoveCategory::Status
@@ -2998,48 +3163,10 @@ impl BattleEngine {
         self.check_hp_berries(opp);
         self.check_hp_berries(side);
 
-        // Defender reactive switch items (`Eject Button` / `Red Card`) — Champions Sheer Force does NOT suppress AfterMoveSecondary!
-        // Note: triggers even on 0-damage hits (e.g. Disguise / Ice Face) as long as hit didn't hit Substitute!
-        let mut forced_pivot_side: Option<usize> = None;
-        let mut red_card_dragged = false;
+        // Shell Bell (`onAfterMoveSecondarySelf`, runs BEFORE Dragon Tail / Circle Throw drag-in;
+        // does NOT heal from Substitute damage!)
         if hit_landed
-            && !last_hit_sub
-            && mv.category != MoveCategory::Status
-            && !self.state.sides[opp].pokemon[opp_id as usize].fainted
-        {
-            let def_item = self
-                .eff_item_id(&self.state.sides[opp].pokemon[opp_id as usize])
-                .to_string();
-            if def_item == "ejectbutton" && !self.state.sides[opp].bench_alive_mon_ids().is_empty()
-            {
-                self.consume_held_item(opp, opp_id);
-                self.emit_public(PkAIEvent::RevealItem {
-                    side: pk_side(opp),
-                    slot: Slot::A,
-                    mon_id: pk_mon(opp_id),
-                    item: "ejectbutton".to_string(),
-                    state: ItemState::Consumed,
-                });
-                forced_pivot_side = Some(opp);
-            } else if def_item == "redcard"
-                && !self.state.sides[side].pokemon[mon_id as usize].fainted
-                && !self.state.sides[side].bench_alive_mon_ids().is_empty()
-            {
-                self.consume_held_item(opp, opp_id);
-                self.emit_public(PkAIEvent::RevealItem {
-                    side: pk_side(opp),
-                    slot: Slot::A,
-                    mon_id: pk_mon(opp_id),
-                    item: "redcard".to_string(),
-                    state: ItemState::Consumed,
-                });
-                red_card_dragged = true;
-            }
-        }
-
-        // Shell Bell (`onAfterMoveSecondarySelf`, runs BEFORE Dragon Tail / Circle Throw drag-in!)
-        if hit_landed
-            && total_damage > 0
+            && non_sub_damage > 0
             && !atk_sheer_suppressed
             && !red_card_dragged
             && !self.state.sides[side].pokemon[mon_id as usize].fainted
@@ -3050,7 +3177,7 @@ impl BattleEngine {
                 m.hp < m.max_hp && m.heal_block_turns == 0
             };
             if needs_heal {
-                let heal = (total_damage / 8).max(1) as u16;
+                let heal = (non_sub_damage / 8).max(1) as u16;
                 self.emit_public(PkAIEvent::RevealItem {
                     side: pk_side(side),
                     slot: Slot::A,
@@ -3140,9 +3267,9 @@ impl BattleEngine {
                 }
             }
         }
-        let (ok, sw) =
+        let (ok, sw, hit_loop_update) =
             self.execute_targeted_status(bouncer_side, target_side, mv, has_remaining_move);
-        if ok {
+        if hit_loop_update && !mv.force_switch {
             self.each_event_update_pre_faint();
             self.each_event_update();
         }

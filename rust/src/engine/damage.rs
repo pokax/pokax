@@ -144,13 +144,14 @@ impl BattleEngine {
         bypassed_protect: bool,
     ) -> (u16, bool, i8) {
         let def_mon = *self.state.sides[opp].active_mon(0).unwrap();
-        let atk_ab = if !atk_mon.is_active || atk_mon.gastro_acid {
+        let benched_future = mv.id == "futuresight" && !atk_mon.is_active;
+        let atk_ab = if benched_future || atk_mon.gastro_acid {
             ""
         } else {
             atk_mon.ability_id(&self.dex)
         };
         let atk_item: &str =
-            if atk_mon.is_active && self.state.field.magic_room == 0 && atk_ab != "klutz" {
+            if !benched_future && self.state.field.magic_room == 0 && atk_ab != "klutz" {
                 atk_mon
                     .active_item_idx()
                     .map_or("", |i| self.dex.items[i].id.as_str())
@@ -1975,8 +1976,12 @@ impl BattleEngine {
             }
         }
 
-        // King's Rock / Stench (`onModifyMovePriority: -1` — adds 10% flinch secondary unless move already has flinch)
-        if flinch_item_or_ab && !shield_dust && !covert_cloak && (sheer_force || !has_native_flinch)
+        // King's Rock / Stench (`onModifyMovePriority: -1` — adds 10% flinch secondary unless move already has flinch;
+        // on `Fling` holding `King's Rock`, `onModifyMove` adds 10% flinch BEFORE `Fling.onPrepareHit` adds 100% flinch!)
+        if flinch_item_or_ab
+            && !shield_dust
+            && !covert_cloak
+            && (sheer_force || !has_native_flinch || mv.id == "fling")
         {
             let mut chance = 10u32;
             if serene_grace {
@@ -2015,6 +2020,9 @@ impl BattleEngine {
                 source,
                 "strugglerecoil"
                     | "selfdestruct"
+                    | "memento"
+                    | "healingwish"
+                    | "lunardance"
                     | "finalgambit"
                     | "destinybond"
                     | "perishsong"
@@ -2050,7 +2058,17 @@ impl BattleEngine {
             }
             let actual = dmg.min(mon.hp);
             mon.hp -= actual;
-            if actual > 0 {
+            if actual > 0
+                && !matches!(
+                    source,
+                    "strugglerecoil"
+                        | "bellydrum"
+                        | "clangoroussoul"
+                        | "curse_self"
+                        | "filletaway"
+                        | "shedtail"
+                )
+            {
                 mon.hurt_this_turn = true;
             }
             let died = mon.hp == 0;
@@ -2078,6 +2096,16 @@ impl BattleEngine {
             effectiveness,
         });
         if died {
+            if source != "move" {
+                let died_cloud_nine = matches!(
+                    self.eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize]),
+                    "cloudnine" | "airlock"
+                );
+                if died_cloud_nine {
+                    // Exact Showdown `abilities.js:553`: `Cloud Nine` / `Air Lock` `onEnd` fires on faint!
+                    self.each_event_update_pre_faint();
+                }
+            }
             self.state.last_fainted_side = Some(side as u8);
             self.state.sides[side].total_fainted =
                 self.state.sides[side].total_fainted.saturating_add(1);
@@ -2173,12 +2201,9 @@ impl BattleEngine {
         {
             return false;
         }
-        // Safeguard blocks foe-inflicted statuses (not self orbs, not Yawn expiration, bypassed by Infiltrator)
+        // Safeguard blocks foe-inflicted statuses (including Toxic Spikes; not self orbs, not Yawn expiration, bypassed by Infiltrator)
         if self.state.sides[side].safeguard > 0
-            && !matches!(
-                source,
-                "flameorb" | "toxicorb" | "rest" | "yawn" | "toxicspikes"
-            )
+            && !matches!(source, "flameorb" | "toxicorb" | "rest" | "yawn")
         {
             let opp_infiltrator = self.state.sides[1 - side]
                 .active_mon(0)

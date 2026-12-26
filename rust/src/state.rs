@@ -771,6 +771,7 @@ pub struct FieldState {
     pub gravity: u8,
     pub magic_room: u8,
     pub wonder_room: u8,
+    pub wonder_room_seen_move: bool,
     pub fairy_lock: u8,
     pub last_battle_move_idx: Option<usize>,
     pub turn: u16,

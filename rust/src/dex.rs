@@ -1694,10 +1694,18 @@ impl Dex {
         self.mega_by_idx.get(&(species_idx, item_idx)).copied()
     }
 
-    /// Zero-allocation check whether `item_idx` is a Mega Stone belonging to `base_species_idx`.
+    /// Zero-allocation check whether `item_idx` is a Mega Stone belonging to `base_species_idx`
+    /// (matching either the pre-Mega form or the post-Mega target species, e.g. `Floette-Mega` + `Floettite`).
     #[inline]
     pub fn is_own_mega_stone(&self, base_species_idx: usize, item_idx: usize) -> bool {
         if self.mega_by_idx.contains_key(&(base_species_idx, item_idx)) {
+            return true;
+        }
+        if self
+            .mega_by_idx
+            .iter()
+            .any(|(&(_, it), &target)| it == item_idx && target == base_species_idx)
+        {
             return true;
         }
         let base_sp = &self.species[base_species_idx].base_species;

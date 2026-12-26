@@ -13,46 +13,52 @@ impl BattleEngine {
         // Exact Showdown `battle.js:338`: `fieldEvent('Residual')` collects & `speedSort`s ALL
         // default-order (`order=undefined`) residual volatile handlers (`protect`/`endure`, `stall`,
         // `gem`, `flinch`, `chillyreception`) BEFORE any residual damage can faint a Pokémon!
-        let mut res_volatiles: Vec<(i32, u8)> = Vec::new();
+        let mut res_volatiles: Vec<(i32, u8, usize)> = Vec::new();
         for side in 0..2 {
             let spe = self.cached_speed[side];
             if let Some(mon) = self.state.sides[side].active_mon(0) {
                 if !mon.fainted {
                     if mon.protected || mon.enduring {
-                        res_volatiles.push((spe, 0)); // protect/endure duration=1
+                        res_volatiles.push((spe, 0, side)); // protect/endure duration=1
                     }
                     if mon.stall_turns > 0 {
-                        res_volatiles.push((spe, 1)); // stall duration=2
+                        res_volatiles.push((spe, 1, side)); // stall duration=2
                     }
                     if mon.gem_volatile {
-                        res_volatiles.push((spe, 2)); // gem duration=1
+                        res_volatiles.push((spe, 2, side)); // gem duration=1
                     }
                     if mon.flinched {
-                        res_volatiles.push((spe, 3)); // flinch duration=1
+                        res_volatiles.push((spe, 3, side)); // flinch duration=1
                     }
                     if mon.chilly_reception_vol {
-                        res_volatiles.push((spe, 4)); // chillyreception duration=1
+                        res_volatiles.push((spe, 4, side)); // chillyreception duration=1
                     }
                     if mon.locked_move_turns > 0 {
-                        res_volatiles.push((spe, 5)); // lockedmove onResidual (order=undefined)
+                        res_volatiles.push((spe, 5, side)); // lockedmove onResidual (order=undefined)
                     }
                     if mon.must_recharge {
-                        res_volatiles.push((spe, 6)); // mustrecharge duration=2 (order=undefined)
+                        res_volatiles.push((spe, 6, side)); // mustrecharge duration=2 (order=undefined)
                     }
                     if mon.two_turn_turns > 0 {
-                        res_volatiles.push((spe, 7)); // twoturnmove duration=2 (stays through turn 2 residual!)
+                        res_volatiles.push((spe, 7, side)); // twoturnmove duration=2 (stays through turn 2 residual!)
                     }
                     if mon.semi_invuln != crate::state::SemiInvuln::None {
-                        res_volatiles.push((spe, 8)); // fly/bounce/dig/dive/phantomforce duration=2
+                        res_volatiles.push((spe, 8, side)); // fly/bounce/dig/dive/phantomforce duration=2
                     }
                     if mon.focus_punch_state > 0 {
-                        res_volatiles.push((spe, 9)); // focuspunch duration=1
+                        res_volatiles.push((spe, 9, side)); // focuspunch duration=1
                     }
                     if mon.beak_blast_charging {
-                        res_volatiles.push((spe, 10)); // beakblast duration=1 (if not removed in onAfterMove)
+                        res_volatiles.push((spe, 10, side)); // beakblast duration=1 (if not removed in onAfterMove)
                     }
                     if mon.counter_kind > 0 {
-                        res_volatiles.push((spe, 11)); // counter/mirrorcoat duration=1
+                        res_volatiles.push((spe, 11, side)); // counter/mirrorcoat duration=1
+                    }
+                    if mon.ally_switch_turns > 0 {
+                        res_volatiles.push((spe, 12, side)); // allyswitch duration=2 (order=undefined)
+                    }
+                    if mon.lock_on_turns > 0 {
+                        res_volatiles.push((spe, 13, side)); // lockon duration=2 (order=undefined)
                     }
                 }
             }
@@ -263,23 +269,17 @@ impl BattleEngine {
             }
         }
 
-        // 2.6 Grassy Terrain heal (onResidualOrder: 5 subOrder: 2 — does NOT heal semi-invulnerable Pokémon!)
+        // 2.6 Grassy Terrain heal (onResidualOrder: 5 subOrder: 2 — `fieldEvent('Residual')`
+        // registers handlers for BOTH occupied active slots before skipping ungrounded/fainted/semi-invuln!)
         if self.state.field.terrain == Terrain::Grassy {
-            let mut gt_sides = Vec::with_capacity(2);
-            for side in 0..2 {
-                if let Some(mon) = self.state.sides[side].active_mon(0) {
-                    if !mon.fainted
-                        && self.is_grounded(mon)
-                        && mon.semi_invuln == crate::state::SemiInvuln::None
-                    {
-                        gt_sides.push(side);
-                    }
-                }
-            }
-            let ordered_gt = if gt_sides.len() == 2 {
+            let ordered_gt: Vec<usize> = if self.state.sides[0].active[0].is_some()
+                && self.state.sides[1].active[0].is_some()
+            {
                 self.speed_ordered_sides().to_vec()
             } else {
-                gt_sides
+                (0..2)
+                    .filter(|&s| self.state.sides[s].active[0].is_some())
+                    .collect()
             };
             for side in ordered_gt {
                 if let Some(mon) = self.state.sides[side].active_mon(0) {
@@ -753,7 +753,7 @@ impl BattleEngine {
                     self.state.sides[side].pokemon[mon_id as usize].octolock = false;
                 }
             }
-            // Syrup Bomb (order 14, duration 4: -1 Spe while foe active)
+            // Syrup Bomb (order 14, duration 4: decrements duration first; drops -1 Spe for 3 turns, ends on 4th)
             if self.state.sides[side].pokemon[mon_id as usize].syrup_bomb_turns > 0 {
                 let foe_active = self.state.sides[1 - side]
                     .active_mon(0)
@@ -761,9 +761,14 @@ impl BattleEngine {
                 if !foe_active {
                     self.state.sides[side].pokemon[mon_id as usize].syrup_bomb_turns = 0;
                 } else {
-                    self.apply_stat_boost(side, 4, -1, true);
-                    let m = &mut self.state.sides[side].pokemon[mon_id as usize];
-                    m.syrup_bomb_turns = m.syrup_bomb_turns.saturating_sub(1);
+                    let rem = {
+                        let m = &mut self.state.sides[side].pokemon[mon_id as usize];
+                        m.syrup_bomb_turns = m.syrup_bomb_turns.saturating_sub(1);
+                        m.syrup_bomb_turns
+                    };
+                    if rem > 0 {
+                        self.apply_stat_boost(side, 4, -1, true);
+                    }
                 }
             }
             // Magnet Rise (order 18, duration 5)
@@ -1332,6 +1337,63 @@ impl BattleEngine {
                     self.forme_change_battle(side, mon_id, "morpekohangry", false);
                 } else if cur_sp == "morpekohangry" {
                     self.forme_change_battle(side, mon_id, "morpeko", false);
+                }
+            }
+        }
+
+        // Exact Showdown `battle.js:346` + `lockedmove` residual:
+        // `duration--` -> `onEnd` runs BEFORE `onResidual`:
+        // - If `!moved_this_turn` (`cant` prevented move, so `duration` was 1 -> 0): `onEnd` runs
+        //   (and `onResidual` is skipped), triggering fatigue confusion iff `trueDuration <= 1` (`locked_move_turns == 1`).
+        // - If `moved_this_turn` (`duration` was 2 -> 1): `onResidual` runs and deletes `lockedmove` if `status == Slp`.
+        let locked_sides: Vec<usize> = res_volatiles
+            .iter()
+            .filter_map(|&(_, kind, s)| if kind == 5 { Some(s) } else { None })
+            .collect();
+        for side in locked_sides {
+            if let Some(mon_id) = self.state.sides[side].active[0] {
+                let trigger_fatigue = {
+                    let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
+                    if mon.fainted || mon.locked_move_turns == 0 {
+                        false
+                    } else if !mon.moved_this_turn {
+                        let confuse = mon.locked_move_turns == 1;
+                        mon.locked_move_turns = 0;
+                        mon.locked_move_slot = None;
+                        confuse
+                    } else if mon.status == Status::Slp {
+                        mon.locked_move_turns = 0;
+                        mon.locked_move_slot = None;
+                        false
+                    } else {
+                        false
+                    }
+                };
+                if trigger_fatigue {
+                    let confuse_ok = {
+                        let m = &self.state.sides[side].pokemon[mon_id as usize];
+                        let misty_blocked =
+                            self.state.field.terrain == Terrain::Misty && self.is_grounded(m);
+                        !m.fainted
+                            && self.eff_ability_id(m) != "owntempo"
+                            && !misty_blocked
+                            && m.confusion_turns == 0
+                    };
+                    if confuse_ok {
+                        self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
+                            self.rng.random_range(2, 6) as u8;
+                        self.emit_public(PkAIEvent::Volatile {
+                            side: pk_side(side),
+                            slot: Slot::A,
+                            mon_id: pk_mon(mon_id),
+                            volatile: "confusion".to_string(),
+                            active: true,
+                            detail: None,
+                            duration: None,
+                            sub_hp: None,
+                        });
+                        self.check_confusion_berries(side);
+                    }
                 }
             }
         }

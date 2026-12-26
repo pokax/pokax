@@ -823,6 +823,7 @@ impl BattleEngine {
         } else if mv.pseudo_weather.as_deref() == Some("wonderroom") {
             let active = self.state.field.wonder_room == 0;
             self.state.field.wonder_room = if active { 5 } else { 0 };
+            self.state.field.wonder_room_seen_move = false;
             self.emit_public(PkAIEvent::FieldEffect {
                 effect: "wonderroom".to_string(),
                 active,
@@ -969,18 +970,19 @@ impl BattleEngine {
         opp: usize,
         mv: &MoveData,
         has_remaining_move: bool,
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         let Some(opp_id) = self.state.sides[opp].active[0] else {
-            return (false, false);
+            return (false, false, false);
         };
         let Some(atk_id) = self.state.sides[side].active[0] else {
-            return (false, false);
+            return (false, false, false);
         };
-        // Good as Gold blocks status moves
+        // Good as Gold blocks status moves (`hitStepTryHitEvent`, before `hitStepMoveHitLoop`)
         if self.state.sides[opp].pokemon[opp_id as usize].ability_id(&self.dex) == "goodasgold" {
-            return (false, false);
+            return (false, false, false);
         }
-        // Substitute blocks targeted status moves unless `bypass_sub` / `sound` / `Infiltrator` / `Stalwart`
+        // Substitute blocks targeted status moves via `onTryPrimaryHit` returning `null` (`!== false`),
+        // so Showdown's `hitStepMoveHitLoop` still runs the 2 inner `eachEvent('Update')` calls.
         let atk_ab = self.state.sides[side].pokemon[atk_id as usize].ability_id(&self.dex);
         let sub_blocked = self.state.sides[opp].pokemon[opp_id as usize].substitute_hp > 0
             && !mv.bypass_sub
@@ -988,8 +990,25 @@ impl BattleEngine {
             && !matches!(atk_ab, "infiltrator" | "stalwart")
             && mv.id != "psychup";
         if sub_blocked {
-            return (false, false);
+            return (false, false, true);
         }
+        let (ok, sw) =
+            self.execute_targeted_status_inner(side, opp, atk_id, opp_id, mv, has_remaining_move);
+        // `Heal Pulse` on full HP / Heal Block returns `NOT_FAIL` (`"" !== false`).
+        let hit_loop_update = ok || mv.id == "healpulse";
+        (ok, sw, hit_loop_update)
+    }
+
+    fn execute_targeted_status_inner(
+        &mut self,
+        side: usize,
+        opp: usize,
+        atk_id: u8,
+        opp_id: u8,
+        mv: &MoveData,
+        has_remaining_move: bool,
+    ) -> (bool, bool) {
+        let atk_ab = self.state.sides[side].pokemon[atk_id as usize].ability_id(&self.dex);
         match mv.id.as_str() {
             "defog" => {
                 let mut success = false;
@@ -1468,6 +1487,26 @@ impl BattleEngine {
                     duration: None,
                     sub_hp: None,
                 });
+                // Exact Showdown `encore.onStart`: `queue.changeAction` calls `resolveAction`,
+                // re-rolling `onFractionalPriority` (`Quick Draw` / `Quick Claw`) when foe still has a queued move!
+                if has_remaining_move {
+                    let (opp_ab, opp_item) = {
+                        let o = &self.state.sides[opp].pokemon[opp_id as usize];
+                        (
+                            self.eff_ability_id(o).to_string(),
+                            self.eff_item_id(o).to_string(),
+                        )
+                    };
+                    let encored_is_status =
+                        self.dex.moves[last_idx].category == crate::dex::MoveCategory::Status;
+                    let mut proc_qd = false;
+                    if opp_ab == "quickdraw" && !encored_is_status {
+                        proc_qd = self.rng.chance(3, 10);
+                    }
+                    if !proc_qd && opp_item == "quickclaw" {
+                        let _ = self.rng.chance(1, 5);
+                    }
+                }
                 return (true, false);
             }
             "disable" => {
@@ -1580,7 +1619,8 @@ impl BattleEngine {
                     self.item_is_removable(om) && self.eff_ability_id(om) != "stickyhold"
                 };
                 if !can_rem {
-                    return (false, false);
+                    // Showdown `corrosivegas.onHit` prints `-fail` and returns `undefined` (`didSomething = true`).
+                    return (true, false);
                 }
                 let removed = self.state.sides[opp].pokemon[opp_id as usize]
                     .item_id(&self.dex)
@@ -1622,6 +1662,7 @@ impl BattleEngine {
                     return (false, false);
                 };
                 self.state.sides[side].pokemon[atk_id as usize].ability_idx = Some(ab_idx);
+                self.state.sides[side].pokemon[atk_id as usize].protean_used = false;
                 self.trigger_switch_in_ability(side);
                 return (true, false);
             }
@@ -1648,6 +1689,7 @@ impl BattleEngine {
                     return (false, false);
                 };
                 self.state.sides[opp].pokemon[opp_id as usize].ability_idx = Some(ab_idx);
+                self.state.sides[opp].pokemon[opp_id as usize].protean_used = false;
                 self.trigger_switch_in_ability(opp);
                 return (true, false);
             }

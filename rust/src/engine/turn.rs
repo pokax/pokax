@@ -166,7 +166,7 @@ impl BattleEngine {
             } else {
                 "switch"
             };
-            self.switch_in_mon(side, to_mon, reason, true);
+            self.switch_in_mon(side, to_mon, reason, false);
             switched_sides.push(side);
         }
 
@@ -181,14 +181,17 @@ impl BattleEngine {
                 skip_trace[s] = true;
             }
             self.each_event_update_skip_trace(skip_trace);
-            // `BattleActions.runSwitch` (`speedSort(getAllActive(true))` + `fieldEvent('SwitchIn')`)
+            // `BattleActions.runSwitch` (`speedSort(getAllActive(true))` + `fieldEvent('SwitchIn')`:
+            // Healing Wish -> Entry Hazards -> Switch-in Abilities!)
             self.trigger_simultaneous_switch_in_abilities(&switched_sides);
             for &s in &switched_sides {
                 self.check_switch_in_items(s);
             }
             self.flush_reactive_herbs();
-            // End of `runSwitch` action (`battle.js:2399`)
-            self.each_event_update();
+            if self.check_winner().is_none() {
+                // End of `runSwitch` action (`battle.js:2399`) — skipped if hazards ended the battle!
+                self.each_event_update();
+            }
         }
 
         // If we paused mid-turn for a pivot (`U-turn`/`Volt Switch`/`Flip Turn`/`Parting Shot`),
@@ -430,11 +433,38 @@ impl BattleEngine {
                 }
                 PkAIAction::Struggle { .. } => {
                     let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
+                    let mut frac_prio = 0i8;
+                    let (ab_id, item_id) = self.state.sides[side]
+                        .active_mon(0)
+                        .map(|p| {
+                            (
+                                self.eff_ability_id(p).to_string(),
+                                self.eff_item_id(p).to_string(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    if ab_id == "quickdraw" && self.rng.chance(3, 10) {
+                        frac_prio = 1;
+                    } else if ab_id == "stall" {
+                        frac_prio = -1;
+                    }
+                    if frac_prio <= 0 && item_id == "quickclaw" && self.rng.chance(1, 5) {
+                        frac_prio = 1;
+                        if let Some(mid) = self.state.sides[side].active[0] {
+                            self.emit_public(PkAIEvent::RevealItem {
+                                side: pk_side(side),
+                                slot: Slot::A,
+                                mon_id: pk_mon(mid),
+                                item: "quickclaw".to_string(),
+                                state: ItemState::Held,
+                            });
+                        }
+                    }
                     queue.push(QueuedAction {
                         side,
                         order: 200,
                         priority: 0,
-                        fractional_priority: 0,
+                        fractional_priority: frac_prio,
                         speed,
                         kind: QueuedKind::Move {
                             mon_id: queued_mid,
@@ -536,16 +566,19 @@ impl BattleEngine {
                 QueuedKind::Switch { to_mon } => {
                     self.each_event_update(); // `runPursuitActivation` `eachEvent('Update')` before switch-out
                     self.trigger_switch_out_abilities(item.side);
-                    self.switch_in_mon(item.side, to_mon, "switch", true);
+                    self.switch_in_mon(item.side, to_mon, "switch", false);
                     let mut skip_trace = [false; 2];
                     skip_trace[item.side] = true;
                     self.each_event_update_skip_trace(skip_trace); // end of `switch` action (before `runSwitch` Trace!)
                     self.each_event_update_pre_faint(); // `runSwitch` speedSort(getAllActive(true))
                     self.check_healing_wish(item.side);
+                    self.apply_entry_hazards(item.side);
                     self.trigger_switch_in_ability(item.side);
                     self.check_switch_in_items(item.side);
                     self.flush_reactive_herbs();
-                    self.each_event_update(); // end of `runSwitch` action
+                    if self.check_winner().is_none() {
+                        self.each_event_update(); // end of `runSwitch` action
+                    }
                     if matches!(
                         queue.get(idx).map(|q| &q.kind),
                         Some(QueuedKind::Move { .. })
@@ -574,6 +607,10 @@ impl BattleEngine {
                     target_species_idx,
                 } => {
                     self.perform_mega_evolution(item.side, mon_id, target_species_idx);
+                    // Exact Showdown `formeChange -> setSpecies`: sets raw `pokemon.speed = stats[5]`
+                    // (without boosts/Scarf) until `updateSpeed()` runs before `BattleQueue.sort`!
+                    self.cached_speed[item.side] =
+                        self.state.sides[item.side].pokemon[mon_id as usize].stats[5] as i32;
                     self.flush_reactive_herbs();
                     self.each_event_update(); // end of `megaEvo` action
                                               // Recompute speeds AND priorities of remaining actions (Gen 8+/Champions uses post-Mega speed & ability priority!)
@@ -732,7 +769,9 @@ impl BattleEngine {
                         // (`skipPursuit = true`) and Revival Blessing!
                         let skip_pursuit = self.state.sides.iter().any(|s| {
                             s.pending_force_switch
-                                && (s.pending_baton_pass || s.revival_blessing_pending)
+                                && (s.pending_baton_pass
+                                    || s.pending_shed_tail_sub > 0
+                                    || s.revival_blessing_pending)
                         });
                         if !skip_pursuit {
                             self.each_event_update();
@@ -783,8 +822,16 @@ impl BattleEngine {
         }
 
         // Residual phase
+        let res_hp_before = [
+            self.state.sides[0].active_mon(0).map_or(0, |m| m.hp),
+            self.state.sides[1].active_mon(0).map_or(0, |m| m.hp),
+        ];
         self.queue_has_more = false;
         self.run_residual_phase();
+        // Exact Showdown `battle.js:2401`: run `EmergencyExit` for any active mon damaged during residual!
+        for (s, &orig_hp) in res_hp_before.iter().enumerate() {
+            self.check_emergency_exit(s, orig_hp);
+        }
 
         if self.check_terminal_or_force_switch() {
             self.emit_requests();
@@ -1193,8 +1240,10 @@ impl BattleEngine {
         }
         let chosen = self.rng.sample(&candidates);
         self.trigger_switch_out_abilities(side);
-        self.switch_in_mon(side, chosen, "drag", true);
+        self.switch_in_mon(side, chosen, "drag", false);
         self.each_event_update_pre_faint(); // `runSwitch` speedSort
+        self.check_healing_wish(side);
+        self.apply_entry_hazards(side);
         self.trigger_switch_in_ability(side);
         self.check_switch_in_items(side);
     }

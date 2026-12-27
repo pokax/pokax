@@ -36,8 +36,10 @@ fn type_from_pkai(t: PokeType) -> TypeId {
     }
 }
 
-pub const EVENT_HISTORY_LEN: usize = 32;
-pub const EVENT_FEAT_DIM: usize = 10;
+pub const EVENT_HISTORY_LEN: usize = 64;
+pub const EVENT_ID_DIM: usize = 4; // [event_type, rel_side, mon_slot, move_id]
+pub const EVENT_FEAT_DIM: usize = 8; // [event_turn/50, turn_age/10, hp_frac, hp_delta, status/6, effectiveness/2, flag_a, flag_b]
+pub const EVENT_TYPE_VOCAB: usize = 9; // 0=pad, 1=Turn, 2=Switch, 3=Mega, 4=Tera, 5=Move, 6=Damage, 7=Status, 8=Faint
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TrackedMove {
@@ -91,6 +93,10 @@ pub struct TrackedMon {
     pub focus_energy: bool,
     pub glaive_rush: bool,
     pub destiny_bond: bool,
+    pub switched_in_turn: u16,
+    pub active_move_actions: u8,
+    pub last_move_idx: Option<usize>,
+    pub consecutive_same_move: u8,
 }
 
 impl Default for TrackedMon {
@@ -138,6 +144,10 @@ impl Default for TrackedMon {
             focus_energy: false,
             glaive_rush: false,
             destiny_bond: false,
+            switched_in_turn: 0,
+            active_move_actions: 0,
+            last_move_idx: None,
+            consecutive_same_move: 0,
         }
     }
 }
@@ -204,6 +214,10 @@ impl TrackedMon {
         self.focus_energy = false;
         self.glaive_rush = false;
         self.destiny_bond = false;
+        self.switched_in_turn = 0;
+        self.active_move_actions = 0;
+        self.last_move_idx = None;
+        self.consecutive_same_move = 0;
     }
 
     pub fn record_move_used(&mut self, move_id: &str, pp_cost: u8, dex: &Dex) {
@@ -298,9 +312,10 @@ pub struct Tracker {
     pub preview_mask: [bool; PREVIEW_ACTION_DIM],
     pub battle_mask: [bool; BATTLE_ACTION_DIM],
     pub winner: Option<u8>,
-    /// Fixed ring buffer of tokenized recent PkAI events for Transformer / sequence models.
-    pub event_history: [[f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
-    pub event_cursor: usize,
+    /// Newest-first structured event ring buffer (`[0]` is always the most recent event).
+    pub event_ids: [[i32; EVENT_ID_DIM]; EVENT_HISTORY_LEN],
+    pub event_feats: [[f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
+    pub event_turns: [u16; EVENT_HISTORY_LEN],
 }
 
 impl Tracker {
@@ -331,8 +346,9 @@ impl Tracker {
             preview_mask: [false; PREVIEW_ACTION_DIM],
             battle_mask: [false; BATTLE_ACTION_DIM],
             winner: None,
-            event_history: [[0.0; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
-            event_cursor: 0,
+            event_ids: [[0; EVENT_ID_DIM]; EVENT_HISTORY_LEN],
+            event_feats: [[0.0; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
+            event_turns: [0; EVENT_HISTORY_LEN],
         };
         for side in &mut t.sides {
             for (m, mon) in side.mons.iter_mut().enumerate() {
@@ -364,14 +380,13 @@ impl Tracker {
         }
     }
 
-    fn push_event_token(&mut self, token: [f32; EVENT_FEAT_DIM]) {
-        if self.event_cursor < EVENT_HISTORY_LEN {
-            self.event_history[self.event_cursor] = token;
-            self.event_cursor += 1;
-        } else {
-            self.event_history.rotate_left(1);
-            self.event_history[EVENT_HISTORY_LEN - 1] = token;
-        }
+    fn push_event(&mut self, ids: [i32; EVENT_ID_DIM], feats: [f32; EVENT_FEAT_DIM]) {
+        self.event_ids.rotate_right(1);
+        self.event_ids[0] = ids;
+        self.event_feats.rotate_right(1);
+        self.event_feats[0] = feats;
+        self.event_turns.rotate_right(1);
+        self.event_turns[0] = self.turn;
     }
 
     fn populate_preview_side(side: &mut TrackedSide, list: &[PreviewMon], dex: &Dex, is_own: bool) {
@@ -741,18 +756,10 @@ impl Tracker {
                         }
                     }
                 }
-                self.push_event_token([
-                    1.0,
-                    0.0,
-                    *turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [1, 0, 0, 0],
+                    [*turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                );
             }
             PkAIEvent::Switch {
                 side,
@@ -789,6 +796,10 @@ impl Tracker {
                     mon.is_active = true;
                     mon.brought = true;
                     mon.revealed = true;
+                    mon.switched_in_turn = self.turn;
+                    mon.active_move_actions = 0;
+                    mon.last_move_idx = None;
+                    mon.consecutive_same_move = 0;
                     // For own-side Illusion switch (`disguised_as.is_some()`), `species` carries the
                     // public disguise species; preserve the true species already known from TeamPreview.
                     if disguised_as.is_none() {
@@ -804,18 +815,19 @@ impl Tracker {
                     mon.status = Self::from_major_status(*status);
                     (mon.hp_frac(), mon.status as u8 as f32 / 6.0)
                 };
-                self.push_event_token([
-                    2.0,
-                    rs as f32,
-                    mid_u8 as f32 / 5.0,
-                    hp_f,
-                    st_f,
-                    self.turn as f32 / 50.0,
-                    sl as f32,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [2, (rs + 1) as i32, (mid_u8 + 1) as i32, 0],
+                    [
+                        self.turn as f32 / 50.0,
+                        0.0,
+                        hp_f,
+                        0.0,
+                        st_f,
+                        0.0,
+                        0.0,
+                        sl as f32,
+                    ],
+                );
             }
             PkAIEvent::Replace {
                 side,
@@ -829,9 +841,20 @@ impl Tracker {
                 let rs = self.rel_side(*side);
                 let sl = slot.as_usize();
                 let mid_u8 = true_mon_id.as_u8();
+                let mut transferred = (self.turn, 0u8, None, 0u8);
                 if let Some(fake_id) = self.sides[rs].active_mon_ids[sl] {
                     if fake_id != mid_u8 {
                         let fake = &mut self.sides[rs].mons[fake_id as usize];
+                        transferred = (
+                            fake.switched_in_turn,
+                            fake.active_move_actions,
+                            fake.last_move_idx,
+                            fake.consecutive_same_move,
+                        );
+                        fake.switched_in_turn = 0;
+                        fake.active_move_actions = 0;
+                        fake.last_move_idx = None;
+                        fake.consecutive_same_move = 0;
                         fake.is_active = false;
                         if let Some((snap_id, snap_n, snap_d, snap_st)) =
                             self.sides[rs].pre_switch_snapshot[sl].take()
@@ -849,6 +872,10 @@ impl Tracker {
                 mon.is_active = true;
                 mon.brought = true;
                 mon.revealed = true;
+                mon.switched_in_turn = transferred.0;
+                mon.active_move_actions = transferred.1;
+                mon.last_move_idx = transferred.2;
+                mon.consecutive_same_move = transferred.3;
                 mon.species_idx = dex.species_idx(species);
                 mon.hp_num = *hp_num;
                 mon.hp_den = *hp_den;
@@ -886,18 +913,10 @@ impl Tracker {
                         mon.base_ability_idx = mon.ability_idx;
                     }
                 }
-                self.push_event_token([
-                    3.0,
-                    rs as f32,
-                    mon_id.as_u8() as f32 / 5.0,
-                    1.0,
-                    0.0,
-                    self.turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [3, (rs + 1) as i32, (mon_id.as_u8() + 1) as i32, 0],
+                    [self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                );
             }
             PkAIEvent::Terastallize {
                 side,
@@ -910,18 +929,10 @@ impl Tracker {
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.terastallized = true;
                 mon.tera_type = Some(type_from_pkai(*tera_type));
-                self.push_event_token([
-                    3.5,
-                    rs as f32,
-                    mon_id.as_u8() as f32 / 5.0,
-                    1.0,
-                    0.0,
-                    self.turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [4, (rs + 1) as i32, (mon_id.as_u8() + 1) as i32, 0],
+                    [self.turn as f32 / 50.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                );
             }
             PkAIEvent::Dynamax { .. } => {}
             PkAIEvent::FormeChange {
@@ -1016,45 +1027,55 @@ impl Tracker {
                         )
                     });
                 let pp_cost = if pressure_applies { 2 } else { 1 };
+                let cur_midx = dex.move_idx(move_id);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.glaive_rush = false;
                 if move_id != "destinybond" {
                     mon.destiny_bond = false;
                 }
+                if mon.is_active && !mon.fainted {
+                    mon.active_move_actions = mon.active_move_actions.saturating_add(1);
+                    if cur_midx.is_some() && mon.last_move_idx == cur_midx {
+                        mon.consecutive_same_move = mon.consecutive_same_move.saturating_add(1);
+                    } else {
+                        mon.consecutive_same_move = u8::from(cur_midx.is_some());
+                    }
+                    mon.last_move_idx = cur_midx;
+                }
                 mon.record_move_used(move_id, pp_cost, dex);
-                if matches!(
-                    move_id.as_str(),
-                    "protect"
-                        | "detect"
-                        | "spikyshield"
-                        | "kingsshield"
-                        | "banefulbunker"
-                        | "endure"
-                ) {
-                    if !failed {
-                        mon.protect_counter = mon.protect_counter.saturating_add(1);
+                if mon.is_active && !mon.fainted {
+                    if matches!(
+                        move_id.as_str(),
+                        "protect"
+                            | "detect"
+                            | "spikyshield"
+                            | "kingsshield"
+                            | "banefulbunker"
+                            | "endure"
+                    ) {
+                        if !failed {
+                            mon.protect_counter = mon.protect_counter.saturating_add(1);
+                        } else {
+                            mon.protect_counter = 0;
+                        }
                     } else {
                         mon.protect_counter = 0;
                     }
-                } else {
-                    mon.protect_counter = 0;
                 }
-                let midx = dex
-                    .move_idx(move_id)
-                    .map(|i| dex.moves[i].idx as f32 / 600.0)
-                    .unwrap_or(0.0);
-                self.push_event_token([
-                    4.0,
-                    rs as f32,
-                    mon_id.as_u8() as f32 / 5.0,
-                    midx,
-                    if *spread { 1.0 } else { 0.0 },
-                    if *failed { 1.0 } else { 0.0 },
-                    self.turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                let mv_id = cur_midx.map(|i| dex.moves[i].idx as i32).unwrap_or(0);
+                self.push_event(
+                    [5, (rs + 1) as i32, (mon_id.as_u8() + 1) as i32, mv_id],
+                    [
+                        self.turn as f32 / 50.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        if *failed { 1.0 } else { 0.0 },
+                        if *spread { 1.0 } else { 0.0 },
+                    ],
+                );
             }
             PkAIEvent::Damage {
                 side,
@@ -1074,18 +1095,19 @@ impl Tracker {
                     let cur = mon.hp_frac();
                     ((prev - cur).max(0.0), cur)
                 };
-                self.push_event_token([
-                    5.0,
-                    rs as f32,
-                    mon_id.as_u8() as f32 / 5.0,
-                    delta,
-                    cur_hp_f,
-                    if *crit { 1.0 } else { 0.0 },
-                    *effectiveness as f32 / 2.0,
-                    self.turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [6, (rs + 1) as i32, (mon_id.as_u8() + 1) as i32, 0],
+                    [
+                        self.turn as f32 / 50.0,
+                        0.0,
+                        cur_hp_f,
+                        delta,
+                        0.0,
+                        *effectiveness as f32 / 2.0,
+                        if *crit { 1.0 } else { 0.0 },
+                        0.0,
+                    ],
+                );
             }
             PkAIEvent::Heal {
                 side,
@@ -1112,18 +1134,10 @@ impl Tracker {
                     mon.status_turns = 0;
                     mon.status as u8 as f32 / 6.0
                 };
-                self.push_event_token([
-                    6.0,
-                    rs as f32,
-                    mon_id.as_u8() as f32 / 5.0,
-                    st_f,
-                    self.turn as f32 / 50.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [7, (rs + 1) as i32, (mon_id.as_u8() + 1) as i32, 0],
+                    [self.turn as f32 / 50.0, 0.0, 0.0, 0.0, st_f, 0.0, 0.0, 0.0],
+                );
             }
             PkAIEvent::CureStatus { side, mon_id, .. } => {
                 let rs = self.rel_side(*side);
@@ -1141,6 +1155,9 @@ impl Tracker {
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.glaive_rush = false;
                 mon.destiny_bond = false;
+                if mon.is_active && !mon.fainted {
+                    mon.active_move_actions = mon.active_move_actions.saturating_add(1);
+                }
                 if reason == "slp" || reason == "frz" {
                     mon.status_turns = mon.status_turns.saturating_add(1);
                 }
@@ -1324,18 +1341,19 @@ impl Tracker {
                 if let Some(opp_mid) = self.sides[opp_rs].active_mon_ids[0] {
                     self.sides[opp_rs].mons[opp_mid as usize].partially_trapped = false;
                 }
-                self.push_event_token([
-                    7.0,
-                    rs as f32,
-                    mid_u8 as f32 / 5.0,
-                    self.turn as f32 / 50.0,
-                    sl as f32,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                    0.0,
-                ]);
+                self.push_event(
+                    [8, (rs + 1) as i32, (mid_u8 + 1) as i32, 0],
+                    [
+                        self.turn as f32 / 50.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        0.0,
+                        sl as f32,
+                    ],
+                );
             }
             PkAIEvent::EndBattle { winner, .. } => {
                 self.phase = Phase::Terminal;

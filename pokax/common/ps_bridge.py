@@ -126,12 +126,14 @@ def _align_deployment_mask(
     own_active = np.flatnonzero((mon_ent[0, :, 0] > 0.5) & (mon_ent[0, :, 1] > 0.5))
 
     if phase == 1 and len(opp_active) > 0 and len(own_active) > 0 and meta["shadowtag_ab_id"] > 0:
-        o_sp, o_ab, _ = [int(x) for x in mon_ids[1, int(opp_active[0])]]
+        o_row = mon_ids[1, int(opp_active[0])]
+        o_sp, o_ab = int(o_row[0]), int(o_row[1])
         opp_has_shadowtag = (o_ab == meta["shadowtag_ab_id"]) or (
             o_ab == 0 and o_sp in meta["shadowtag_species_ids"]
         )
         if opp_has_shadowtag:
-            m_sp, m_ab, m_it = [int(x) for x in mon_ids[0, int(own_active[0])]]
+            m_row = mon_ids[0, int(own_active[0])]
+            m_sp, m_ab, m_it = int(m_row[0]), int(m_row[1]), int(m_row[2])
             own_immune = (
                 m_sp in meta["ghost_species_ids"]
                 or m_ab == meta["shadowtag_ab_id"]

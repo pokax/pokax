@@ -1,36 +1,40 @@
-"""Hierarchical Entity-Transformer + GRU Battle Network & Thin 2-Layer Team Preview Network.
+"""Hierarchical Entity-Transformer + GRU Battle Network (Unified Team Preview + In-Battle).
 
 Architecture Overview:
-1. **BattleNet (`Actor` + decoupled `Asymmetric Privileged Critic`)**:
-   - **Level 1 — Intra-Mon Move Encoder**: concatenates per-slot dynamic move features (`12`),
-     static Dex move features (`48`), and zero-initialized residual `move_id` embeddings;
-     runs lightweight attention pooling over each Pokémon's 4 moves.
-   - **Level 2 — Battle Entity Transformer (Pre-LN RMSNorm + QK-Norm + SwiGLU)**:
-     processes `17` entity tokens (`6` own mons + `6` opp mons + `1` global + `4` active moves
-     fused with `move_physics`). Strictly permutation-equivariant across Pokémon slots (only
-     side embeddings, zero slot-index positional encoding).
-   - **Level 3 — Event Cross-Attention + Single-Layer GRU**:
-     the `17` entities cross-attend `event_history (32, 10)` (with recency embeddings); a single
-     GRU maintains cross-turn recurrent belief state `carry (..., d_model)` fused back into all
-     entities before action & belief readouts.
-   - **Entity Pointer Action Head (`16`)**:
-     moves `0..3` & Mega `4..7` from active move tokens, switches `8..13` directly from own 6
-     Pokémon tokens (`mon_id 0..5`), struggle `14` & noop `15` from global token.
-   - **Aux-Belief Head** (Actor opponent tokens): predicts unrevealed opponent `(ability, item,
-     moves multi-hot, speed)` supervised by `observe_privileged()`.
-   - **Asymmetric Privileged Critic**: separate Entity Transformer consuming `observe_privileged()`
-     with zero shared weights into the CTS Actor (zero hidden-info leakage).
-2. **PreviewNet (Standalone Thin 2-Layer Cross-Team Set-Transformer)**:
-   - Encodes all `12` preview Pokémon (`6` own full sets + `6` opp preview species), applies
-     2 layers of Cross-Team Set-Attention, builds all `60` canonical `(lead, unordered bench pair)`
-     lineup embeddings, and predicts both the `60x60` pairwise win-probability payoff matrix `U`
-     (for `solve_zero_sum_qre`) and direct `60`-way canonical policy logits.
+1. **Level 1 — Intra-Mon Move Encoder**: concatenates per-slot dynamic move features (`12`),
+   static Dex move features (`48`), and zero-initialized residual `move_id` embeddings;
+   runs lightweight attention pooling over each Pokémon's 4 moves.
+2. **Level 2 — Battle Entity Transformer (Pre-LN RMSNorm + QK-Norm + SwiGLU)**:
+   processes `17` entity tokens (`6` own mons + `6` opp mons + `1` global + `4` active moves
+   fused with `move_physics`). Strictly permutation-equivariant across Pokémon slots (only
+   side embeddings, zero slot-index positional encoding).
+3. **Level 3 — Structured Event Cross-Attention + Single-Layer GRU**:
+   the `17` entities cross-attend newest-first `event_ids (64, 4)` + `event_feats (64, 8)` with
+   categorical event-type/side/move embeddings, entity-token gather (preserving full Pokémon-slot
+   permutation equivariance even with non-empty event history), and true relative recency positions;
+   a single GRU maintains cross-turn recurrent belief state `carry (..., d_model)` fused back into
+   all entities before action & belief readouts.
+4. **Unified Action Heads (Team Preview `60` + In-Battle `16`)**:
+   - **Team Preview Lineup Head (`60`)**: builds canonical `(lead, unordered bench pair)` lineup
+     embeddings `[lead, 0.5*(b1+b2), max(b1,b2)]` from own 6 Pokémon tokens.
+   - **Entity Pointer Battle Head (`16`)**: moves `0..3` & Mega `4..7` from active move tokens,
+     switches `8..13` directly from own 6 Pokémon tokens (`mon_id 0..5`), struggle `14` & noop `15`
+     from global token.
+5. **Aux-Belief Head** (Actor opponent tokens): predicts unrevealed opponent `(ability, item,
+   moves multi-hot, speed)` supervised by `observe_privileged()`.
+6. **Asymmetric Privileged Critic** (`critic_history_mode` in `{"none", "gru", "actor_carry"}`):
+   separate Entity Transformer consuming `observe_privileged()` with zero shared weights into
+   the CTS Actor (zero hidden-info leakage).
+   - `"none"`: pure-state critic baseline.
+   - `"gru"`: dedicated critic GRU updated on non-terminal steps and reset on `done`.
+   - `"actor_carry"`: consumes stop-gradiented `(h_own, h_opp)` actor carries concatenated to
+     the global critic context.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
@@ -54,6 +58,7 @@ from pokax.singles_63.constants import (
     CANONICAL_60_INDICES,
     EVENT_FEAT_DIM,
     EVENT_HISTORY_LEN,
+    EVENT_TYPE_VOCAB,
     GLOBAL_DIM,
     MON_FEAT_DIM,
     MOVE_FEAT_DIM,
@@ -72,6 +77,8 @@ CANONICAL_ORDERS_JNP = jnp.asarray(
     [PREVIEW_ORDERS[int(i)] for i in CANONICAL_60_INDICES], dtype=jnp.int32
 )
 
+VALID_CRITIC_HISTORY_MODES = ("none", "gru", "actor_carry")
+
 
 def _round_ff(d_model: int, ratio: float) -> int:
     raw = int(round(d_model * ratio))
@@ -89,6 +96,7 @@ class BattleNetConfig:
     critic_d_model: int = 128
     critic_num_heads: int = 4
     critic_num_layers: int = 3
+    critic_history_mode: str = "gru"
 
 
 def _init_entity_trunk(
@@ -104,7 +112,7 @@ def _init_entity_trunk(
 ) -> Dict[str, Any]:
     """Shared structural constructor for both the CTS Actor trunk and Privileged Critic trunk."""
     d_ff = _round_ff(d_model, mlp_ratio)
-    keys = jax.random.split(key, 14 + num_layers)
+    keys = jax.random.split(key, 17 + num_layers)
     ki = 0
 
     def next_k() -> jax.Array:
@@ -120,10 +128,12 @@ def _init_entity_trunk(
         + _SPECIES_STATIC_DIM
         + _ABILITY_STATIC_DIM
         + _ITEM_STATIC_DIM
-        + 3 * d_id_embed
+        + _MOVE_STATIC_DIM
+        + 4 * d_id_embed
         + d_move
     )
     active_mv_in = d_move + MOVE_PHYSICS_DIM
+    event_in = EVENT_FEAT_DIM + 2 * d_id_embed + _MOVE_STATIC_DIM + d_id_embed
 
     return {
         # Zero-init ID residual embeddings
@@ -146,8 +156,11 @@ def _init_entity_trunk(
         "blocks": [
             init_transformer_block(next_k(), d_model, num_heads, d_ff) for _ in range(num_layers)
         ],
-        # Level 3a: Event History Cross-Attention (17 entities attending 32 events)
-        "event_proj": init_linear(next_k(), EVENT_FEAT_DIM, d_model),
+        # Level 3a: Structured Event Cross-Attention (17 entities attending 64 newest-first events)
+        "ev_type_emb": init_embedding(next_k(), EVENT_TYPE_VOCAB, d_id_embed, scale=0.02),
+        "ev_side_emb": init_embedding(next_k(), 3, d_id_embed, scale=0.02),
+        "event_proj": init_linear(next_k(), event_in, d_model),
+        "event_mon_proj": init_linear(next_k(), d_model, d_model, scale=0.5, bias=False),
         "event_pos": jax.random.normal(next_k(), (EVENT_HISTORY_LEN, d_model), dtype=jnp.float32)
         * 0.02,
         "event_xattn": init_cross_attn_block(next_k(), d_model, num_heads, d_ff),
@@ -169,13 +182,14 @@ def _encode_entities(
         `12`     : global field/turn/side-conditions token
         `13..17` : own active Pokémon's 4 moves fused with `move_physics` (`MOVE_0..3` / `MEGA_0..3`)
     """
-    mon_e = obs["pokemon_entities"]  # (..., 2, 6, 49)
-    mon_ids = obs["pokemon_ids"]  # (..., 2, 6, 3)
+    mon_e = obs["pokemon_entities"]  # (..., 2, 6, 52)
+    mon_ids = obs["pokemon_ids"]  # (..., 2, 6, 4) [species, ability, item, last_move]
     mov_e = obs["move_entities"]  # (..., 2, 6, 4, 12)
     mov_ids = obs["move_ids"]  # (..., 2, 6, 4)
     phys = obs["move_physics"]  # (..., 4, 12)
     glb = obs["global"]  # (..., 44)
-    hist = obs["event_history"]  # (..., 32, 10)
+    ev_ids = obs["event_ids"]  # (..., 64, 4) [type, rel_side, mon_slot, move_id]
+    ev_feats = obs["event_feats"]  # (..., 64, 8)
 
     lead = glb.shape[:-1]
 
@@ -196,15 +210,18 @@ def _encode_entities(
     sp_ids = mon_ids[..., 0]
     ab_ids = mon_ids[..., 1]
     it_ids = mon_ids[..., 2]
+    last_mv_ids = mon_ids[..., 3]
     mon_in = jnp.concatenate(
         [
             mon_e,
             embed(dex.species_features, sp_ids),
             embed(dex.ability_features, ab_ids),
             embed(dex.item_features, it_ids),
+            embed(dex.move_features, last_mv_ids),
             embed(p["sp_emb"], sp_ids),
             embed(p["ab_emb"], ab_ids),
             embed(p["it_emb"], it_ids),
+            embed(p["mv_emb"], last_mv_ids),
             mon_mv_pool,
         ],
         axis=-1,
@@ -217,7 +234,7 @@ def _encode_entities(
 
     # --- Active 4 Move Tokens (permutation-invariant gather via own `is_active` indicator!) ---
     own_is_active = mon_e[..., 0, :, 1]  # (..., 6)
-    active_mv_h = jnp.einsum("...m,...mkd->...kd", own_is_active, mv_h[..., 0, :, :, :])  # (..., 4, d_move)
+    active_mv_h = jnp.einsum("...m,...mkd->...kd", own_is_active, mv_h[..., 0, :, :, :])
     active_mv_tok = linear(p["active_mv_proj"], jnp.concatenate([active_mv_h, phys], axis=-1))
     active_mv_tok = active_mv_tok + p["active_mv_pos"].reshape((1,) * len(lead) + (4, -1))
 
@@ -236,10 +253,36 @@ def _encode_entities(
     for blk in p["blocks"]:
         tokens = transformer_block(blk, tokens, num_heads, token_mask=token_mask)
 
-    # --- Level 3a: Event History Cross-Attention ---
-    ev_mask = hist[..., 0] > 0.0  # (..., 32)
-    ev_tok = linear(p["event_proj"], hist) + p["event_pos"].reshape(
-        (1,) * len(lead) + (EVENT_HISTORY_LEN, -1)
+    # --- Level 3a: Permutation-Equivariant Structured Event Cross-Attention ---
+    ev_type = ev_ids[..., 0]
+    ev_side = ev_ids[..., 1]
+    ev_mon_slot = ev_ids[..., 2]
+    ev_mv = ev_ids[..., 3]
+    ev_mask = ev_type > 0  # (..., 64)
+
+    # Gather referenced Pokémon entity token directly from `tokens[..., 0:12, :]` (no raw slot index!)
+    has_mon = (ev_side > 0) & (ev_mon_slot > 0)
+    flat_mon_idx = jnp.clip((ev_side - 1) * 6 + (ev_mon_slot - 1), 0, 11)
+    safe_mon_idx = jnp.where(has_mon, flat_mon_idx, 0)
+    mon_pool = tokens[..., 0:12, :]  # (..., 12, D)
+    mon_idx_exp = jnp.broadcast_to(safe_mon_idx[..., None], (*ev_type.shape, mon_pool.shape[-1]))
+    ev_mon_ctx = jnp.take_along_axis(mon_pool, mon_idx_exp, axis=-2)
+    ev_mon_ctx = jnp.where(has_mon[..., None], ev_mon_ctx, 0.0)
+
+    ev_in = jnp.concatenate(
+        [
+            ev_feats,
+            embed(p["ev_type_emb"], ev_type),
+            embed(p["ev_side_emb"], ev_side),
+            embed(dex.move_features, ev_mv),
+            embed(p["mv_emb"], ev_mv),
+        ],
+        axis=-1,
+    )
+    ev_tok = (
+        linear(p["event_proj"], ev_in)
+        + linear(p["event_mon_proj"], ev_mon_ctx)
+        + p["event_pos"].reshape((1,) * len(lead) + (EVENT_HISTORY_LEN, -1))
     )
     tokens = cross_attn_block(p["event_xattn"], tokens, ev_tok, num_heads, kv_mask=ev_mask)
     return rmsnorm(p["out_norm"], tokens)
@@ -250,13 +293,21 @@ def init_battle_params(
     vocab: DexVocabSizes,
     config: BattleNetConfig = BattleNetConfig(),
 ) -> Dict[str, Any]:
-    """Initialize completely decoupled CTS Actor + Asymmetric Privileged Critic parameters."""
-    k_act_trunk, k_gru, k_carry_proj, k_heads, k_belief, k_crit_trunk, k_v = jax.random.split(
-        key, 7
+    """Initialize decoupled CTS Actor (unified Preview+Battle) + Asymmetric Privileged Critic."""
+    if config.critic_history_mode not in VALID_CRITIC_HISTORY_MODES:
+        raise ValueError(
+            f"critic_history_mode must be one of {VALID_CRITIC_HISTORY_MODES}, "
+            f"got {config.critic_history_mode!r}"
+        )
+
+    k_act_trunk, k_gru, k_carry_proj, k_heads, k_prev, k_belief, k_crit_trunk, k_crit_h, k_v = (
+        jax.random.split(key, 9)
     )
     kh1, kh2, kh3, kh4 = jax.random.split(k_heads, 4)
+    kp1, kp2 = jax.random.split(k_prev, 2)
     kb1, kb2, kb3, kb4 = jax.random.split(k_belief, 4)
     d = config.d_model
+    d_c = config.critic_d_model
 
     actor = {
         "trunk": _init_entity_trunk(
@@ -273,11 +324,14 @@ def init_battle_params(
         "gru": init_gru_cell(k_gru, d, d),
         "carry_proj": init_linear(k_carry_proj, d, d, scale=0.5, bias=False),
         "post_gru_norm": init_rmsnorm(d),
-        # Entity Pointer Action Heads (near-zero init for uniform initial policy)
+        # Entity Pointer Battle Action Heads (near-zero init for uniform initial policy)
         "move_head": init_linear(kh1, d, 1, scale=0.01),
         "mega_head": init_linear(kh2, d, 1, scale=0.01),
         "switch_head": init_linear(kh3, d, 1, scale=0.01),
         "special_head": init_linear(kh4, d, 2, scale=0.01),
+        # Unified Canonical-60 Team Preview Lineup Head (reuses symmetric [lead, mean, max] pooling)
+        "preview_lineup_fc": init_linear(kp1, 3 * d, d),
+        "preview_head": init_linear(kp2, d, 1, scale=0.01),
         # Aux-Belief Heads on Opponent Entity Tokens (supervised by observe_privileged)
         "belief_ability": init_linear(kb1, d, vocab.ability_vocab, scale=0.1),
         "belief_item": init_linear(kb2, d, vocab.item_vocab, scale=0.1),
@@ -285,11 +339,11 @@ def init_battle_params(
         "belief_speed": init_linear(kb4, d, 1, scale=0.1),
     }
 
-    critic = {
+    critic: Dict[str, Any] = {
         "trunk": _init_entity_trunk(
             k_crit_trunk,
             vocab,
-            d_model=config.critic_d_model,
+            d_model=d_c,
             num_heads=config.critic_num_heads,
             num_layers=config.critic_num_layers,
             d_move=config.d_move,
@@ -297,15 +351,26 @@ def init_battle_params(
             mlp_ratio=config.mlp_ratio,
         ),
         # Unbounded scalar value head (zero-init for smooth R-NaD start)
-        "value_head": init_linear(k_v, config.critic_d_model, 1, scale=0.0),
+        "value_head": init_linear(k_v, d_c, 1, scale=0.0),
     }
+    if config.critic_history_mode == "gru":
+        critic["gru"] = init_gru_cell(k_crit_h, d_c, d_c)
+        critic["post_gru_norm"] = init_rmsnorm(d_c)
+    elif config.critic_history_mode == "actor_carry":
+        critic["hist_proj"] = init_linear(k_crit_h, 2 * d, d_c, scale=0.5, bias=False)
+        critic["post_hist_norm"] = init_rmsnorm(d_c)
 
     return {"actor": actor, "critic": critic}
 
 
 def init_carry(batch_shape: Tuple[int, ...], config: BattleNetConfig) -> jnp.ndarray:
-    """Create a zero-initialized GRU carry tensor of shape `(*batch_shape, d_model)`."""
+    """Create a zero-initialized Actor GRU carry tensor of shape `(*batch_shape, d_model)`."""
     return jnp.zeros((*batch_shape, config.d_model), dtype=jnp.float32)
+
+
+def init_critic_carry(batch_shape: Tuple[int, ...], config: BattleNetConfig) -> jnp.ndarray:
+    """Create a zero-initialized Critic GRU carry tensor of shape `(*batch_shape, critic_d_model)`."""
+    return jnp.zeros((*batch_shape, config.critic_d_model), dtype=jnp.float32)
 
 
 def actor_step(
@@ -316,12 +381,13 @@ def actor_step(
     config: BattleNetConfig,
     *,
     update_carry_mask: jnp.ndarray | None = None,
-) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]]:
-    """Single-step CTS Actor forward pass over arbitrary leading batch shape.
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]]:
+    """Single-step unified CTS Actor forward pass over arbitrary leading batch shape.
 
     Returns:
-        raw_logits:    `(..., 16)` unmasked entity-pointer logits
-        masked_logits: `(..., 16)` with illegal actions set to `-1e9`
+        battle_raw:    `(..., 16)` unmasked entity-pointer battle logits
+        battle_masked: `(..., 16)` with illegal battle actions set to `-1e9`
+        preview_raw:   `(..., 60)` unmasked canonical-60 Team Preview logits
         new_carry:     `(..., d_model)` updated GRU belief state
         belief_preds:  dict of opponent belief predictions (`ability`, `item`, `moves`, `speed`)
     """
@@ -348,11 +414,19 @@ def actor_step(
     switch_logits = linear(actor_params["switch_head"], own_tokens)[..., 0]  # (..., 6)
     special_logits = linear(actor_params["special_head"], glb_token)  # (..., 2)
 
-    raw_logits = jnp.concatenate(
+    battle_raw = jnp.concatenate(
         [move_logits, mega_logits, switch_logits, special_logits], axis=-1
     )  # (..., 16)
     battle_mask = obs["battle_mask"]
-    masked_logits = jnp.where(battle_mask, raw_logits, -1e9)
+    battle_masked = jnp.where(battle_mask, battle_raw, -1e9)
+
+    # Canonical-60 Team Preview lineup head: symmetric pooling over unordered back pair (b1, b2)
+    leads = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 0], axis=-2)  # (..., 60, D)
+    b1 = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 1], axis=-2)
+    b2 = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 2], axis=-2)
+    lineup_in = jnp.concatenate([leads, 0.5 * (b1 + b2), jnp.maximum(b1, b2)], axis=-1)
+    lineup_h = jax.nn.silu(linear(actor_params["preview_lineup_fc"], lineup_in))
+    preview_raw = linear(actor_params["preview_head"], lineup_h)[..., 0]  # (..., 60)
 
     belief_preds = {
         "ability": linear(actor_params["belief_ability"], opp_tokens),  # (..., 6, ab_vocab)
@@ -360,7 +434,7 @@ def actor_step(
         "moves": linear(actor_params["belief_moves"], opp_tokens),  # (..., 6, mv_vocab)
         "speed": linear(actor_params["belief_speed"], opp_tokens)[..., 0],  # (..., 6)
     }
-    return raw_logits, masked_logits, new_carry, belief_preds
+    return battle_raw, battle_masked, preview_raw, new_carry, belief_preds
 
 
 def actor_scan(
@@ -372,27 +446,27 @@ def actor_scan(
     traj_needs_action: jnp.ndarray,
     dex: DexStaticTables,
     config: BattleNetConfig,
-) -> Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray]:
-    """Scan the recurrent CTS Actor over trajectory horizon `T` with exact episode carry resets.
+) -> Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray]:
+    """Scan the unified CTS Actor over trajectory horizon `T` with exact episode carry resets.
 
     Updates the GRU carry strictly when `(phase != 0) & needs_action` (matching deployment),
     and resets carry to `0.0` for any environment whose episode ended on transition `t -> t+1`.
 
-    Args:
-        init_h:            `(B, 2, d_model)` GRU state entering step `t = 0`.
-        traj_obs:          dict of `(T, B, 2, ...)` observations.
-        traj_done:         `(T, B)` bool — `True` if stepping at `t` terminated the episode.
-        traj_phase:        `(T, B)` int32 — phase at step `t` (`0` = TeamPreview).
-        traj_needs_action: `(T, B, 2)` bool — `True` if player `p` acts at step `t`.
+    Returns:
+        battle_raw:  `(T, B, 2, 16)`
+        preview_raw: `(T, B, 2, 60)`
+        beliefs:     dict of `(T, B, 2, 6, ...)`
+        all_carries: `(T, B, 2, d_model)` post-step carries (pre-done-reset) for `"actor_carry"` critic
+        final_carry: `(B, 2, d_model)` carry entering next chunk (post-done-reset)
     """
 
     def _scan_body(
         carry: jnp.ndarray,
         inputs: Tuple[Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray, jnp.ndarray],
-    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]]]:
+    ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray]]:
         obs_t, done_t, phase_t, needs_t = inputs
         update_mask = (phase_t != 0)[:, None] & needs_t  # (B, 2)
-        raw_logits, masked_logits, next_carry, belief = actor_step(
+        battle_raw, _, preview_raw, post_carry, belief = actor_step(
             actor_params,
             carry,
             obs_t,
@@ -400,17 +474,111 @@ def actor_scan(
             config,
             update_carry_mask=update_mask,
         )
-        # Reset GRU carry to 0.0 for any environment whose episode ended on transition t -> t+1
         reset_mask = done_t[:, None, None]  # (B, 1, 1)
-        next_carry = jnp.where(reset_mask, 0.0, next_carry)
-        return next_carry, (raw_logits, masked_logits, belief)
+        next_carry = jnp.where(reset_mask, 0.0, post_carry)
+        return next_carry, (battle_raw, preview_raw, belief, post_carry)
 
-    final_carry, (raw_logits, masked_logits, beliefs) = jax.lax.scan(
+    final_carry, (battle_raw, preview_raw, beliefs, all_carries) = jax.lax.scan(
         _scan_body,
         init_h,
         (traj_obs, traj_done, traj_phase, traj_needs_action),
     )
-    return raw_logits, masked_logits, beliefs, final_carry
+    return battle_raw, preview_raw, beliefs, all_carries, final_carry
+
+
+def critic_step(
+    critic_params: Dict[str, Any],
+    carry_c: jnp.ndarray,
+    priv_obs: Dict[str, jnp.ndarray],
+    dex: DexStaticTables,
+    config: BattleNetConfig,
+    *,
+    actor_carry: Optional[jnp.ndarray] = None,
+    update_carry_mask: Optional[jnp.ndarray] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Single-step (or vectorized) Asymmetric Privileged Critic forward pass.
+
+    Args:
+        carry_c:           `(..., critic_d_model)` critic GRU carry (used only in `"gru"` mode).
+        actor_carry:       `(..., 2, d_model)` stop-gradiented actor carries for `"actor_carry"` mode.
+        update_carry_mask: optional `(...,)` bool mask gating critic GRU updates.
+    """
+    entities = _encode_entities(
+        critic_params["trunk"], priv_obs, dex, config.critic_num_heads
+    )  # (..., 17, D_c)
+    glb = entities[..., 12, :]
+
+    mode = config.critic_history_mode
+    if mode == "none":
+        v = linear(critic_params["value_head"], glb)[..., 0]
+        return v, carry_c
+    if mode == "gru":
+        cand = gru_cell(critic_params["gru"], carry_c, glb)
+        if update_carry_mask is not None:
+            new_carry_c = jnp.where(update_carry_mask[..., None], cand, carry_c)
+        else:
+            new_carry_c = cand
+        h = rmsnorm(critic_params["post_gru_norm"], glb + new_carry_c)
+        v = linear(critic_params["value_head"], h)[..., 0]
+        return v, new_carry_c
+    if mode == "actor_carry":
+        if actor_carry is None:
+            raise ValueError("actor_carry must be provided when critic_history_mode='actor_carry'")
+        # Pair own + opponent actor carries `(..., 2, 2 * d_model)` for two-sided information sets
+        pair_h = jnp.concatenate([actor_carry, actor_carry[..., ::-1, :]], axis=-1)
+        h = rmsnorm(critic_params["post_hist_norm"], glb + linear(critic_params["hist_proj"], pair_h))
+        v = linear(critic_params["value_head"], h)[..., 0]
+        return v, carry_c
+    raise ValueError(f"Unsupported critic_history_mode={mode!r}")
+
+
+def critic_scan(
+    critic_params: Dict[str, Any],
+    init_h_c: jnp.ndarray,
+    traj_priv_obs: Dict[str, jnp.ndarray],
+    traj_done: jnp.ndarray,
+    traj_phase: jnp.ndarray,
+    dex: DexStaticTables,
+    config: BattleNetConfig,
+    *,
+    traj_actor_carries: Optional[jnp.ndarray] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    """Evaluate Asymmetric Privileged Critic over `(T, B, 2)` trajectory with exact resets."""
+    mode = config.critic_history_mode
+    if mode in ("none", "actor_carry"):
+        v_all, _ = critic_step(
+            critic_params,
+            init_h_c,
+            traj_priv_obs,
+            dex,
+            config,
+            actor_carry=traj_actor_carries,
+        )
+        return v_all, init_h_c
+
+    def _scan_body(
+        carry_c: jnp.ndarray,
+        inputs: Tuple[Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray],
+    ) -> Tuple[jnp.ndarray, jnp.ndarray]:
+        priv_t, done_t, phase_t = inputs
+        update_mask = jnp.broadcast_to((phase_t != 3)[:, None], carry_c.shape[:-1])
+        v_t, post_carry_c = critic_step(
+            critic_params,
+            carry_c,
+            priv_t,
+            dex,
+            config,
+            update_carry_mask=update_mask,
+        )
+        next_carry_c = jnp.where(done_t[:, None, None], 0.0, post_carry_c)
+        return next_carry_c, v_t
+
+    final_carry_c, v_all = jax.lax.scan(
+        _scan_body,
+        init_h_c,
+        (traj_priv_obs, traj_done, traj_phase),
+    )
+    return v_all, final_carry_c
 
 
 def critic_forward(
@@ -419,167 +587,22 @@ def critic_forward(
     dex: DexStaticTables,
     config: BattleNetConfig,
 ) -> jnp.ndarray:
-    """Asymmetric Privileged Critic forward pass over arbitrary leading shape `(...,)`.
-
-    Consumes `observe_privileged()` (full omniscient sets of both teams) with zero shared
-    weights with the CTS Actor. Returns scalar value estimate `(...,)`.
-    """
-    entities = _encode_entities(
-        critic_params["trunk"], priv_obs, dex, config.critic_num_heads
-    )  # (..., 17, D_c)
-    glb = entities[..., 12, :]
-    return linear(critic_params["value_head"], glb)[..., 0]
-
-
-# ---------------------------------------------------------------------------
-# Standalone Thin 2-Layer Team Preview Cross-Team Set-Transformer (6-choose-3)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class PreviewNetConfig:
-    d_model: int = 64
-    num_heads: int = 4
-    num_layers: int = 2
-    d_move: int = 32
-    d_id_embed: int = 16
-    mlp_ratio: float = 2.0
-
-
-def init_preview_params(
-    key: jax.Array,
-    vocab: DexVocabSizes,
-    config: PreviewNetConfig = PreviewNetConfig(),
-) -> Dict[str, Any]:
-    """Initialize the standalone lightweight 2-layer Cross-Team Set-Transformer for 6-choose-3."""
-    d = config.d_model
-    d_ff = _round_ff(d, config.mlp_ratio)
-    keys = jax.random.split(key, 15 + config.num_layers)
-    ki = 0
-
-    def next_k() -> jax.Array:
-        nonlocal ki
-        k = keys[ki]
-        ki += 1
-        return k
-
-    move_in = MOVE_FEAT_DIM + _MOVE_STATIC_DIM + config.d_id_embed
-    mon_in = (
-        MON_FEAT_DIM
-        + _SPECIES_STATIC_DIM
-        + _ABILITY_STATIC_DIM
-        + _ITEM_STATIC_DIM
-        + 3 * config.d_id_embed
-        + config.d_move
-    )
-    return {
-        "sp_emb": init_embedding(next_k(), vocab.species_vocab, config.d_id_embed, scale=0.0),
-        "ab_emb": init_embedding(next_k(), vocab.ability_vocab, config.d_id_embed, scale=0.0),
-        "it_emb": init_embedding(next_k(), vocab.item_vocab, config.d_id_embed, scale=0.0),
-        "mv_emb": init_embedding(next_k(), vocab.move_vocab, config.d_id_embed, scale=0.0),
-        "move_proj": init_linear(next_k(), move_in, config.d_move),
-        "move_pool_q": init_linear(next_k(), config.d_move, 1, bias=False),
-        "mon_fc": init_linear(next_k(), mon_in, d),
-        "side_emb": jax.random.normal(next_k(), (2, d), dtype=jnp.float32) * 0.02,
-        "blocks": [
-            init_transformer_block(next_k(), d, config.num_heads, d_ff)
-            for _ in range(config.num_layers)
-        ],
-        "out_norm": init_rmsnorm(d),
-        # Symmetric lineup encoder: [lead, 0.5*(b1+b2), max(b1,b2)] -> d
-        "lineup_fc": init_linear(next_k(), 3 * d, d),
-        # Bilinear 60x60 win-probability head + direct 60-way policy head
-        "bilin_w": init_linear(next_k(), d, d, scale=0.2, bias=False),
-        "payoff_bias": jnp.zeros((1,), dtype=jnp.float32),
-        "policy_head": init_linear(next_k(), d, 1, scale=0.01),
-    }
-
-
-def preview_forward(
-    params: Dict[str, Any],
-    obs: Dict[str, jnp.ndarray],
-    dex: DexStaticTables,
-    config: PreviewNetConfig,
-) -> Tuple[jnp.ndarray, jnp.ndarray]:
-    """Forward pass for Team Preview over arbitrary leading batch shape `(...,)`.
-
-    Returns:
-        payoff_matrix: `(..., 60, 60)` win probabilities `U[i, j] in (0, 1)` for QRE/Nash solving.
-        policy_logits: `(..., 60)` direct canonical-60 selection logits.
-    """
-    mon_e = obs["pokemon_entities"]  # (..., 2, 6, 49)
-    mon_ids = obs["pokemon_ids"]  # (..., 2, 6, 3)
-    mov_e = obs["move_entities"]  # (..., 2, 6, 4, 12)
-    mov_ids = obs["move_ids"]  # (..., 2, 6, 4)
-    lead = mon_e.shape[:-3]
-
-    mv_in = jnp.concatenate(
-        [mov_e, embed(dex.move_features, mov_ids), embed(params["mv_emb"], mov_ids)], axis=-1
-    )
-    mv_h = jax.nn.silu(linear(params["move_proj"], mv_in))
-    mv_known = mov_e[..., 0] > 0.5
-    mv_scores = linear(params["move_pool_q"], mv_h)[..., 0]
-    has_mv = jnp.any(mv_known, axis=-1, keepdims=True)
-    mv_w = jnp.where(has_mv & mv_known, jax.nn.softmax(jnp.where(mv_known, mv_scores, -1e9), axis=-1), 0.0)
-    mon_mv_pool = jnp.einsum("...k,...kd->...d", mv_w, mv_h)
-
-    sp_ids, ab_ids, it_ids = mon_ids[..., 0], mon_ids[..., 1], mon_ids[..., 2]
-    mon_in = jnp.concatenate(
-        [
-            mon_e,
-            embed(dex.species_features, sp_ids),
-            embed(dex.ability_features, ab_ids),
-            embed(dex.item_features, it_ids),
-            embed(params["sp_emb"], sp_ids),
-            embed(params["ab_emb"], ab_ids),
-            embed(params["it_emb"], it_ids),
-            mon_mv_pool,
-        ],
-        axis=-1,
-    )
-    tok = jax.nn.silu(linear(params["mon_fc"], mon_in))
-    tok = tok + params["side_emb"].reshape((1,) * len(lead) + (2, 1, -1))
-    flat_tok = tok.reshape(*lead, 12, config.d_model)
-    valid = (mon_e[..., 0] > 0.5).reshape(*lead, 12)
-
-    for blk in params["blocks"]:
-        flat_tok = transformer_block(blk, flat_tok, config.num_heads, token_mask=valid)
-    flat_tok = rmsnorm(params["out_norm"], flat_tok)
-
-    own_tok = flat_tok[..., 0:6, :]  # (..., 6, D)
-    opp_tok = flat_tok[..., 6:12, :]  # (..., 6, D)
-
-    def _encode_60(team_tok: jnp.ndarray) -> jnp.ndarray:
-        leads = jnp.take(team_tok, CANONICAL_ORDERS_JNP[:, 0], axis=-2)  # (..., 60, D)
-        b1 = jnp.take(team_tok, CANONICAL_ORDERS_JNP[:, 1], axis=-2)
-        b2 = jnp.take(team_tok, CANONICAL_ORDERS_JNP[:, 2], axis=-2)
-        b_mean = 0.5 * (b1 + b2)
-        b_max = jnp.maximum(b1, b2)
-        return jax.nn.silu(
-            linear(params["lineup_fc"], jnp.concatenate([leads, b_mean, b_max], axis=-1))
-        )
-
-    e_own = _encode_60(own_tok)  # (..., 60, D)
-    e_opp = _encode_60(opp_tok)  # (..., 60, D)
-
-    payoff_logits = (
-        jnp.einsum("...id,...jd->...ij", linear(params["bilin_w"], e_own), e_opp)
-        + params["payoff_bias"]
-    )
-    payoff_matrix = jax.nn.sigmoid(payoff_logits)  # (..., 60, 60)
-    policy_logits = linear(params["policy_head"], e_own)[..., 0]  # (..., 60)
-    return payoff_matrix, policy_logits
+    """Stateless convenience wrapper for pure-state (`critic_history_mode='none'`) critics."""
+    dummy_c = init_critic_carry(priv_obs["global"].shape[:-1], config)
+    v, _ = critic_step(critic_params, dummy_c, priv_obs, dex, config)
+    return v
 
 
 __all__ = [
     "BattleNetConfig",
     "CANONICAL_ORDERS_JNP",
-    "PreviewNetConfig",
+    "VALID_CRITIC_HISTORY_MODES",
     "actor_scan",
     "actor_step",
     "critic_forward",
+    "critic_scan",
+    "critic_step",
     "init_battle_params",
     "init_carry",
-    "init_preview_params",
-    "preview_forward",
+    "init_critic_carry",
 ]

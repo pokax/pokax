@@ -6,11 +6,11 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from pokax.arena import Actor, Arena, SplitActor
+from pokax.common.constants import OBS_SCHEMA_VERSION
 from pokax.rl.dex_features import build_dex_tables
-from pokax.rl.model import BattleNetConfig, PreviewNetConfig
-from pokax.rl.nn import load_checkpoint
+from pokax.rl.model import BattleNetConfig
 from pokax.rl.rnad import load_rnad_checkpoint
-from pokax.rl.runner import PreviewPolicyActor, RNaDBattleActor
+from pokax.rl.runner import RNaDActor
 from pokax.singles_63.players import MaxDamageBattleActor, RandomBattleActor, RandomPreviewActor
 
 EVAL_BASE_SEED = 20260101
@@ -46,38 +46,20 @@ def make_actor_from_checkpoint(
     use_target: bool = True,
     greedy: bool = False,
     temperature: float = 1.0,
-) -> SplitActor:
-    """Load a v2 full R-NaD checkpoint (or legacy v1 checkpoint) into a playable `SplitActor`."""
+    require_schema_version: Optional[int] = OBS_SCHEMA_VERSION,
+) -> RNaDActor:
+    """Load a unified R-NaD checkpoint into a playable `RNaDActor` (validating `obs_schema_version`)."""
     dex_tables, _ = build_dex_tables(env.dex)
-    ckpt_path = Path(path)
-
-    # Peek metadata to handle both v2 (`load_rnad_checkpoint`) and legacy v1 checkpoints cleanly.
-    raw_data, meta = load_checkpoint(ckpt_path)
-    net_cfg = BattleNetConfig(**meta["net_cfg"]) if "net_cfg" in meta else BattleNetConfig()
-    preview_cfg = PreviewNetConfig(**meta["preview_cfg"]) if "preview_cfg" in meta else PreviewNetConfig()
-
-    if meta.get("checkpoint_version", 1) >= 2 and "params_target" in raw_data:
-        state, preview_params, _, _ = load_rnad_checkpoint(ckpt_path, num_envs=1, net_cfg=net_cfg)
-        battle_params = state.params_target if use_target else state.params
-        actor_params = battle_params["actor"]
-    else:
-        battle_params = raw_data.get("battle_target" if use_target else "battle_params")
-        if battle_params is None:
-            actor_params = raw_data["actor"]
-        else:
-            actor_params = battle_params["actor"]
-        preview_params = raw_data.get("preview_params", raw_data.get("preview"))
-
-    battle_actor = RNaDBattleActor(
-        actor_params, dex_tables, net_cfg, greedy=greedy, temperature=temperature
+    state, meta = load_rnad_checkpoint(
+        path,
+        num_envs=1,
+        require_schema_version=require_schema_version,
     )
-    if preview_params is not None:
-        preview_actor: Any = PreviewPolicyActor(
-            preview_params, dex_tables, preview_cfg, greedy=greedy, temperature=temperature
-        )
-    else:
-        preview_actor = RandomPreviewActor(canonical_60_only=True)
-    return SplitActor(preview_actor, battle_actor)
+    net_cfg = BattleNetConfig(**meta["net_cfg"])
+    battle_params = state.params_target if use_target else state.params
+    return RNaDActor(
+        battle_params["actor"], dex_tables, net_cfg, greedy=greedy, temperature=temperature
+    )
 
 
 def _summarize_tournament(tr: Any) -> Dict[str, Any]:

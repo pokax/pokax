@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
-"""Colab GPU / TPU Pure-JAX R-NaD Training Entrypoint for Pokémon Champions Singles 6-3 (Reg M-D).
+"""Colab GPU / TPU Pure-JAX Unified R-NaD Trainer for Pokémon Champions Singles 6-3 (Reg M-D).
 
-Trains:
-1. **BattleNet** (Hierarchical Entity-Transformer + Event Cross-Attention + Single-Layer GRU
-   + Asymmetric Privileged Critic + Aux-Belief Head) via OpenSpiel-style **R-NaD** (per-action
-   `1/mu` NeuRD + log-space moving KL anchor `pi_reg` + learner-side carry continuation +
-   separate actor/critic AdamW) using a **double-buffered Rust Rayon `VecEngine`**.
-2. **PreviewNet** (Standalone thin 2-layer Cross-Team Set-Transformer) continuously from completed
-   self-play episode outcomes. Eval uses `PreviewPolicyActor` (matching rollout policy head).
+Trains a single unified **BattleNet** (Hierarchical Entity-Transformer + Event Cross-Attention
++ Single-Layer GRU + 60-action Canonical Team Preview Head + 16-action Battle Pointer Head
++ History-Aware Asymmetric Privileged Critic + Aux-Belief Head) inside ONE OpenSpiel-style
+**R-NaD** game using a **double-buffered Rust Rayon `VecEngine`**.
 
 Usage:
     # Fast local CPU smoke test
@@ -15,7 +12,7 @@ Usage:
 
     # Colab GPU / multi-core run with resumable full checkpoints
     python examples/train_jax_rnad.py --updates 2000 --num-envs 128 --horizon 32 --d-model 128 \\
-        --checkpoint-dir checkpoints/run1 --checkpoint-every 500 \\
+        --critic-history-mode gru --checkpoint-dir checkpoints/run1 --checkpoint-every 500 \\
         --save-checkpoint checkpoints/rnad_regmd.npz
 """
 
@@ -28,35 +25,29 @@ from pathlib import Path
 from typing import List
 
 import jax
-import numpy as np
 
 import pokax
-from pokax.arena import SplitActor
-from pokax.common.constants import default_teams_dir
+from pokax.common.constants import OBS_SCHEMA_VERSION, default_teams_dir
 from pokax.rl import (
     EVAL_BASE_SEED,
+    VALID_CRITIC_HISTORY_MODES,
     BattleNetConfig,
     DoubleBufferedVecRunner,
-    PreviewNetConfig,
-    PreviewPolicyActor,
-    RNaDBattleActor,
+    RNaDActor,
     RNaDConfig,
-    adamw_init,
     build_dex_tables,
     count_params,
     evaluate_agent,
-    init_preview_params,
     init_rnad_state,
     load_rnad_checkpoint,
     load_team_dir,
-    preview_update_step,
     rnad_update,
     save_rnad_checkpoint,
 )
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Pure-JAX R-NaD trainer for pokax Singles 6-3")
+    parser = argparse.ArgumentParser(description="Pure-JAX unified R-NaD trainer for pokax Singles 6-3")
     parser.add_argument("--updates", type=int, default=20, help="Number of R-NaD updates to run")
     parser.add_argument("--num-envs", type=int, default=16, help="Total parallel battles `B`")
     parser.add_argument("--horizon", type=int, default=16, help="Rollout horizon `T` per update")
@@ -64,11 +55,20 @@ def main() -> None:
     parser.add_argument("--d-model", type=int, default=128, help="Entity Transformer hidden dim")
     parser.add_argument("--num-layers", type=int, default=3, help="Entity Transformer depth")
     parser.add_argument("--num-heads", type=int, default=4, help="Attention heads")
+    parser.add_argument(
+        "--critic-history-mode",
+        choices=VALID_CRITIC_HISTORY_MODES,
+        default="gru",
+        help="Critic history conditioning: none | gru | actor_carry",
+    )
     parser.add_argument("--lr", type=float, default=3e-4, help="Actor AdamW learning rate")
     parser.add_argument("--critic-lr", type=float, default=None, help="Critic AdamW learning rate")
     parser.add_argument("--eta", type=float, default=0.2, help="R-NaD KL regularization eta")
     parser.add_argument("--m-period", type=int, default=500, help="Anchor rotation period T_reg")
-    parser.add_argument("--explore-eps", type=float, default=0.05, help="Behavior exploration floor")
+    parser.add_argument("--explore-eps", type=float, default=0.05, help="Battle exploration floor")
+    parser.add_argument(
+        "--preview-explore-eps", type=float, default=0.10, help="Preview exploration floor"
+    )
     parser.add_argument(
         "--teams-dir",
         type=str,
@@ -102,7 +102,10 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42, help="Master PRNG seed")
     args = parser.parse_args()
 
-    print(f"[JAX] devices={jax.devices()} backend={jax.default_backend()}")
+    print(
+        f"[JAX] devices={jax.devices()} backend={jax.default_backend()} "
+        f"| obs_schema_v={OBS_SCHEMA_VERSION}"
+    )
     env = pokax.make("champions_singles_regmd")
     rep = env.support_report()
     print(
@@ -124,58 +127,39 @@ def main() -> None:
         critic_d_model=args.d_model,
         critic_num_heads=args.num_heads,
         critic_num_layers=args.num_layers,
+        critic_history_mode=args.critic_history_mode,
     )
-    preview_cfg = PreviewNetConfig()
     rnad_cfg = RNaDConfig(
         eta=args.eta,
         m_period=args.m_period,
         lr=args.lr,
         critic_lr=args.critic_lr,
         explore_eps=args.explore_eps,
+        preview_explore_eps=args.preview_explore_eps,
     )
 
     key = jax.random.PRNGKey(args.seed)
-    key, k_bat, k_prev = jax.random.split(key, 3)
+    key, k_bat = jax.random.split(key, 2)
 
     if args.resume:
-        state, loaded_prev, loaded_prev_opt, resume_meta = load_rnad_checkpoint(
-            args.resume, num_envs=args.num_envs, net_cfg=None
-        )
+        state, resume_meta = load_rnad_checkpoint(args.resume, num_envs=args.num_envs)
         if "net_cfg" in resume_meta:
             net_cfg = BattleNetConfig(**resume_meta["net_cfg"])
-        if "preview_cfg" in resume_meta:
-            preview_cfg = PreviewNetConfig(**resume_meta["preview_cfg"])
         if "rnad_cfg" in resume_meta:
             rnad_cfg = RNaDConfig(**resume_meta["rnad_cfg"])
-        preview_params = (
-            loaded_prev
-            if loaded_prev is not None
-            else init_preview_params(k_prev, vocab, preview_cfg)
-        )
-        preview_opt = (
-            loaded_prev_opt if loaded_prev_opt is not None else adamw_init(preview_params)
-        )
         print(
-            f"[Resume] restored {args.resume} at step={int(state.step)} m_step={int(state.m_step)}"
+            f"[Resume] restored {args.resume} at step={int(state.step)} m_step={int(state.m_step)} "
+            f"(critic_history={net_cfg.critic_history_mode})"
         )
     else:
         state = init_rnad_state(k_bat, vocab, net_cfg, num_envs=args.num_envs)
-        preview_params = init_preview_params(k_prev, vocab, preview_cfg)
-        preview_opt = adamw_init(preview_params)
 
     print(
-        f"[Models] BattleActor={count_params(state.params['actor']):,} params | "
-        f"PrivCritic={count_params(state.params['critic']):,} params | "
-        f"PreviewNet={count_params(preview_params):,} params"
+        f"[Models] UnifiedActor={count_params(state.params['actor']):,} params | "
+        f"PrivCritic({net_cfg.critic_history_mode})={count_params(state.params['critic']):,} params"
     )
 
     jit_rnad_update = jax.jit(lambda st, b: rnad_update(st, b, dex_tables, net_cfg, rnad_cfg))
-    jit_preview_update = jax.jit(
-        lambda p, opt, ob, c0, c1, y: preview_update_step(
-            p, opt, ob, c0, c1, y, dex_tables, preview_cfg
-        )
-    )
-
     runner = DoubleBufferedVecRunner(
         team_pool,
         num_envs=args.num_envs,
@@ -185,15 +169,12 @@ def main() -> None:
         seed=args.seed + int(state.step),
         num_buffers=args.num_buffers,
         dex=env.dex,
-        preview_cfg=preview_cfg,
     )
-    np_rng = np.random.default_rng(args.seed + 999 + int(state.step))
 
     def _meta() -> dict:
         return {
             "format_id": rep["format_id"],
             "net_cfg": asdict(net_cfg),
-            "preview_cfg": asdict(preview_cfg),
             "rnad_cfg": asdict(rnad_cfg),
             "teams_dir": str(train_dir),
             "eval_teams_dir": str(eval_dir),
@@ -209,25 +190,14 @@ def main() -> None:
                 state.params["actor"],
                 key,
                 explore_eps=rnad_cfg.explore_eps,
-                preview_params=preview_params if len(runner.preview_buffer) >= 32 else None,
+                preview_explore_eps=rnad_cfg.preview_explore_eps,
             )
             state, metrics = jit_rnad_update(state, batch)
             total_env_steps += args.num_envs * args.horizon
 
-            prev_bce = float("nan")
-            prev_batch = runner.preview_buffer.sample_batch(64, np_rng)
-            if prev_batch is not None:
-                p_obs, p_c0, p_c1, p_y = prev_batch
-                preview_params, preview_opt, p_met = jit_preview_update(
-                    preview_params, preview_opt, p_obs, p_c0, p_c1, p_y
-                )
-                prev_bce = float(p_met["preview_bce"])
-
             if args.checkpoint_dir and args.checkpoint_every > 0 and upd % args.checkpoint_every == 0:
                 cpath = Path(args.checkpoint_dir) / f"step_{int(state.step):06d}.npz"
-                save_rnad_checkpoint(
-                    cpath, state, preview_params, preview_opt, metadata=_meta()
-                )
+                save_rnad_checkpoint(cpath, state, metadata=_meta())
                 print(f"[Checkpoint] saved periodic checkpoint to {cpath}")
 
             if upd == 1 or upd == args.updates or upd % log_every == 0:
@@ -236,31 +206,26 @@ def main() -> None:
                 print(
                     f"[R-NaD step={int(state.step):5d} ({upd:4d}/{args.updates})] "
                     f"loss={float(metrics['loss_total']):.4f} "
-                    f"(neurd={float(metrics['loss_neurd']):+.4f}, "
+                    f"(nb={float(metrics['loss_neurd_battle']):+.4f}, "
+                    f"np={float(metrics['loss_neurd_preview']):+.4f}, "
                     f"v={float(metrics['loss_critic']):.4f}, "
                     f"belief={float(metrics['loss_belief']):.4f}) "
-                    f"| H={float(metrics['entropy']):.3f} "
+                    f"| H=({float(metrics['entropy']):.3f}, p={float(metrics['preview_entropy']):.3f}) "
                     f"| |KL|={float(metrics['mean_abs_kl']):.3f} "
                     f"| gnorm=(a={float(metrics['actor_grad_norm']):.2f}, "
                     f"c={float(metrics['critic_grad_norm']):.2f}) "
-                    f"| prev_bce={prev_bce:.3f} "
                     f"| eps={runner.episodes_completed} | {sps:,.0f} env-steps/s"
                 )
     finally:
         runner.close()
 
     if args.save_checkpoint:
-        out = save_rnad_checkpoint(
-            args.save_checkpoint, state, preview_params, preview_opt, metadata=_meta()
-        )
+        out = save_rnad_checkpoint(args.save_checkpoint, state, metadata=_meta())
         print(f"[Checkpoint] saved full resumable state to {out} (step={int(state.step)})")
 
     if args.eval_pairs > 0:
         eval_teams = load_team_dir(eval_dir)
-        rnad_agent = SplitActor(
-            PreviewPolicyActor(preview_params, dex_tables, preview_cfg, greedy=False),
-            RNaDBattleActor(state.params_target["actor"], dex_tables, net_cfg, greedy=False),
-        )
+        rnad_agent = RNaDActor(state.params_target["actor"], dex_tables, net_cfg, greedy=False)
         print(
             f"[Eval] Running held-out eval on {eval_dir} "
             f"({args.eval_pairs} pairs = {args.eval_pairs * 2} games/opp, seed={EVAL_BASE_SEED})"

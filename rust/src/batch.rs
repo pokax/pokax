@@ -11,8 +11,9 @@ use std::sync::Arc;
 
 use crate::dex::{Dex, TeamSet};
 use crate::encode::{
-    encode_privileged_into, encode_tracker_into, FlatObsMut, EVENT_HISTORY_FLAT, GLOBAL_DIM,
-    MON_ENTITIES_FLAT, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT,
+    encode_privileged_into, encode_tracker_into, FlatObsMut, EVENT_FEATS_FLAT, EVENT_IDS_FLAT,
+    GLOBAL_DIM, MON_ENTITIES_FLAT, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_IDS_FLAT,
+    MOVE_PHYSICS_FLAT,
 };
 use crate::engine::BattleEngine;
 use crate::pkai::{Phase, BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
@@ -28,7 +29,8 @@ pub struct BatchObsSlicesMut<'a> {
     pub move_entities: &'a mut [f32],
     pub move_ids: &'a mut [i32],
     pub move_physics: &'a mut [f32],
-    pub event_history: &'a mut [f32],
+    pub event_ids: &'a mut [i32],
+    pub event_feats: &'a mut [f32],
     pub preview_mask: &'a mut [u8],
     pub battle_mask: &'a mut [u8],
     pub phase: &'a mut [i32],
@@ -190,7 +192,8 @@ impl VecEngine {
         let mov_e_stride = 2 * MOVE_ENTITIES_FLAT;
         let mov_i_stride = 2 * MOVE_IDS_FLAT;
         let phys_stride = 2 * MOVE_PHYSICS_FLAT;
-        let hist_stride = 2 * EVENT_HISTORY_FLAT;
+        let ev_ids_stride = 2 * EVENT_IDS_FLAT;
+        let ev_feats_stride = 2 * EVENT_FEATS_FLAT;
         let pmask_stride = 2 * PREVIEW_ACTION_DIM;
         let bmask_stride = 2 * BATTLE_ACTION_DIM;
 
@@ -212,7 +215,8 @@ impl VecEngine {
         check_len("move_entities", out.move_entities.len(), b * mov_e_stride)?;
         check_len("move_ids", out.move_ids.len(), b * mov_i_stride)?;
         check_len("move_physics", out.move_physics.len(), b * phys_stride)?;
-        check_len("event_history", out.event_history.len(), b * hist_stride)?;
+        check_len("event_ids", out.event_ids.len(), b * ev_ids_stride)?;
+        check_len("event_feats", out.event_feats.len(), b * ev_feats_stride)?;
         check_len("preview_mask", out.preview_mask.len(), b * pmask_stride)?;
         check_len("battle_mask", out.battle_mask.len(), b * bmask_stride)?;
         check_len("phase", out.phase.len(), b)?;
@@ -236,7 +240,8 @@ impl VecEngine {
             .zip(out.move_entities.par_chunks_exact_mut(mov_e_stride))
             .zip(out.move_ids.par_chunks_exact_mut(mov_i_stride))
             .zip(out.move_physics.par_chunks_exact_mut(phys_stride))
-            .zip(out.event_history.par_chunks_exact_mut(hist_stride))
+            .zip(out.event_ids.par_chunks_exact_mut(ev_ids_stride))
+            .zip(out.event_feats.par_chunks_exact_mut(ev_feats_stride))
             .zip(out.preview_mask.par_chunks_exact_mut(pmask_stride))
             .zip(out.battle_mask.par_chunks_exact_mut(bmask_stride))
             .zip(out.phase.par_iter_mut())
@@ -252,10 +257,16 @@ impl VecEngine {
                                     (
                                         (
                                             (
-                                                ((((((i, eng), glb), mon_e), mon_i), mov_e), mov_i),
-                                                phys,
+                                                (
+                                                    (
+                                                        (((((i, eng), glb), mon_e), mon_i), mov_e),
+                                                        mov_i,
+                                                    ),
+                                                    phys,
+                                                ),
+                                                ev_ids,
                                             ),
-                                            hist,
+                                            ev_feats,
                                         ),
                                         pmask,
                                     ),
@@ -282,7 +293,8 @@ impl VecEngine {
                     let (ve0, ve1) = mov_e.split_at_mut(MOVE_ENTITIES_FLAT);
                     let (vi0, vi1) = mov_i.split_at_mut(MOVE_IDS_FLAT);
                     let (p0, p1) = phys.split_at_mut(MOVE_PHYSICS_FLAT);
-                    let (h0, h1) = hist.split_at_mut(EVENT_HISTORY_FLAT);
+                    let (ei0, ei1) = ev_ids.split_at_mut(EVENT_IDS_FLAT);
+                    let (ef0, ef1) = ev_feats.split_at_mut(EVENT_FEATS_FLAT);
                     let (pm0, pm1) = pmask.split_at_mut(PREVIEW_ACTION_DIM);
                     let (bm0, bm1) = bmask.split_at_mut(BATTLE_ACTION_DIM);
 
@@ -293,7 +305,8 @@ impl VecEngine {
                         move_entities: ve0,
                         move_ids: vi0,
                         move_physics: p0,
-                        event_history: h0,
+                        event_ids: ei0,
+                        event_feats: ef0,
                         preview_mask: pm0,
                         battle_mask: bm0,
                     };
@@ -304,7 +317,8 @@ impl VecEngine {
                         move_entities: ve1,
                         move_ids: vi1,
                         move_physics: p1,
-                        event_history: h1,
+                        event_ids: ei1,
+                        event_feats: ef1,
                         preview_mask: pm1,
                         battle_mask: bm1,
                     };

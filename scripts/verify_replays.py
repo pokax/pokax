@@ -99,7 +99,7 @@ def audit_replay(
                 break
 
         obs = decode_single_obs(tracker.observe_raw())
-        for key in ("global", "pokemon_entities", "move_entities", "move_physics", "event_history"):
+        for key in ("global", "pokemon_entities", "move_entities", "move_physics", "event_ids", "event_feats"):
             arr = obs[key]
             if not np.all(np.isfinite(arr)):
                 errors.append(f"side={side} non-finite observation tensor '{key}'")

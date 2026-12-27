@@ -16,9 +16,9 @@ use crate::dex::{
     Dex, ABILITY_STATIC_DIM, ITEM_STATIC_DIM, MOVE_STATIC_DIM, NUM_TYPES, SPECIES_STATIC_DIM,
 };
 use crate::encode::{
-    encode_privileged, encode_tracker, EncodedObs, EVENT_HISTORY_FLAT, GLOBAL_DIM,
-    MON_ENTITIES_FLAT, MON_FEAT_DIM, MON_IDS_FLAT, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM,
-    MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT,
+    encode_privileged, encode_tracker, EncodedObs, EVENT_FEATS_FLAT, EVENT_IDS_FLAT, GLOBAL_DIM,
+    MON_ENTITIES_FLAT, MON_FEAT_DIM, MON_IDS_FLAT, MON_ID_DIM, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM,
+    MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT, OBS_SCHEMA_VERSION,
 };
 use crate::engine::BattleEngine;
 use crate::physics::MOVE_PHYSICS_DIM;
@@ -31,7 +31,7 @@ use crate::pkai::{
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, RulesetSpec};
-use crate::tracker::{Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
+use crate::tracker::{Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM, EVENT_TYPE_VOCAB};
 
 fn f32_to_bytearray<'py>(py: Python<'py>, data: &[f32]) -> PyResult<Bound<'py, PyByteArray>> {
     let nbytes = std::mem::size_of_val(data);
@@ -69,7 +69,7 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
     d.set_item("global", f32_to_bytearray(py, &obs.global)?)?;
 
     let mut mon_ent = Vec::with_capacity(2 * 6 * MON_FEAT_DIM);
-    let mut mon_ids = Vec::with_capacity(2 * 6 * 3);
+    let mut mon_ids = Vec::with_capacity(2 * 6 * MON_ID_DIM);
     let mut mov_ent = Vec::with_capacity(2 * 6 * 4 * MOVE_FEAT_DIM);
     let mut mov_ids = Vec::with_capacity(2 * 6 * 4);
     for s in 0..2 {
@@ -86,9 +86,13 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
     for p in &obs.move_physics {
         phys.extend_from_slice(p);
     }
-    let mut hist = Vec::with_capacity(EVENT_HISTORY_LEN * EVENT_FEAT_DIM);
-    for ev in &obs.event_history {
-        hist.extend_from_slice(ev);
+    let mut ev_ids = Vec::with_capacity(EVENT_HISTORY_LEN * EVENT_ID_DIM);
+    for ids in &obs.event_ids {
+        ev_ids.extend_from_slice(ids);
+    }
+    let mut ev_feats = Vec::with_capacity(EVENT_HISTORY_LEN * EVENT_FEAT_DIM);
+    for ft in &obs.event_feats {
+        ev_feats.extend_from_slice(ft);
     }
     let pmask: Vec<u8> = obs.preview_mask.iter().map(|&b| u8::from(b)).collect();
     let bmask: Vec<u8> = obs.battle_mask.iter().map(|&b| u8::from(b)).collect();
@@ -98,7 +102,8 @@ fn encoded_obs_to_pydict<'py>(py: Python<'py>, obs: &EncodedObs) -> PyResult<Bou
     d.set_item("move_entities", f32_to_bytearray(py, &mov_ent)?)?;
     d.set_item("move_ids", i32_to_bytearray(py, &mov_ids)?)?;
     d.set_item("move_physics", f32_to_bytearray(py, &phys)?)?;
-    d.set_item("event_history", f32_to_bytearray(py, &hist)?)?;
+    d.set_item("event_ids", i32_to_bytearray(py, &ev_ids)?)?;
+    d.set_item("event_feats", f32_to_bytearray(py, &ev_feats)?)?;
     d.set_item("preview_mask", u8_to_bytearray(py, &pmask)?)?;
     d.set_item("battle_mask", u8_to_bytearray(py, &bmask)?)?;
     d.set_item("phase", obs.phase)?;
@@ -733,7 +738,8 @@ struct RawBatchObsPtrs {
     move_entities: RawTypedPtr<f32>,
     move_ids: RawTypedPtr<i32>,
     move_physics: RawTypedPtr<f32>,
-    event_history: RawTypedPtr<f32>,
+    event_ids: RawTypedPtr<i32>,
+    event_feats: RawTypedPtr<f32>,
     preview_mask: RawTypedPtr<u8>,
     battle_mask: RawTypedPtr<u8>,
     phase: RawTypedPtr<i32>,
@@ -869,11 +875,13 @@ impl PyVecEngine {
             ExpectedDtype::F32,
             b * 2 * MOVE_PHYSICS_FLAT,
         )?;
-        let p_hist = extract_writable_out_buf(
+        let p_ev_ids =
+            extract_writable_out_buf(out, "event_ids", ExpectedDtype::I32, b * 2 * EVENT_IDS_FLAT)?;
+        let p_ev_feats = extract_writable_out_buf(
             out,
-            "event_history",
+            "event_feats",
             ExpectedDtype::F32,
-            b * 2 * EVENT_HISTORY_FLAT,
+            b * 2 * EVENT_FEATS_FLAT,
         )?;
         let p_pmask = extract_writable_out_buf(
             out,
@@ -894,11 +902,11 @@ impl PyVecEngine {
         let p_term = extract_writable_out_buf(out, "terminated", ExpectedDtype::U8OrBool, b)?;
 
         let pinned = [
-            p_global, p_mon_e, p_mon_i, p_mov_e, p_mov_i, p_phys, p_hist, p_pmask, p_bmask,
-            p_phase, p_needs, p_rew, p_term,
+            p_global, p_mon_e, p_mon_i, p_mov_e, p_mov_i, p_phys, p_ev_ids, p_ev_feats, p_pmask,
+            p_bmask, p_phase, p_needs, p_rew, p_term,
         ];
 
-        // Verify all 13 output buffer memory ranges are pairwise disjoint for strict `&mut` soundness.
+        // Verify all 14 output buffer memory ranges are pairwise disjoint for strict `&mut` soundness.
         for i in 0..pinned.len() {
             if pinned[i].byte_len == 0 {
                 continue;
@@ -929,20 +937,21 @@ impl PyVecEngine {
             move_entities: RawTypedPtr::from_pinned(&pinned[3]),
             move_ids: RawTypedPtr::from_pinned(&pinned[4]),
             move_physics: RawTypedPtr::from_pinned(&pinned[5]),
-            event_history: RawTypedPtr::from_pinned(&pinned[6]),
-            preview_mask: RawTypedPtr::from_pinned(&pinned[7]),
-            battle_mask: RawTypedPtr::from_pinned(&pinned[8]),
-            phase: RawTypedPtr::from_pinned(&pinned[9]),
-            needs_action: RawTypedPtr::from_pinned(&pinned[10]),
-            rewards: RawTypedPtr::from_pinned(&pinned[11]),
-            terminated: RawTypedPtr::from_pinned(&pinned[12]),
+            event_ids: RawTypedPtr::from_pinned(&pinned[6]),
+            event_feats: RawTypedPtr::from_pinned(&pinned[7]),
+            preview_mask: RawTypedPtr::from_pinned(&pinned[8]),
+            battle_mask: RawTypedPtr::from_pinned(&pinned[9]),
+            phase: RawTypedPtr::from_pinned(&pinned[10]),
+            needs_action: RawTypedPtr::from_pinned(&pinned[11]),
+            rewards: RawTypedPtr::from_pinned(&pinned[12]),
+            terminated: RawTypedPtr::from_pinned(&pinned[13]),
         };
 
         let inner = &self.inner;
         let last_rewards = &self.last_rewards;
         let last_terminated = &self.last_terminated;
         let res = py.detach(move || {
-            // SAFETY: All 13 buffers are pinned by `pinned`, pairwise disjoint, writable,
+            // SAFETY: All 14 buffers are pinned by `pinned`, pairwise disjoint, writable,
             // C-contiguous, properly aligned, and exact length for `b` environments.
             let slices = unsafe {
                 BatchObsSlicesMut {
@@ -952,7 +961,8 @@ impl PyVecEngine {
                     move_entities: ptrs.move_entities.into_mut_slice(),
                     move_ids: ptrs.move_ids.into_mut_slice(),
                     move_physics: ptrs.move_physics.into_mut_slice(),
-                    event_history: ptrs.event_history.into_mut_slice(),
+                    event_ids: ptrs.event_ids.into_mut_slice(),
+                    event_feats: ptrs.event_feats.into_mut_slice(),
                     preview_mask: ptrs.preview_mask.into_mut_slice(),
                     battle_mask: ptrs.battle_mask.into_mut_slice(),
                     phase: ptrs.phase.into_mut_slice(),
@@ -1244,14 +1254,18 @@ fn core_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyBattleEngine>()?;
     m.add_class::<PyTracker>()?;
     m.add_class::<PyVecEngine>()?;
+    m.add("OBS_SCHEMA_VERSION", OBS_SCHEMA_VERSION)?;
     m.add("PREVIEW_ACTION_DIM", PREVIEW_ACTION_DIM)?;
     m.add("BATTLE_ACTION_DIM", BATTLE_ACTION_DIM)?;
     m.add("GLOBAL_DIM", GLOBAL_DIM)?;
     m.add("MON_FEAT_DIM", MON_FEAT_DIM)?;
+    m.add("MON_ID_DIM", MON_ID_DIM)?;
     m.add("MOVE_FEAT_DIM", MOVE_FEAT_DIM)?;
     m.add("MOVE_PHYSICS_DIM", MOVE_PHYSICS_DIM)?;
     m.add("EVENT_HISTORY_LEN", EVENT_HISTORY_LEN)?;
+    m.add("EVENT_ID_DIM", EVENT_ID_DIM)?;
     m.add("EVENT_FEAT_DIM", EVENT_FEAT_DIM)?;
+    m.add("EVENT_TYPE_VOCAB", EVENT_TYPE_VOCAB)?;
     m.add("SPECIES_STATIC_DIM", SPECIES_STATIC_DIM)?;
     m.add("MOVE_STATIC_DIM", MOVE_STATIC_DIM)?;
     m.add("ITEM_STATIC_DIM", ITEM_STATIC_DIM)?;

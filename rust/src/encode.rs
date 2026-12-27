@@ -1,37 +1,51 @@
-//! Fixed-shape, entity-centric observation encoder (`observe` vs `observe_privileged`).
-//! Designed for Transformer / Set-Attention / Entity-Pointer networks in JAX.
+//! Fixed-shape, entity-centric observation encoder (`OBS_SCHEMA_VERSION = 2`).
+//! Designed for permutation-equivariant Transformer / Set-Attention / Entity-Pointer models.
 //!
-//! Provides both single-viewer `EncodedObs` and zero-intermediate-copy direct slice writers
-//! (`encode_tracker_into` / `encode_privileged_into`) for high-throughput parallel `VecEngine`.
+//! Key v2 semantics:
+//! - `pokemon_entities`: dim `52`
+//!   - `f[7]`: `stats_known` indicator (`1.0` when exact stats `f[28..34]` are known, else `0.0`)
+//!   - `f[28..34]`: exact stats / 250.0 ONLY when `known_stats.is_some()` (zeros otherwise — no
+//!     longer conflates own actual stats with opponent base stats)
+//!   - `f[49]`: `turns_on_field / 5.0` (clamped to `1.0`, `0.0` when inactive)
+//!   - `f[50]`: `active_move_actions / 4.0` (clamped to `1.0`, `0.0` when inactive)
+//!   - `f[51]`: `consecutive_same_move / 4.0` (clamped to `1.0`, `0.0` when inactive)
+//! - `pokemon_ids`: `[species_id, ability_id, item_id, last_move_id]` (dim `4`)
+//! - `event_ids`: newest-first `(64, 4)` `i32` `[event_type, rel_side, mon_slot, move_id]`
+//! - `event_feats`: newest-first `(64, 8)` `f32` `[event_turn/50, turn_age/10, hp_frac, hp_delta, status/6, effectiveness/2, flag_a, flag_b]`
 
 use crate::dex::{Dex, MoveCategory};
 use crate::engine::BattleEngine;
 use crate::physics::{compute_move_physics, visible_speed_bounds, MOVE_PHYSICS_DIM};
 use crate::pkai::{BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
 use crate::state::{Status, Terrain, Weather};
-use crate::tracker::{TrackedMon, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN};
+use crate::tracker::{TrackedMon, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM};
+
+pub const OBS_SCHEMA_VERSION: u32 = 2;
 
 pub const GLOBAL_DIM: usize = 44;
-pub const MON_FEAT_DIM: usize = 49;
+pub const MON_FEAT_DIM: usize = 52;
+pub const MON_ID_DIM: usize = 4;
 pub const MOVE_FEAT_DIM: usize = 12;
 
 pub const MON_ENTITIES_FLAT: usize = 2 * 6 * MON_FEAT_DIM;
-pub const MON_IDS_FLAT: usize = 2 * 6 * 3;
+pub const MON_IDS_FLAT: usize = 2 * 6 * MON_ID_DIM;
 pub const MOVE_ENTITIES_FLAT: usize = 2 * 6 * 4 * MOVE_FEAT_DIM;
 pub const MOVE_IDS_FLAT: usize = 2 * 6 * 4;
 pub const MOVE_PHYSICS_FLAT: usize = 4 * MOVE_PHYSICS_DIM;
-pub const EVENT_HISTORY_FLAT: usize = EVENT_HISTORY_LEN * EVENT_FEAT_DIM;
+pub const EVENT_IDS_FLAT: usize = EVENT_HISTORY_LEN * EVENT_ID_DIM;
+pub const EVENT_FEATS_FLAT: usize = EVENT_HISTORY_LEN * EVENT_FEAT_DIM;
 
 /// Static-shape encoded observation for one viewer (strictly zero hidden-info leakage).
 #[derive(Clone, Debug)]
 pub struct EncodedObs {
     pub global: [f32; GLOBAL_DIM],
     pub pokemon_entities: [[[f32; MON_FEAT_DIM]; 6]; 2],
-    pub pokemon_ids: [[[i32; 3]; 6]; 2], // [species_idx, ability_idx, item_idx]
+    pub pokemon_ids: [[[i32; MON_ID_DIM]; 6]; 2],
     pub move_entities: [[[[f32; MOVE_FEAT_DIM]; 4]; 6]; 2],
     pub move_ids: [[[i32; 4]; 6]; 2],
     pub move_physics: [[f32; MOVE_PHYSICS_DIM]; 4],
-    pub event_history: [[f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
+    pub event_ids: [[i32; EVENT_ID_DIM]; EVENT_HISTORY_LEN],
+    pub event_feats: [[f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
     pub preview_mask: [bool; PREVIEW_ACTION_DIM],
     pub battle_mask: [bool; BATTLE_ACTION_DIM],
     pub phase: i32,
@@ -46,7 +60,8 @@ pub struct FlatObsMut<'a> {
     pub move_entities: &'a mut [f32],
     pub move_ids: &'a mut [i32],
     pub move_physics: &'a mut [f32],
-    pub event_history: &'a mut [f32],
+    pub event_ids: &'a mut [i32],
+    pub event_feats: &'a mut [f32],
     pub preview_mask: &'a mut [u8],
     pub battle_mask: &'a mut [u8],
 }
@@ -55,10 +70,11 @@ pub struct FlatObsMut<'a> {
 fn encode_mon(
     mon: &TrackedMon,
     dex: &Dex,
+    current_turn: u16,
     tailwind: bool,
     weather: Weather,
     terrain: Terrain,
-) -> ([f32; MON_FEAT_DIM], [i32; 3]) {
+) -> ([f32; MON_FEAT_DIM], [i32; MON_ID_DIM]) {
     let mut f = [0.0f32; MON_FEAT_DIM];
     let sp_id = mon
         .species_idx
@@ -73,6 +89,13 @@ fn encode_mon(
     } else {
         mon.item_idx.map(|i| dex.items[i].idx as i32).unwrap_or(0)
     };
+    let last_mv_id = if mon.is_active && !mon.fainted {
+        mon.last_move_idx
+            .map(|i| dex.moves[i].idx as i32)
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     f[0] = if mon.species_idx.is_some() { 1.0 } else { 0.0 }; // slot valid
     f[1] = if mon.is_active { 1.0 } else { 0.0 };
@@ -81,7 +104,7 @@ fn encode_mon(
     f[4] = if mon.revealed { 1.0 } else { 0.0 };
     f[5] = if mon.is_mega { 1.0 } else { 0.0 };
     f[6] = mon.hp_frac();
-    f[7] = mon.level as f32 / 100.0;
+    f[7] = if mon.known_stats.is_some() { 1.0 } else { 0.0 }; // stats_known (replaces constant level/100)
 
     // Status one-hot (6) + status turns
     if mon.status != Status::None {
@@ -105,13 +128,9 @@ fn encode_mon(
     f[26] = if mon.flash_fire_boost { 1.0 } else { 0.0 };
     f[27] = if mon.item_consumed { 1.0 } else { 0.0 };
 
-    // Base stats or exact stats (6) normalized by 250
+    // Exact stats normalized by 250 ONLY when known (no base-stat conflation!)
     if let Some(st) = mon.known_stats {
         for (i, &v) in st.iter().enumerate() {
-            f[28 + i] = v as f32 / 250.0;
-        }
-    } else if let Some(sp_i) = mon.species_idx {
-        for (i, &v) in dex.species[sp_i].base_stats.iter().enumerate() {
             f[28 + i] = v as f32 / 250.0;
         }
     }
@@ -136,7 +155,14 @@ fn encode_mon(
     f[47] = if mon.glaive_rush { 1.0 } else { 0.0 };
     f[48] = if mon.destiny_bond { 1.0 } else { 0.0 };
 
-    (f, [sp_id, ab_id, it_id])
+    // Schema v2 active tempo & choice/Fake-Out tracking [49..=51]
+    if mon.is_active {
+        f[49] = (current_turn.saturating_sub(mon.switched_in_turn) as f32 / 5.0).min(1.0);
+        f[50] = (mon.active_move_actions as f32 / 4.0).min(1.0);
+        f[51] = (mon.consecutive_same_move as f32 / 4.0).min(1.0);
+    }
+
+    (f, [sp_id, ab_id, it_id, last_mv_id])
 }
 
 #[inline]
@@ -236,11 +262,12 @@ pub fn encode_tracker_into(tracker: &Tracker, dex: &Dex, out: FlatObsMut<'_>) ->
         let tw = side.tailwind > 0;
         for (m, mon) in side.mons.iter().enumerate() {
             let mon_slot = s * 6 + m;
-            let (mf, ids) = encode_mon(mon, dex, tw, tracker.weather, tracker.terrain);
+            let (mf, ids) =
+                encode_mon(mon, dex, tracker.turn, tw, tracker.weather, tracker.terrain);
             let ent_base = mon_slot * MON_FEAT_DIM;
             out.pokemon_entities[ent_base..ent_base + MON_FEAT_DIM].copy_from_slice(&mf);
-            let id_base = mon_slot * 3;
-            out.pokemon_ids[id_base..id_base + 3].copy_from_slice(&ids);
+            let id_base = mon_slot * MON_ID_DIM;
+            out.pokemon_ids[id_base..id_base + MON_ID_DIM].copy_from_slice(&ids);
 
             for (k, tm) in mon.moves.iter().enumerate() {
                 let (mv_f, mv_id) = encode_move_slot(tm, dex);
@@ -258,9 +285,18 @@ pub fn encode_tracker_into(tracker: &Tracker, dex: &Dex, out: FlatObsMut<'_>) ->
         out.move_physics[base..base + MOVE_PHYSICS_DIM].copy_from_slice(p);
     }
 
-    for (k, ev) in tracker.event_history.iter().enumerate() {
-        let base = k * EVENT_FEAT_DIM;
-        out.event_history[base..base + EVENT_FEAT_DIM].copy_from_slice(ev);
+    for k in 0..EVENT_HISTORY_LEN {
+        let ids = tracker.event_ids[k];
+        let mut feats = tracker.event_feats[k];
+        feats[1] = if ids[0] > 0 {
+            (tracker.turn.saturating_sub(tracker.event_turns[k]) as f32 / 10.0).min(1.0)
+        } else {
+            0.0
+        };
+        let id_base = k * EVENT_ID_DIM;
+        out.event_ids[id_base..id_base + EVENT_ID_DIM].copy_from_slice(&ids);
+        let ft_base = k * EVENT_FEAT_DIM;
+        out.event_feats[ft_base..ft_base + EVENT_FEAT_DIM].copy_from_slice(&feats);
     }
 
     for (dst, &v) in out.preview_mask.iter_mut().zip(tracker.preview_mask.iter()) {
@@ -276,14 +312,15 @@ pub fn encode_tracker_into(tracker: &Tracker, dex: &Dex, out: FlatObsMut<'_>) ->
 pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
     let global = encode_global(tracker);
     let mut pokemon_entities = [[[0.0f32; MON_FEAT_DIM]; 6]; 2];
-    let mut pokemon_ids = [[[0i32; 3]; 6]; 2];
+    let mut pokemon_ids = [[[0i32; MON_ID_DIM]; 6]; 2];
     let mut move_entities = [[[[0.0f32; MOVE_FEAT_DIM]; 4]; 6]; 2];
     let mut move_ids = [[[0i32; 4]; 6]; 2];
 
     for (s, side) in tracker.sides.iter().enumerate() {
         let tw = side.tailwind > 0;
         for (m, mon) in side.mons.iter().enumerate() {
-            let (mf, ids) = encode_mon(mon, dex, tw, tracker.weather, tracker.terrain);
+            let (mf, ids) =
+                encode_mon(mon, dex, tracker.turn, tw, tracker.weather, tracker.terrain);
             pokemon_entities[s][m] = mf;
             pokemon_ids[s][m] = ids;
 
@@ -296,6 +333,14 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
     }
 
     let move_physics = compute_move_physics(tracker, dex);
+    let mut event_feats = tracker.event_feats;
+    for (k, feat) in event_feats.iter_mut().enumerate() {
+        feat[1] = if tracker.event_ids[k][0] > 0 {
+            (tracker.turn.saturating_sub(tracker.event_turns[k]) as f32 / 10.0).min(1.0)
+        } else {
+            0.0
+        };
+    }
 
     EncodedObs {
         global,
@@ -304,7 +349,8 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
         move_entities,
         move_ids,
         move_physics,
-        event_history: tracker.event_history,
+        event_ids: tracker.event_ids,
+        event_feats,
         preview_mask: tracker.preview_mask,
         battle_mask: tracker.battle_mask,
         phase: tracker.phase as i32,

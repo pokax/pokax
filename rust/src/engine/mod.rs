@@ -1119,8 +1119,12 @@ mod tests {
                     "move_physics mismatch step {step} side {side}"
                 );
                 assert_eq!(
-                    of.event_history, oh.event_history,
-                    "event_history mismatch step {step} side {side}"
+                    of.event_ids, oh.event_ids,
+                    "event_ids mismatch step {step} side {side}"
+                );
+                assert_eq!(
+                    of.event_feats, oh.event_feats,
+                    "event_feats mismatch step {step} side {side}"
                 );
                 assert_eq!(
                     of.preview_mask, oh.preview_mask,

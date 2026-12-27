@@ -25,13 +25,17 @@ NUM_PLAYERS: Final[int] = 2
 MAX_TEAM_SIZE: Final[int] = 6
 MAX_MOVES: Final[int] = 4
 
-# Observation feature dimensions (verified against rust/src/encode.rs, physics.rs, tracker.rs)
+# Observation schema version & feature dimensions (verified against rust/src/encode.rs, physics.rs, tracker.rs)
+OBS_SCHEMA_VERSION: Final[int] = 2
 GLOBAL_DIM: Final[int] = 44
-MON_FEAT_DIM: Final[int] = 49
+MON_FEAT_DIM: Final[int] = 52
+MON_ID_DIM: Final[int] = 4
 MOVE_FEAT_DIM: Final[int] = 12
 MOVE_PHYSICS_DIM: Final[int] = 12
-EVENT_HISTORY_LEN: Final[int] = 32
-EVENT_FEAT_DIM: Final[int] = 10
+EVENT_HISTORY_LEN: Final[int] = 64
+EVENT_ID_DIM: Final[int] = 4
+EVENT_FEAT_DIM: Final[int] = 8
+EVENT_TYPE_VOCAB: Final[int] = 9
 
 
 def format_json_path(format_id: str) -> Path:

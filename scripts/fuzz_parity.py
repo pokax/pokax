@@ -304,7 +304,8 @@ PKAI_TRACKER_KEYS = (
     "move_entities",
     "move_ids",
     "move_physics",
-    "event_history",
+    "event_ids",
+    "event_feats",
     "preview_mask",
     "battle_mask",
 )

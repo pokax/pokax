@@ -40,7 +40,7 @@ from pokax.singles_63 import (
     solve_zero_sum_qre,
 )
 from pokax.singles_63.action import preview_index_to_pkai
-from pokax.singles_63.constants import CANONICAL_60_MASK, PREVIEW_ACTION_DIM
+from pokax.singles_63.constants import CANONICAL_60_MASK, MON_FEAT_DIM, PREVIEW_ACTION_DIM
 from pokax.singles_63.observation import decode_single_obs, extract_preview_obs
 from pokax.singles_63.players import (
     MaxDamageBattleActor,
@@ -118,7 +118,7 @@ def test_cts_zero_information_leakage_and_privileged_obs() -> None:
     # Public observe() MUST hide opponent unrevealed items, abilities, and moves
     obs0 = env.observe(0)
     priv0 = env.observe_privileged(0)
-    # pokemon_ids shape (2, 6, 3): [species_id, ability_id, item_id]
+    # pokemon_ids shape (2, 6, 4): [species_id, ability_id, item_id, last_move_id]
     assert np.all(obs0["pokemon_ids"][1, :, 1] == 0), "CTS leaked opp ability_ids!"
     assert np.all(obs0["pokemon_ids"][1, :, 2] == 0), "CTS leaked opp item_ids!"
     assert np.all(obs0["move_ids"][1] == 0), "CTS leaked opp move_ids!"
@@ -127,9 +127,9 @@ def test_cts_zero_information_leakage_and_privileged_obs() -> None:
     assert np.all(priv0["pokemon_ids"][1, :, 2] > 0)
     assert np.any(priv0["move_ids"][1] > 0)
 
-    # Preview obs slice for dedicated Team Preview Neural Network
+    # Preview obs slice for Team Preview head / analysis
     prev_obs = extract_preview_obs(obs0)
-    assert prev_obs["pokemon_entities"].shape == (2, 6, 49)
+    assert prev_obs["pokemon_entities"].shape == (2, 6, MON_FEAT_DIM)
     assert prev_obs["preview_mask"].shape == (120,)
     assert int(prev_obs["preview_mask"].sum()) == 120
 
@@ -187,7 +187,7 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
     )
     obs = vec.observe(as_jax=True)
     assert isinstance(obs["pokemon_entities"], jax.Array)
-    assert obs["pokemon_entities"].shape == (16, 2, 2, 6, 49)
+    assert obs["pokemon_entities"].shape == (16, 2, 2, 6, MON_FEAT_DIM)
     assert obs["move_physics"].shape == (16, 2, 4, 12)
     assert obs["preview_mask"].shape == (16, 2, 120)
     assert obs["battle_mask"].shape == (16, 2, 16)
@@ -394,7 +394,7 @@ def test_rust_pkai_mortal_style_bound_checks_action_candidate_and_rayon_replay_l
         # Every actionable request must be paired with a valid recorded Choice index (>= 0)!
         assert all(a >= 0 for a in ep["chosen_actions"])
         first_obs = decode_single_obs(ep["decision_obs"][0])
-        assert first_obs["pokemon_entities"].shape == (2, 6, 49)
+        assert first_obs["pokemon_entities"].shape == (2, 6, MON_FEAT_DIM)
         assert int(first_obs["preview_mask"].sum()) == 120
 
 
@@ -842,7 +842,8 @@ def test_m5_three_way_tracker_obs_parity() -> None:
         "move_entities",
         "move_ids",
         "move_physics",
-        "event_history",
+        "event_ids",
+        "event_feats",
         "preview_mask",
         "battle_mask",
     )

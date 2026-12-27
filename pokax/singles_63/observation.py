@@ -1,4 +1,4 @@
-"""Structured entity-centric observation decoder for 6-choose-3 Singles.
+"""Structured entity-centric observation decoder for 6-choose-3 Singles (`OBS_SCHEMA_VERSION = 2`).
 
 Mirrors Mahjax's `Dict[str, Array]` observation discipline with zero-copy NumPy buffer views
 and optional direct conversion to `jax.Array`.
@@ -14,10 +14,12 @@ from pokax.singles_63.constants import (
     BATTLE_ACTION_DIM,
     EVENT_FEAT_DIM,
     EVENT_HISTORY_LEN,
+    EVENT_ID_DIM,
     GLOBAL_DIM,
     MAX_MOVES,
     MAX_TEAM_SIZE,
     MON_FEAT_DIM,
+    MON_ID_DIM,
     MOVE_FEAT_DIM,
     MOVE_PHYSICS_DIM,
     NUM_PLAYERS,
@@ -39,11 +41,12 @@ def observation_shape() -> Dict[str, Tuple[int, ...]]:
     return {
         "global": (GLOBAL_DIM,),
         "pokemon_entities": (NUM_PLAYERS, MAX_TEAM_SIZE, MON_FEAT_DIM),
-        "pokemon_ids": (NUM_PLAYERS, MAX_TEAM_SIZE, 3),
+        "pokemon_ids": (NUM_PLAYERS, MAX_TEAM_SIZE, MON_ID_DIM),
         "move_entities": (NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES, MOVE_FEAT_DIM),
         "move_ids": (NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES),
         "move_physics": (MAX_MOVES, MOVE_PHYSICS_DIM),
-        "event_history": (EVENT_HISTORY_LEN, EVENT_FEAT_DIM),
+        "event_ids": (EVENT_HISTORY_LEN, EVENT_ID_DIM),
+        "event_feats": (EVENT_HISTORY_LEN, EVENT_FEAT_DIM),
         "preview_mask": (PREVIEW_ACTION_DIM,),
         "battle_mask": (BATTLE_ACTION_DIM,),
     }
@@ -60,7 +63,7 @@ def decode_single_obs(raw: Dict[str, Any], *, as_jax: bool = False) -> Dict[str,
             as_jax=as_jax,
         ),
         "pokemon_ids": _to_array(
-            raw["pokemon_ids"], np.int32, (NUM_PLAYERS, MAX_TEAM_SIZE, 3), as_jax=as_jax
+            raw["pokemon_ids"], np.int32, (NUM_PLAYERS, MAX_TEAM_SIZE, MON_ID_DIM), as_jax=as_jax
         ),
         "move_entities": _to_array(
             raw["move_entities"],
@@ -74,8 +77,14 @@ def decode_single_obs(raw: Dict[str, Any], *, as_jax: bool = False) -> Dict[str,
         "move_physics": _to_array(
             raw["move_physics"], np.float32, (MAX_MOVES, MOVE_PHYSICS_DIM), as_jax=as_jax
         ),
-        "event_history": _to_array(
-            raw["event_history"],
+        "event_ids": _to_array(
+            raw["event_ids"],
+            np.int32,
+            (EVENT_HISTORY_LEN, EVENT_ID_DIM),
+            as_jax=as_jax,
+        ),
+        "event_feats": _to_array(
+            raw["event_feats"],
             np.float32,
             (EVENT_HISTORY_LEN, EVENT_FEAT_DIM),
             as_jax=as_jax,
@@ -97,14 +106,15 @@ def batch_obs_specs(batch_size: int) -> Dict[str, Tuple[Tuple[int, ...], Any]]:
     return {
         "global": ((b, 2, GLOBAL_DIM), np.float32),
         "pokemon_entities": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MON_FEAT_DIM), np.float32),
-        "pokemon_ids": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, 3), np.int32),
+        "pokemon_ids": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MON_ID_DIM), np.int32),
         "move_entities": (
             (b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES, MOVE_FEAT_DIM),
             np.float32,
         ),
         "move_ids": ((b, 2, NUM_PLAYERS, MAX_TEAM_SIZE, MAX_MOVES), np.int32),
         "move_physics": ((b, 2, MAX_MOVES, MOVE_PHYSICS_DIM), np.float32),
-        "event_history": ((b, 2, EVENT_HISTORY_LEN, EVENT_FEAT_DIM), np.float32),
+        "event_ids": ((b, 2, EVENT_HISTORY_LEN, EVENT_ID_DIM), np.int32),
+        "event_feats": ((b, 2, EVENT_HISTORY_LEN, EVENT_FEAT_DIM), np.float32),
         "preview_mask": ((b, 2, PREVIEW_ACTION_DIM), np.bool_),
         "battle_mask": ((b, 2, BATTLE_ACTION_DIM), np.bool_),
         "phase": ((b,), np.int32),
@@ -130,11 +140,11 @@ def to_jax_obs(obs: Dict[str, np.ndarray]) -> Dict[str, Any]:
 
 
 def extract_preview_obs(obs: Dict[str, Any]) -> Dict[str, Any]:
-    """Slice out ONLY Team-Preview-relevant tensors for a standalone Team Preview Neural Network."""
+    """Slice out ONLY Team-Preview-relevant tensors for a Team Preview head / analysis."""
     return {
         "pokemon_entities": obs["pokemon_entities"],
         "pokemon_ids": obs["pokemon_ids"],
-        "move_entities": obs["move_entities"][0],  # own moves only (opp hidden under CTS)
+        "move_entities": obs["move_entities"][0],
         "move_ids": obs["move_ids"][0],
         "preview_mask": obs["preview_mask"],
     }

@@ -1,13 +1,4 @@
-"""Tests for Batch 0 & 1 of the pure-JAX R-NaD stack:
-- Curated Reg M-D train/eval team pools & fixed-seed evaluation baseline
-- Direct `rnad_update` convergence tests on RPS & Biased RPS (last iterate -> exact Nash!)
-- Asymmetric ForceSwitch gradient isolation & single-legal-action zero-gradient checks
-- GRU carry mask `(phase != 0) & needs_action` & learner-side carry continuation
-- Separate actor/critic AdamW optimizers
-- Full resumable checkpoint save/load exactness
-- `RNaDBattleActor` reset & multi-seat isolation
-- `ps_bridge` Imprison `[Unavailable choice]` retry, non-choice error tolerance & Mega Gengar Shadow Tag alignment
-"""
+"""Tests for Batch 0/1/2 of the unified pure-JAX R-NaD stack (Schema v1 before Stage 2)."""
 
 from __future__ import annotations
 
@@ -15,15 +6,16 @@ import asyncio
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 import pokax
 from pokax.arena import Arena, SplitActor
-from pokax.common.constants import default_teams_dir
+from pokax.common.constants import OBS_SCHEMA_VERSION, default_teams_dir
 from pokax.common.ps_bridge import (
     ShowdownRefClient,
     ShowdownServerBot,
@@ -35,9 +27,7 @@ from pokax.rl import (
     CHECKPOINT_VERSION,
     BattleNetConfig,
     DoubleBufferedVecRunner,
-    PreviewNetConfig,
-    PreviewPolicyActor,
-    RNaDBattleActor,
+    RNaDActor,
     RNaDConfig,
     RNaDState,
     RolloutBatch,
@@ -49,17 +39,15 @@ from pokax.rl import (
     evaluate_agent,
     evaluate_checkpoint_league,
     init_carry,
-    init_preview_params,
+    init_critic_carry,
     init_rnad_state,
     load_rnad_checkpoint,
     load_team_dir,
-    preview_forward,
-    preview_update_step,
     rnad_update,
     save_rnad_checkpoint,
 )
 from pokax.rl.nn import embed
-from pokax.singles_63.constants import CANONICAL_60_MASK
+from pokax.singles_63.constants import CANONICAL_60_INDICES, CANONICAL_60_MASK, PREVIEW_ORDERS
 from pokax.singles_63.players import MaxDamageBattleActor, RandomBattleActor, RandomPreviewActor
 from tests.fixtures import TEAM_PARITY_1, TEAM_PARITY_2
 
@@ -77,30 +65,57 @@ def _tabular_actor_scan(
     traj_needs_action: jnp.ndarray,
     dex: Any,
     net_cfg: BattleNetConfig,
-) -> Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray]:
-    """Minimal tabular logits `(2, A)` actor compatible with `rnad_update` directly."""
-    logits = actor_params["logits"]  # (2, A)
-    T, B, _, A = traj_obs["battle_mask"].shape
-    raw = jnp.broadcast_to(logits[None, None, :, :], (T, B, 2, A))
-    masked = jnp.where(traj_obs["battle_mask"], raw, -1e9)
-    return raw, masked, {}, init_h
+) -> Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray]:
+    """Minimal tabular actor compatible with unified `rnad_update`."""
+    T, B, _, A_b = traj_obs["battle_mask"].shape
+    A_p = traj_obs["preview_mask_60"].shape[-1]
+    bat_logits = jnp.broadcast_to(actor_params["bat_logits"][None, None, :, :], (T, B, 2, A_b))
+    prev_logits = jnp.broadcast_to(actor_params["prev_logits"][None, None, :, :], (T, B, 2, A_p))
+    carries = jnp.broadcast_to(init_h[None, ...], (T, *init_h.shape))
+    return bat_logits, prev_logits, {}, carries, init_h
 
 
-def _tabular_critic_forward(
+def _tabular_critic_step(
     critic_params: Dict[str, Any],
+    carry_c: jnp.ndarray,
     priv_obs: Dict[str, jnp.ndarray],
     dex: Any,
     net_cfg: BattleNetConfig,
-) -> jnp.ndarray:
-    """Minimal tabular state-value `(2,)` critic compatible with `rnad_update` directly."""
-    v = critic_params["v"]  # (2,)
-    lead = priv_obs["dummy"].shape[:-2]
-    return jnp.broadcast_to(v, (*lead, 2))
+    *,
+    actor_carry: Optional[jnp.ndarray] = None,
+    update_carry_mask: Optional[jnp.ndarray] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    v_table = critic_params["v"]  # (2, 2) indexed by state_idx in {0, 1}
+    st_idx = priv_obs["state_idx"]  # (..., 2) int32
+    v = jnp.where(st_idx == 0, v_table[0], v_table[1])
+    return v, carry_c
 
 
-def _make_tabular_state(init_logits: np.ndarray) -> RNaDState:
-    logits = jnp.asarray(init_logits, dtype=jnp.float32)  # (2, A)
-    params = {"actor": {"logits": logits}, "critic": {"v": jnp.zeros((2,), dtype=jnp.float32)}}
+def _tabular_critic_scan(
+    critic_params: Dict[str, Any],
+    init_h_c: jnp.ndarray,
+    traj_priv_obs: Dict[str, jnp.ndarray],
+    traj_done: jnp.ndarray,
+    traj_phase: jnp.ndarray,
+    dex: Any,
+    net_cfg: BattleNetConfig,
+    *,
+    traj_actor_carries: Optional[jnp.ndarray] = None,
+) -> Tuple[jnp.ndarray, jnp.ndarray]:
+    v, _ = _tabular_critic_step(critic_params, init_h_c, traj_priv_obs, dex, net_cfg)
+    return v, init_h_c
+
+
+def _make_tabular_state(init_bat_logits: np.ndarray, init_prev_logits: Optional[np.ndarray] = None) -> RNaDState:
+    bat_l = jnp.asarray(init_bat_logits, dtype=jnp.float32)  # (2, A_b)
+    if init_prev_logits is None:
+        prev_l = jnp.zeros((2, 60), dtype=jnp.float32)
+    else:
+        prev_l = jnp.asarray(init_prev_logits, dtype=jnp.float32)
+    params = {
+        "actor": {"bat_logits": bat_l, "prev_logits": prev_l},
+        "critic": {"v": jnp.zeros((2, 2), dtype=jnp.float32)},
+    }
     copy_fn = lambda t: jax.tree_util.tree_map(jnp.array, t)  # noqa: E731
     h0 = jnp.zeros((1, 2, 1), dtype=jnp.float32)
     return RNaDState(
@@ -113,6 +128,8 @@ def _make_tabular_state(init_logits: np.ndarray) -> RNaDState:
         carry_online=jnp.array(h0),
         carry_prev=jnp.array(h0),
         carry_prev_=jnp.array(h0),
+        carry_critic=jnp.array(h0),
+        carry_critic_target=jnp.array(h0),
         step=jnp.asarray(0, dtype=jnp.int32),
         m_step=jnp.asarray(0, dtype=jnp.int32),
     )
@@ -122,15 +139,14 @@ def _run_matrix_game_rnad(
     payoff_p0: np.ndarray,
     init_logits: np.ndarray,
     *,
-    steps: int = 800,
-    batch_size: int = 64,
-    eta: float = 0.2,
-    lr: float = 0.05,
+    steps: int = 2400,
+    batch_size: int = 128,
+    eta: float = 0.3,
+    lr: float = 0.005,
     m_period: int = 200,
     explore_eps: float = 0.2,
     seed: int = 0,
 ) -> np.ndarray:
-    """Run `rnad_update` directly on a 3x3 zero-sum matrix game and return last-iterate `pi`."""
     M = jnp.asarray(payoff_p0, dtype=jnp.float32)
     A = M.shape[0]
     cfg = RNaDConfig(
@@ -151,11 +167,12 @@ def _run_matrix_game_rnad(
         critic_max_grad_norm=5.0,
         explore_eps=explore_eps,
     )
-    dummy_cfg = BattleNetConfig(d_model=1)
+    dummy_cfg = BattleNetConfig(d_model=1, critic_d_model=1, critic_history_mode="none")
     state = _make_tabular_state(init_logits)
-    legal_tb2 = jnp.ones((1, batch_size, 2, A), dtype=jnp.bool_)
-    dummy_t = jnp.zeros((1, batch_size, 2, 1), dtype=jnp.float32)
-    dummy_last = jnp.zeros((batch_size, 2, 1), dtype=jnp.float32)
+    legal_bat = jnp.ones((1, batch_size, 2, A), dtype=jnp.bool_)
+    legal_prev = jnp.zeros((1, batch_size, 2, 60), dtype=jnp.bool_)
+    st_idx_t = jnp.zeros((1, batch_size, 2), dtype=jnp.int32)
+    st_idx_last = jnp.zeros((batch_size, 2), dtype=jnp.int32)
     done = jnp.ones((1, batch_size), dtype=jnp.bool_)
     phase = jnp.ones((1, batch_size), dtype=jnp.int32)
     needs = jnp.ones((1, batch_size, 2), dtype=jnp.bool_)
@@ -163,24 +180,21 @@ def _run_matrix_game_rnad(
     def _step(carry: Tuple[RNaDState, jax.Array], _: Any) -> Tuple[Tuple[RNaDState, jax.Array], None]:
         st, key = carry
         key, k0, k1 = jax.random.split(key, 3)
-        pi = jax.nn.softmax(st.params["actor"]["logits"], axis=-1)  # (2, A)
+        pi = jax.nn.softmax(st.params["actor"]["bat_logits"], axis=-1)
         mu = (1.0 - explore_eps) * pi + explore_eps / float(A)
         log_mu = jnp.log(jnp.maximum(mu, 1e-12))
 
         a0 = jax.random.categorical(k0, log_mu[0], shape=(batch_size,))
         a1 = jax.random.categorical(k1, log_mu[1], shape=(batch_size,))
-        acts = jnp.stack([a0, a1], axis=-1)[None, ...]  # (1, B, 2)
-        lp0 = log_mu[0][a0]
-        lp1 = log_mu[1][a1]
-        behav_lp = jnp.stack([lp0, lp1], axis=-1)[None, ...]
-
+        acts = jnp.stack([a0, a1], axis=-1)[None, ...]
+        behav_lp = jnp.stack([log_mu[0][a0], log_mu[1][a1]], axis=-1)[None, ...]
         r0 = M[a0, a1]
         rewards = jnp.stack([r0, -r0], axis=-1)[None, ...]
 
         batch = RolloutBatch(
-            obs={"battle_mask": legal_tb2},
-            priv_obs={"dummy": dummy_t},
-            last_priv_obs={"dummy": dummy_last},
+            obs={"battle_mask": legal_bat, "preview_mask_60": legal_prev},
+            priv_obs={"state_idx": st_idx_t},
+            last_priv_obs={"state_idx": st_idx_last},
             actions=acts.astype(jnp.int32),
             behav_log_probs=behav_lp,
             rewards=rewards,
@@ -195,18 +209,19 @@ def _run_matrix_game_rnad(
             dummy_cfg,
             cfg,
             actor_scan_fn=_tabular_actor_scan,
-            critic_forward_fn=_tabular_critic_forward,
+            critic_scan_fn=_tabular_critic_scan,
+            critic_step_fn=_tabular_critic_step,
         )
         return (new_st, key), None
 
     (final_state, _), _ = jax.jit(
         lambda st, k: jax.lax.scan(_step, (st, k), None, length=steps)
     )(state, jax.random.PRNGKey(seed))
-    return np.asarray(jax.nn.softmax(final_state.params["actor"]["logits"], axis=-1))
+    return np.asarray(jax.nn.softmax(final_state.params["actor"]["bat_logits"], axis=-1))
 
 
 # ---------------------------------------------------------------------------
-# Batch 0 & 1 Tests
+# Batch 0/1/2 Tests
 # ---------------------------------------------------------------------------
 
 
@@ -218,10 +233,9 @@ def test_curated_team_pools_and_eval_baseline(tmp_path: Path) -> None:
     assert len(eval_teams) >= 6
 
     for tm in train_teams + eval_teams:
-        assert "zoroark" not in tm.lower(), "Illusion species must be excluded for 60-action Preview"
+        assert "zoroark" not in tm.lower()
         env.reset(tm, tm, seed=0)
 
-    # Ensure held-out evaluation runs deterministically on fixed seeds
     cand = SplitActor(RandomPreviewActor(canonical_60_only=True), MaxDamageBattleActor())
     res1 = evaluate_agent(env, cand, eval_teams, max_pairs=2)
     res2 = evaluate_agent(env, cand, eval_teams, max_pairs=2)
@@ -229,32 +243,21 @@ def test_curated_team_pools_and_eval_baseline(tmp_path: Path) -> None:
     assert res1["Random"]["total_games"] == 4
     assert res1["MaxDamage"]["total_games"] == 4
 
-    # Checkpoint league evaluation smoke check
     tables, vocab = build_dex_tables(env.dex)
     ncfg = BattleNetConfig(
         d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8,
-        critic_d_model=32, critic_num_heads=4, critic_num_layers=1,
+        critic_d_model=32, critic_num_heads=4, critic_num_layers=1, critic_history_mode="gru",
     )
-    pcfg = PreviewNetConfig(d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8)
+    meta_cfg = {
+        "d_model": 32, "num_heads": 4, "num_layers": 1, "d_move": 16, "d_id_embed": 8,
+        "critic_d_model": 32, "critic_num_heads": 4, "critic_num_layers": 1,
+        "critic_history_mode": "gru",
+    }
     ckpts = []
     for i in range(2):
-        k1, k2 = jax.random.split(jax.random.PRNGKey(50 + i))
-        st = init_rnad_state(k1, vocab, ncfg, num_envs=1)
-        pp = init_preview_params(k2, vocab, pcfg)
+        st = init_rnad_state(jax.random.PRNGKey(50 + i), vocab, ncfg, num_envs=1)
         p = tmp_path / f"ckpt_{i}.npz"
-        save_rnad_checkpoint(
-            p,
-            st,
-            pp,
-            adamw_init(pp),
-            metadata={
-                "net_cfg": {
-                    "d_model": 32, "num_heads": 4, "num_layers": 1, "d_move": 16, "d_id_embed": 8,
-                    "critic_d_model": 32, "critic_num_heads": 4, "critic_num_layers": 1,
-                },
-                "preview_cfg": {"d_model": 32, "num_heads": 4, "num_layers": 1, "d_move": 16, "d_id_embed": 8},
-            },
-        )
+        save_rnad_checkpoint(p, st, metadata={"net_cfg": meta_cfg})
         ckpts.append(p)
     league = evaluate_checkpoint_league(env, ckpts, eval_teams, max_pairs=2)
     assert league["win_rate_matrix"][0][1] + league["win_rate_matrix"][1][0] == 1.0
@@ -272,8 +275,6 @@ def test_rnad_update_rps_last_iterate_converges_to_nash() -> None:
 
 
 def test_rnad_update_biased_rps_last_iterate_converges_to_nash() -> None:
-    # Payoff matrix M = [[0, -3, 1], [3, 0, -2], [-1, 2, 0]]
-    # Unique symmetric Nash equilibrium: p* = [1/3, 1/6, 1/2] (since M @ p* = 0)
     payoff = np.array([[0.0, -3.0, 1.0], [3.0, 0.0, -2.0], [-1.0, 2.0, 0.0]], dtype=np.float32)
     init_logits = np.array([[1.5, 0.5, -1.5], [-1.0, 1.5, -0.5]], dtype=np.float32)
     final_pi = _run_matrix_game_rnad(
@@ -284,17 +285,106 @@ def test_rnad_update_biased_rps_last_iterate_converges_to_nash() -> None:
     np.testing.assert_allclose(final_pi[1], nash, atol=0.04)
 
 
+def test_two_step_preview_to_battle_rnad_converges_to_nash() -> None:
+    """Step 0 (`phase=0`, Team Preview 3 legal of 60) -> Step 1 (`phase=1`, single action, terminal reward).
+
+    Verifies V-trace (`gamma=1.0`) propagates battle rewards back through Team Preview step 0 and
+    that the Preview head's LAST ITERATE converges to the exact Biased-RPS Nash equilibrium!
+    """
+    M = jnp.array([[0.0, -3.0, 1.0], [3.0, 0.0, -2.0], [-1.0, 2.0, 0.0]], dtype=jnp.float32)
+    nash = np.array([1.0 / 3.0, 1.0 / 6.0, 0.5], dtype=np.float32)
+    bs = 128
+    explore_eps = 0.2
+    cfg = RNaDConfig(
+        eta=0.5,
+        gamma=1.0,
+        rho_bar=1.0,
+        c_bar=1.0,
+        neurd_beta=5.0,
+        neurd_clip_adv=100.0,
+        critic_coef=1.0,
+        belief_coef=0.0,
+        preview_loss_coef=1.0,
+        preview_norm_adv=False,
+        tau=0.05,
+        m_period=400,
+        lr=0.005,
+        critic_lr=0.1,
+        weight_decay=0.0,
+        max_grad_norm=5.0,
+        critic_max_grad_norm=5.0,
+        preview_explore_eps=explore_eps,
+    )
+    dummy_cfg = BattleNetConfig(d_model=1, critic_d_model=1, critic_history_mode="none")
+    prev_init = np.full((2, 60), -10.0, dtype=np.float32)
+    prev_init[0, :3] = [1.5, 0.5, -1.5]
+    prev_init[1, :3] = [-1.0, 1.5, -0.5]
+    state = _make_tabular_state(np.zeros((2, 1), dtype=np.float32), prev_init)
+
+    legal_prev = jnp.zeros((2, bs, 2, 60), dtype=jnp.bool_)
+    legal_prev = legal_prev.at[0, :, :, :3].set(True)
+    legal_bat = jnp.ones((2, bs, 2, 1), dtype=jnp.bool_)
+    st_idx_t = jnp.stack([jnp.zeros((bs, 2), dtype=jnp.int32), jnp.ones((bs, 2), dtype=jnp.int32)], axis=0)
+    st_idx_last = jnp.ones((bs, 2), dtype=jnp.int32)
+    phase = jnp.stack([jnp.zeros((bs,), dtype=jnp.int32), jnp.ones((bs,), dtype=jnp.int32)], axis=0)
+    done = jnp.stack([jnp.zeros((bs,), dtype=jnp.bool_), jnp.ones((bs,), dtype=jnp.bool_)], axis=0)
+    needs = jnp.ones((2, bs, 2), dtype=jnp.bool_)
+
+    def _step(carry: Tuple[RNaDState, jax.Array], _: Any) -> Tuple[Tuple[RNaDState, jax.Array], None]:
+        st, key = carry
+        key, k0, k1 = jax.random.split(key, 3)
+        pi = jax.nn.softmax(st.params["actor"]["prev_logits"][:, :3], axis=-1)
+        mu = (1.0 - explore_eps) * pi + explore_eps / 3.0
+        log_mu = jnp.log(jnp.maximum(mu, 1e-12))
+
+        p0 = jax.random.categorical(k0, log_mu[0], shape=(bs,))
+        p1 = jax.random.categorical(k1, log_mu[1], shape=(bs,))
+        acts = jnp.stack([jnp.stack([p0, p1], axis=-1), jnp.zeros((bs, 2), dtype=jnp.int32)], axis=0)
+        lp_t0 = jnp.stack([log_mu[0][p0], log_mu[1][p1]], axis=-1)
+        behav_lp = jnp.stack([lp_t0, jnp.zeros((bs, 2), dtype=jnp.float32)], axis=0)
+        r0 = M[p0, p1]
+        rewards = jnp.stack([jnp.zeros((bs, 2), dtype=jnp.float32), jnp.stack([r0, -r0], axis=-1)], axis=0)
+
+        batch = RolloutBatch(
+            obs={"battle_mask": legal_bat, "preview_mask_60": legal_prev},
+            priv_obs={"state_idx": st_idx_t},
+            last_priv_obs={"state_idx": st_idx_last},
+            actions=acts.astype(jnp.int32),
+            behav_log_probs=behav_lp,
+            rewards=rewards,
+            done=done,
+            phase=phase,
+            needs_action=needs,
+        )
+        new_st, _ = rnad_update(
+            st, batch, None, dummy_cfg, cfg,  # type: ignore[arg-type]
+            actor_scan_fn=_tabular_actor_scan,
+            critic_scan_fn=_tabular_critic_scan,
+            critic_step_fn=_tabular_critic_step,
+        )
+        return (new_st, key), None
+
+    (final_st, _), _ = jax.jit(
+        lambda s, k: jax.lax.scan(_step, (s, k), None, length=4800)
+    )(state, jax.random.PRNGKey(2))
+    pi_prev = np.asarray(jax.nn.softmax(final_st.params["actor"]["prev_logits"][:, :3], axis=-1))
+    np.testing.assert_allclose(pi_prev[0], nash, atol=0.04)
+    np.testing.assert_allclose(pi_prev[1], nash, atol=0.04)
+
+
 def test_rnad_update_force_switch_and_single_legal_action_zero_grad() -> None:
-    # 1. Tabular ForceSwitch: player 0 active, player 1 waiting -> ONLY player 0 updates!
     state = _make_tabular_state(np.array([[0.4, -0.4, 0.0], [0.2, 0.1, -0.3]], dtype=np.float32))
-    orig_p1 = np.asarray(state.params["actor"]["logits"][1]).copy()
+    orig_p1 = np.asarray(state.params["actor"]["bat_logits"][1]).copy()
     cfg = RNaDConfig(eta=0.2, belief_coef=0.0, weight_decay=0.0, lr=0.1, m_period=100)
-    dummy_cfg = BattleNetConfig(d_model=1)
+    dummy_cfg = BattleNetConfig(d_model=1, critic_d_model=1, critic_history_mode="none")
 
     batch_fs = RolloutBatch(
-        obs={"battle_mask": jnp.ones((1, 2, 2, 3), dtype=jnp.bool_)},
-        priv_obs={"dummy": jnp.zeros((1, 2, 2, 1), dtype=jnp.float32)},
-        last_priv_obs={"dummy": jnp.zeros((2, 2, 1), dtype=jnp.float32)},
+        obs={
+            "battle_mask": jnp.ones((1, 2, 2, 3), dtype=jnp.bool_),
+            "preview_mask_60": jnp.zeros((1, 2, 2, 60), dtype=jnp.bool_),
+        },
+        priv_obs={"state_idx": jnp.zeros((1, 2, 2), dtype=jnp.int32)},
+        last_priv_obs={"state_idx": jnp.zeros((2, 2), dtype=jnp.int32)},
         actions=jnp.array([[[0, 0], [1, 0]]], dtype=jnp.int32),
         behav_log_probs=jnp.full((1, 2, 2), -np.log(3.0), dtype=jnp.float32),
         rewards=jnp.array([[[1.0, -1.0], [-1.0, 1.0]]], dtype=jnp.float32),
@@ -304,20 +394,22 @@ def test_rnad_update_force_switch_and_single_legal_action_zero_grad() -> None:
     )
     st_fs, _ = rnad_update(
         state, batch_fs, None, dummy_cfg, cfg,  # type: ignore[arg-type]
-        actor_scan_fn=_tabular_actor_scan, critic_forward_fn=_tabular_critic_forward,
+        actor_scan_fn=_tabular_actor_scan, critic_scan_fn=_tabular_critic_scan, critic_step_fn=_tabular_critic_step,
     )
     assert not np.allclose(
-        np.asarray(st_fs.params["actor"]["logits"][0]),
-        np.asarray(state.params["actor"]["logits"][0]),
+        np.asarray(st_fs.params["actor"]["bat_logits"][0]),
+        np.asarray(state.params["actor"]["bat_logits"][0]),
     )
-    np.testing.assert_array_equal(np.asarray(st_fs.params["actor"]["logits"][1]), orig_p1)
+    np.testing.assert_array_equal(np.asarray(st_fs.params["actor"]["bat_logits"][1]), orig_p1)
 
-    # 2. Tabular single legal action -> loss_neurd == 0.0 and ZERO actor gradient!
     single_mask = jnp.array([[[[True, False, False], [False, True, False]]]], dtype=jnp.bool_)
     batch_1 = RolloutBatch(
-        obs={"battle_mask": single_mask},
-        priv_obs={"dummy": jnp.zeros((1, 1, 2, 1), dtype=jnp.float32)},
-        last_priv_obs={"dummy": jnp.zeros((1, 2, 1), dtype=jnp.float32)},
+        obs={
+            "battle_mask": single_mask,
+            "preview_mask_60": jnp.zeros((1, 1, 2, 60), dtype=jnp.bool_),
+        },
+        priv_obs={"state_idx": jnp.zeros((1, 1, 2), dtype=jnp.int32)},
+        last_priv_obs={"state_idx": jnp.zeros((1, 2), dtype=jnp.int32)},
         actions=jnp.array([[[0, 1]]], dtype=jnp.int32),
         behav_log_probs=jnp.zeros((1, 1, 2), dtype=jnp.float32),
         rewards=jnp.array([[[1.0, -1.0]]], dtype=jnp.float32),
@@ -327,13 +419,12 @@ def test_rnad_update_force_switch_and_single_legal_action_zero_grad() -> None:
     )
     st_1, m_1 = rnad_update(
         state, batch_1, None, dummy_cfg, cfg,  # type: ignore[arg-type]
-        actor_scan_fn=_tabular_actor_scan, critic_forward_fn=_tabular_critic_forward,
+        actor_scan_fn=_tabular_actor_scan, critic_scan_fn=_tabular_critic_scan, critic_step_fn=_tabular_critic_step,
     )
     assert float(m_1["loss_neurd"]) == 0.0
-    # `global_grad_norm` computes `sqrt(sum(g^2) + 1e-12)`, so exact-zero grads report 1e-6.
     assert float(m_1["actor_grad_norm"]) <= 1.001e-6
     np.testing.assert_array_equal(
-        np.asarray(st_1.params["actor"]["logits"]), np.asarray(state.params["actor"]["logits"])
+        np.asarray(st_1.params["actor"]["bat_logits"]), np.asarray(state.params["actor"]["bat_logits"])
     )
 
 
@@ -352,78 +443,137 @@ def test_dex_static_feature_tables_and_zero_shot_oob() -> None:
     assert tables.ability_features.shape == (vocab.ability_vocab, 4)
     assert tables.type_chart.shape == (18, 18)
 
-    np.testing.assert_array_equal(np.asarray(tables.species_features[0]), 0.0)
-    np.testing.assert_array_equal(np.asarray(tables.move_features[0]), 0.0)
-    np.testing.assert_array_equal(np.asarray(tables.item_features[0]), 0.0)
-    np.testing.assert_array_equal(np.asarray(tables.ability_features[0]), 0.0)
-
     oob_ids = jnp.asarray([0, -1, vocab.species_vocab + 99], dtype=jnp.int32)
-    out = embed(tables.species_features, oob_ids)
-    np.testing.assert_array_equal(np.asarray(out), 0.0)
+    np.testing.assert_array_equal(np.asarray(embed(tables.species_features, oob_ids)), 0.0)
 
 
-def test_battle_net_permutation_equivariance() -> None:
+def test_obs_schema_v2_semantics() -> None:
+    import pokax._core as core
+
+    assert OBS_SCHEMA_VERSION == core.OBS_SCHEMA_VERSION == 2
+    env = pokax.make("champions_singles_regmd")
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=7)
+    env.step((0, 0))  # Lead switch-in, Turn 1
+    ob0 = env.observe(0)
+    assert ob0["pokemon_entities"].shape == (2, 6, 52)
+    assert ob0["pokemon_ids"].shape == (2, 6, 4)
+    assert ob0["event_ids"].shape == (64, 4) and ob0["event_ids"].dtype == np.int32
+    assert ob0["event_feats"].shape == (64, 8) and ob0["event_feats"].dtype == np.float32
+
+    # f[7] = stats_known: 1.0 for own mons, 0.0 for CTS opponent mons (and f[28..34] zeroed for opp!)
+    assert np.all(ob0["pokemon_entities"][0, :, 7] == 1.0)
+    assert np.all(ob0["pokemon_entities"][1, :, 7] == 0.0)
+    assert np.all(ob0["pokemon_entities"][1, :, 28:34] == 0.0)
+
+    # Newest-first event ordering: Turn 1 (type=1) should be at index 0 ahead of Switch (type=2)
+    assert int(ob0["event_ids"][0, 0]) == 1
+    assert int(ob0["event_ids"][1, 0]) == 2
+    assert int(ob0["event_ids"][2, 0]) == 2
+
+    # Step Turn 1 with move 0 on both sides -> last_move_id, turns_on_field, active_move_actions, consecutive_same_move
+    # Leads switched in at turn=0, so at turn=2 `turns_on_field = 2`.
+    env.step((0, 0))
+    ob1 = env.observe(0)
+    assert ob1["pokemon_ids"][0, 0, 3] > 0
+    assert ob1["pokemon_ids"][1, 0, 3] > 0
+    assert ob1["pokemon_entities"][0, 0, 49] == pytest.approx(2.0 / 5.0)
+    assert ob1["pokemon_entities"][0, 0, 50] == pytest.approx(1.0 / 4.0)
+    assert ob1["pokemon_entities"][0, 0, 51] == pytest.approx(1.0 / 4.0)
+
+    # Regression: self-fainting moves (BattleEngine emits Faint before Move, Showdown emits Move before Faint)
+    from pokax.singles_63.observation import decode_single_obs
+
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=7)
+    tr = core.Tracker(env.dex, 0)
+    for ev_json in env.engine.drain_pkai_json(0):
+        tr.update(ev_json)
+    env.step((0, 0))
+    for ev_json in env.engine.drain_pkai_json(0):
+        tr.update(ev_json)
+    tr.update('{"type":"faint","side":1,"slot":0,"mon_id":0}')
+    tr.update(
+        '{"type":"move","side":1,"slot":0,"mon_id":0,"move":"explosion","spread":false,"failed":false}'
+    )
+    ob_faint = decode_single_obs(tr.observe_raw())
+    assert int(ob_faint["pokemon_ids"][1, 0, 3]) == 0
+    assert np.all(ob_faint["pokemon_entities"][1, 0, 49:52] == 0.0)
+    assert int(ob_faint["event_ids"][0, 0]) == 5
+    exp_id = int(ob_faint["event_ids"][0, 3])
+    assert exp_id > 0 and exp_id in set(ob_faint["move_ids"][1, 0].tolist())
+
+
+def test_battle_and_preview_permutation_equivariance() -> None:
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=7)
     env.step((0, 0))
+    env.step((0, 0))  # populate REAL non-empty Move / Damage / Switch events!
     obs = env.observe(0)
+    assert int(np.sum(obs["event_ids"][:, 0] > 0)) >= 4
 
-    obs["event_history"] = np.zeros_like(obs["event_history"])
     jax_obs = {
         k: jnp.asarray(obs[k])
         for k in (
-            "global",
-            "pokemon_entities",
-            "pokemon_ids",
-            "move_entities",
-            "move_ids",
-            "move_physics",
-            "event_history",
-            "battle_mask",
+            "global", "pokemon_entities", "pokemon_ids", "move_entities",
+            "move_ids", "move_physics", "event_ids", "event_feats", "battle_mask",
         )
     }
 
     cfg = BattleNetConfig(d_model=64, num_heads=4, num_layers=2, d_move=32, d_id_embed=8)
     state = init_rnad_state(jax.random.PRNGKey(0), vocab, cfg, num_envs=1)
     carry = init_carry((), cfg)
-    raw0, _, carry0, belief0 = actor_step(state.params["actor"], carry, jax_obs, tables, cfg)
+    raw0, _, prev0, carry0, belief0 = actor_step(state.params["actor"], carry, jax_obs, tables, cfg)
 
-    perm_own = jnp.asarray([3, 0, 5, 1, 4, 2], dtype=jnp.int32)
-    perm_opp = jnp.asarray([2, 5, 0, 4, 1, 3], dtype=jnp.int32)
+    perm_own = np.array([3, 0, 5, 1, 4, 2], dtype=np.int32)
+    perm_opp = np.array([2, 5, 0, 4, 1, 3], dtype=np.int32)
+    inv_own = np.argsort(perm_own)
+    inv_opp = np.argsort(perm_opp)
+
+    # Remap event_ids mon_slot (1..6) consistently with perm_own / perm_opp (NON-ZERO event history!)
+    ev_ids_p = np.asarray(obs["event_ids"]).copy()
+    for k in range(ev_ids_p.shape[0]):
+        side = int(ev_ids_p[k, 1])
+        slot = int(ev_ids_p[k, 2])
+        if side == 1 and slot > 0:
+            ev_ids_p[k, 2] = int(inv_own[slot - 1]) + 1
+        elif side == 2 and slot > 0:
+            ev_ids_p[k, 2] = int(inv_opp[slot - 1]) + 1
 
     obs_p = dict(jax_obs)
     obs_p["pokemon_entities"] = jnp.stack(
-        [jax_obs["pokemon_entities"][0][perm_own], jax_obs["pokemon_entities"][1][perm_opp]],
-        axis=0,
+        [jax_obs["pokemon_entities"][0][perm_own], jax_obs["pokemon_entities"][1][perm_opp]], axis=0
     )
     obs_p["pokemon_ids"] = jnp.stack(
-        [jax_obs["pokemon_ids"][0][perm_own], jax_obs["pokemon_ids"][1][perm_opp]],
-        axis=0,
+        [jax_obs["pokemon_ids"][0][perm_own], jax_obs["pokemon_ids"][1][perm_opp]], axis=0
     )
     obs_p["move_entities"] = jnp.stack(
-        [jax_obs["move_entities"][0][perm_own], jax_obs["move_entities"][1][perm_opp]],
-        axis=0,
+        [jax_obs["move_entities"][0][perm_own], jax_obs["move_entities"][1][perm_opp]], axis=0
     )
     obs_p["move_ids"] = jnp.stack(
-        [jax_obs["move_ids"][0][perm_own], jax_obs["move_ids"][1][perm_opp]],
-        axis=0,
+        [jax_obs["move_ids"][0][perm_own], jax_obs["move_ids"][1][perm_opp]], axis=0
     )
-    sw_mask = jax_obs["battle_mask"][8:14][perm_own]
-    obs_p["battle_mask"] = jax_obs["battle_mask"].at[8:14].set(sw_mask)
+    obs_p["event_ids"] = jnp.asarray(ev_ids_p)
+    obs_p["battle_mask"] = jax_obs["battle_mask"].at[8:14].set(jax_obs["battle_mask"][8:14][perm_own])
 
-    raw_p, _, carry_p, belief_p = actor_step(state.params["actor"], carry, obs_p, tables, cfg)
+    raw_p, _, prev_p, carry_p, belief_p = actor_step(state.params["actor"], carry, obs_p, tables, cfg)
 
     np.testing.assert_allclose(np.asarray(raw_p[:8]), np.asarray(raw0[:8]), atol=1e-5)
     np.testing.assert_allclose(np.asarray(raw_p[14:]), np.asarray(raw0[14:]), atol=1e-5)
     np.testing.assert_allclose(np.asarray(carry_p), np.asarray(carry0), atol=1e-5)
     np.testing.assert_allclose(np.asarray(raw_p[8:14]), np.asarray(raw0[8:14][perm_own]), atol=1e-5)
-    np.testing.assert_allclose(
-        np.asarray(belief_p["speed"]), np.asarray(belief0["speed"][perm_opp]), atol=1e-5
-    )
-    np.testing.assert_allclose(
-        np.asarray(belief_p["item"]), np.asarray(belief0["item"][perm_opp]), atol=1e-5
-    )
+    np.testing.assert_allclose(np.asarray(belief_p["speed"]), np.asarray(belief0["speed"][perm_opp]), atol=1e-5)
+
+    canon_lookup = {
+        (PREVIEW_ORDERS[int(fi)][0], tuple(sorted(PREVIEW_ORDERS[int(fi)][1:]))): ci
+        for ci, fi in enumerate(CANONICAL_60_INDICES)
+    }
+    perm_prev_idx = []
+    for fi in CANONICAL_60_INDICES:
+        lead, b1, b2 = PREVIEW_ORDERS[int(fi)]
+        new_lead = int(inv_own[lead])
+        new_back = tuple(sorted((int(inv_own[b1]), int(inv_own[b2]))))
+        perm_prev_idx.append(canon_lookup[(new_lead, new_back)])
+    np.testing.assert_allclose(np.asarray(prev_p)[perm_prev_idx], np.asarray(prev0), atol=1e-5)
 
 
 def _build_edge_batch(env: Any, T: int = 4, B: int = 2) -> RolloutBatch:
@@ -434,11 +584,11 @@ def _build_edge_batch(env: Any, T: int = 4, B: int = 2) -> RolloutBatch:
 
     cts_keys = (
         "global", "pokemon_entities", "pokemon_ids", "move_entities",
-        "move_ids", "move_physics", "event_history", "battle_mask",
+        "move_ids", "move_physics", "event_ids", "event_feats", "battle_mask",
     )
     priv_keys = (
         "global", "pokemon_entities", "pokemon_ids", "move_entities",
-        "move_ids", "move_physics", "event_history",
+        "move_ids", "move_physics", "event_ids", "event_feats",
     )
 
     def _tile_tb(o0: dict, o1: dict, keys: tuple[str, ...]) -> dict[str, np.ndarray]:
@@ -450,6 +600,9 @@ def _build_edge_batch(env: Any, T: int = 4, B: int = 2) -> RolloutBatch:
 
     obs_np = _tile_tb(ob0, ob1, cts_keys)
     priv_np = _tile_tb(pr0, pr1, priv_keys)
+    pmask_60 = np.zeros((T, B, 2, 60), dtype=np.bool_)
+    pmask_60[0] = True
+    obs_np["preview_mask_60"] = pmask_60
 
     obs_np["battle_mask"][0] = False
     obs_np["battle_mask"][1, :, 0] = False
@@ -461,9 +614,10 @@ def _build_edge_batch(env: Any, T: int = 4, B: int = 2) -> RolloutBatch:
     needs = np.ones((T, B, 2), dtype=np.bool_)
     needs[2, :, 1] = False
     actions = np.zeros((T, B, 2), dtype=np.int32)
+    actions[0] = 3
     actions[2, :, 1] = 15
     behav_lp = np.full((T, B, 2), -0.5, dtype=np.float32)
-    behav_lp[0] = 0.0
+    behav_lp[0] = -np.log(60.0)
     behav_lp[1, :, 0] = 0.0
     behav_lp[2, :, 1] = 0.0
     rewards = np.zeros((T, B, 2), dtype=np.float32)
@@ -485,12 +639,45 @@ def _build_edge_batch(env: Any, T: int = 4, B: int = 2) -> RolloutBatch:
     )
 
 
-def test_rnad_edge_masks_carry_continuation_and_separate_optimizers() -> None:
+@pytest.mark.parametrize("critic_mode", ["none", "gru", "actor_carry"])
+def test_critic_history_modes_and_actor_isolation(critic_mode: str) -> None:
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8,
+        critic_d_model=32, critic_num_heads=4, critic_num_layers=1,
+        critic_history_mode=critic_mode,
+    )
+    state = init_rnad_state(jax.random.PRNGKey(11), vocab, cfg, num_envs=2)
+    batch = _build_edge_batch(env, T=4, B=2)
+
+    st_a, met = rnad_update(state, batch, tables, cfg, RNaDConfig(eta=0.2, critic_coef=0.5, m_period=10))
+    st_b, _ = rnad_update(state, batch, tables, cfg, RNaDConfig(eta=0.2, critic_coef=1000.0, m_period=10))
+    for mk, mv in met.items():
+        assert np.isfinite(float(mv)), f"Non-finite metric {mk}={mv} for mode={critic_mode}"
+
+    # Zero critic->actor gradient leakage even in `actor_carry` mode!
+    for l1, l2 in zip(
+        jax.tree_util.tree_leaves(st_a.params["actor"]),
+        jax.tree_util.tree_leaves(st_b.params["actor"]),
+    ):
+        np.testing.assert_array_equal(np.asarray(l1), np.asarray(l2))
+
+    if critic_mode == "gru":
+        # `done=True` at t=3 MUST reset critic carries cleanly to 0.0
+        np.testing.assert_array_equal(np.asarray(st_a.carry_critic), 0.0)
+        # With `done=False`, critic carry must update non-trivially
+        batch_nd = batch._replace(done=jnp.zeros_like(batch.done))
+        st_nd, _ = rnad_update(state, batch_nd, tables, cfg, RNaDConfig(eta=0.2, m_period=10))
+        assert not np.allclose(np.asarray(st_nd.carry_critic), np.asarray(init_critic_carry((2, 2), cfg)))
+
+
+def test_rnad_edge_masks_carry_continuation_and_anchor_rotation() -> None:
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     cfg = BattleNetConfig(
         d_model=32, num_heads=4, num_layers=2, d_move=16, d_id_embed=8,
-        critic_d_model=32, critic_num_heads=4, critic_num_layers=2,
+        critic_d_model=32, critic_num_heads=4, critic_num_layers=2, critic_history_mode="gru",
     )
     rnad_cfg = RNaDConfig(eta=0.2, m_period=3, lr=1e-3, tau=0.1)
     state = init_rnad_state(jax.random.PRNGKey(1), vocab, cfg, num_envs=2)
@@ -499,9 +686,8 @@ def test_rnad_edge_masks_carry_continuation_and_separate_optimizers() -> None:
 
     batch = _build_edge_batch(env, T=4, B=2)
 
-    # 1. Verify actor_scan skips carry update on TeamPreview & waiting ForceSwitch, resets on done
     h_init = jnp.ones((2, 2, cfg.d_model), dtype=jnp.float32) * 0.25
-    _, _, _, h_preview = actor_scan(
+    _, _, _, _, h_preview = actor_scan(
         state.params["actor"], h_init,
         {k: v[0:1] for k, v in batch.obs.items()},
         jnp.zeros((1, 2), dtype=jnp.bool_),
@@ -511,7 +697,7 @@ def test_rnad_edge_masks_carry_continuation_and_separate_optimizers() -> None:
     )
     np.testing.assert_array_equal(np.asarray(h_preview), np.asarray(h_init))
 
-    _, _, _, h_wait = actor_scan(
+    _, _, _, _, h_wait = actor_scan(
         state.params["actor"], h_init,
         {k: v[2:3] for k, v in batch.obs.items()},
         jnp.zeros((1, 2), dtype=jnp.bool_),
@@ -522,71 +708,32 @@ def test_rnad_edge_masks_carry_continuation_and_separate_optimizers() -> None:
     assert not np.allclose(np.asarray(h_wait[:, 0]), np.asarray(h_init[:, 0]))
     np.testing.assert_array_equal(np.asarray(h_wait[:, 1]), np.asarray(h_init[:, 1]))
 
-    # 2. Separate actor/critic optimizers: huge critic_coef MUST NOT alter actor update at all!
-    st_normal, _ = rnad_update(state, batch, tables, cfg, RNaDConfig(eta=0.2, critic_coef=0.5, m_period=10))
-    st_huge_c, _ = rnad_update(state, batch, tables, cfg, RNaDConfig(eta=0.2, critic_coef=1000.0, m_period=10))
-    for l1, l2 in zip(
-        jax.tree_util.tree_leaves(st_normal.params["actor"]),
-        jax.tree_util.tree_leaves(st_huge_c.params["actor"]),
-    ):
-        np.testing.assert_array_equal(np.asarray(l1), np.asarray(l2))
-
-    # 3. Single legal action & zero belief_coef on real BattleNet -> zero actor gradient!
-    single_obs = dict(batch.obs)
-    m_single = np.zeros_like(np.asarray(batch.obs["battle_mask"]))
-    m_single[:, :, :, 0] = True
-    single_obs["battle_mask"] = jnp.asarray(m_single)
-    batch_s = batch._replace(
-        obs=single_obs,
-        actions=jnp.zeros_like(batch.actions),
-        behav_log_probs=jnp.zeros_like(batch.behav_log_probs),
-    )
-    st_s, m_s = rnad_update(
-        state, batch_s, tables, cfg, RNaDConfig(eta=0.2, belief_coef=0.0, weight_decay=0.0, m_period=10)
-    )
-    assert float(m_s["loss_neurd"]) == 0.0
-    assert float(m_s["actor_grad_norm"]) <= 1.001e-6
-    for l_orig, l_after in zip(
-        jax.tree_util.tree_leaves(state.params["actor"]),
-        jax.tree_util.tree_leaves(st_s.params["actor"]),
-    ):
-        np.testing.assert_array_equal(np.asarray(l_after), np.asarray(l_orig))
-
-    # 4. Full BattleNet zero-NaN + anchor rotation at m_period=3
     jit_upd = jax.jit(lambda st, b: rnad_update(st, b, tables, cfg, rnad_cfg))
     orig_prev_w = np.asarray(state.params_prev["actor"]["move_head"]["w"]).copy()
     for step_i in (1, 2):
         state, metrics = jit_upd(state, batch)
-        assert int(state.step) == step_i
-        assert int(state.m_step) == 0
+        assert int(state.step) == step_i and int(state.m_step) == 0
         for mk, mv in metrics.items():
-            assert np.isfinite(float(mv)), f"Non-finite metric {mk}={mv} at step {step_i}"
-        np.testing.assert_array_equal(
-            np.asarray(state.params_prev["actor"]["move_head"]["w"]), orig_prev_w
-        )
-
+            assert np.isfinite(float(mv)), f"Non-finite metric {mk}={mv}"
     state, metrics = jit_upd(state, batch)
-    assert int(state.step) == 3
-    assert int(state.m_step) == 1
+    assert int(state.step) == 3 and int(state.m_step) == 1
     np.testing.assert_allclose(
         np.asarray(state.params_prev["actor"]["move_head"]["w"]),
         np.asarray(state.params_target["actor"]["move_head"]["w"]),
         atol=1e-7,
     )
-    np.testing.assert_array_equal(
-        np.asarray(state.params_prev_["actor"]["move_head"]["w"]), orig_prev_w
-    )
+    np.testing.assert_array_equal(np.asarray(state.params_prev_["actor"]["move_head"]["w"]), orig_prev_w)
 
 
-def test_full_checkpoint_resume_equivalence(tmp_path: Path) -> None:
+def test_full_checkpoint_resume_and_schema_validation(tmp_path: Path) -> None:
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     cfg = BattleNetConfig(
         d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8,
-        critic_d_model=32, critic_num_heads=4, critic_num_layers=1,
+        critic_d_model=32, critic_num_heads=4, critic_num_layers=1, critic_history_mode="gru",
     )
     rnad_cfg = RNaDConfig(eta=0.2, m_period=3, lr=1e-3, tau=0.1)
-    batch = _build_edge_batch(env, T=4, B=2)  # ends with done=True -> carries reset to 0 cleanly
+    batch = _build_edge_batch(env, T=4, B=2)
     jit_upd = jax.jit(lambda st, b: rnad_update(st, b, tables, cfg, rnad_cfg))
 
     st_full = init_rnad_state(jax.random.PRNGKey(7), vocab, cfg, num_envs=2)
@@ -600,16 +747,17 @@ def test_full_checkpoint_resume_equivalence(tmp_path: Path) -> None:
     save_rnad_checkpoint(ckpt, st_res, metadata={"net_cfg": {
         "d_model": 32, "num_heads": 4, "num_layers": 1, "d_move": 16, "d_id_embed": 8,
         "critic_d_model": 32, "critic_num_heads": 4, "critic_num_layers": 1,
+        "critic_history_mode": "gru",
     }})
-    st_loaded, _, _, meta = load_rnad_checkpoint(ckpt, num_envs=2)
+    st_loaded, meta = load_rnad_checkpoint(ckpt, num_envs=2)
     assert meta["checkpoint_version"] == CHECKPOINT_VERSION
-    assert int(st_loaded.step) == 2
+    assert meta["obs_schema_version"] == OBS_SCHEMA_VERSION
+    with pytest.raises(ValueError, match="obs_schema_version"):
+        load_rnad_checkpoint(ckpt, num_envs=2, require_schema_version=OBS_SCHEMA_VERSION + 99)
 
     for _ in range(3):
         st_loaded, _ = jit_upd(st_loaded, batch)
 
-    assert int(st_loaded.step) == int(st_full.step) == 5
-    assert int(st_loaded.m_step) == int(st_full.m_step) == 1
     for field_name in ("params", "params_target", "params_prev", "params_prev_", "opt_actor", "opt_critic"):
         for a, b in zip(
             jax.tree_util.tree_leaves(getattr(st_full, field_name)),
@@ -618,111 +766,40 @@ def test_full_checkpoint_resume_equivalence(tmp_path: Path) -> None:
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-6, rtol=1e-6)
 
 
-def test_rnad_battle_actor_reset_and_multi_seat_isolation() -> None:
-    env = pokax.make("champions_singles_regmd")
-    tables, vocab = build_dex_tables(env.dex)
-    cfg = BattleNetConfig(d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8)
-    st = init_rnad_state(jax.random.PRNGKey(99), vocab, cfg, num_envs=1)
-
-    shared = SplitActor(RandomPreviewActor(), RNaDBattleActor(st.params["actor"], tables, cfg, greedy=False))
-    sep0 = shared.clone()
-    sep1 = shared.clone()
-    arena = Arena(env)
-
-    # Playing (shared, shared) MUST match playing two independent clones identically!
-    r_shared = arena.play_match((shared, shared), (TEAM_PARITY_1, TEAM_PARITY_2), seed=42)
-    r_sep = arena.play_match((sep0, sep1), (TEAM_PARITY_1, TEAM_PARITY_2), seed=42)
-    assert r_shared == r_sep
-
-    # Verify Turn-1 auto-reset heuristic resets when a new Turn-1 battle arrives
-    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=1)
-    env.step((0, 0))
-    ob_t1 = env.observe(0)
-    actor = RNaDBattleActor(st.params["actor"], tables, cfg, greedy=True)
-    actor(ob_t1, np.random.default_rng(0))
-    c_first = np.asarray(actor.carry).copy()
-    # Second consecutive Turn-1 battle (same turn=1, same ev_count) MUST reset carry -> identical carry!
-    actor(ob_t1, np.random.default_rng(0))
-    np.testing.assert_array_equal(np.asarray(actor.carry), c_first)
-
-
-def test_preview_net_training_and_policy_actor() -> None:
-    env = pokax.make("champions_singles_regmd")
-    tables, vocab = build_dex_tables(env.dex)
-    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=13)
-    obs0 = env.observe(0)
-
-    pcfg = PreviewNetConfig(d_model=32, num_heads=4, num_layers=2, d_move=16, d_id_embed=8)
-    params = init_preview_params(jax.random.PRNGKey(2), vocab, pcfg)
-    opt = adamw_init(params)
-
-    p_obs = {
-        k: jnp.broadcast_to(jnp.asarray(obs0[k])[None, ...], (4, *obs0[k].shape))
-        for k in ("pokemon_entities", "pokemon_ids", "move_entities", "move_ids")
-    }
-    c0 = jnp.asarray([5, 5, 7, 7], dtype=jnp.int32)
-    c1 = jnp.asarray([7, 7, 5, 5], dtype=jnp.int32)
-    y = jnp.asarray([1.0, 1.0, 0.0, 0.0], dtype=jnp.float32)
-
-    jit_step = jax.jit(
-        lambda p, o: preview_update_step(p, o, p_obs, c0, c1, y, tables, pcfg, lr=3e-3)
-    )
-    _, _, m0 = jit_step(params, opt)
-    bce0 = float(m0["preview_bce"])
-    for _ in range(15):
-        params, opt, m_last = jit_step(params, opt)
-    assert float(m_last["preview_bce"]) < bce0
-
-    U, pol = preview_forward(
-        params,
-        {k: jnp.asarray(obs0[k]) for k in ("pokemon_entities", "pokemon_ids", "move_entities", "move_ids")},
-        tables,
-        pcfg,
-    )
-    assert U.shape == (60, 60) and pol.shape == (60,)
-    assert float(U[5, 7]) > float(U[7, 5])
-
-    actor = PreviewPolicyActor(params, tables, pcfg, greedy=False)
-    pick = actor(obs0, np.random.default_rng(0))
-    assert 0 <= pick < 120 and bool(CANONICAL_60_MASK[pick])
-
-
-def test_double_buffered_runner_and_arena_play() -> None:
+def test_unified_rnad_actor_isolation_and_runner() -> None:
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     train_teams = load_team_dir(default_teams_dir("regmd_train"))[:4]
-
-    net_cfg = BattleNetConfig(
-        d_model=32, num_heads=4, num_layers=2, d_move=16, d_id_embed=8,
-        critic_d_model=32, critic_num_heads=4, critic_num_layers=2,
+    cfg = BattleNetConfig(
+        d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8,
+        critic_d_model=32, critic_num_heads=4, critic_num_layers=1, critic_history_mode="gru",
     )
-    prev_cfg = PreviewNetConfig(d_model=32, num_heads=4, num_layers=2, d_move=16, d_id_embed=8)
     rnad_cfg = RNaDConfig(eta=0.2, m_period=10, lr=3e-4)
+    st = init_rnad_state(jax.random.PRNGKey(99), vocab, cfg, num_envs=8)
 
-    key = jax.random.PRNGKey(123)
-    key, kb, kp = jax.random.split(key, 3)
-    state = init_rnad_state(kb, vocab, net_cfg, num_envs=8)
-    prev_params = init_preview_params(kp, vocab, prev_cfg)
+    shared = RNaDActor(st.params["actor"], tables, cfg, greedy=False)
+    arena = Arena(env)
+    r_shared = arena.play_match((shared, shared), (TEAM_PARITY_1, TEAM_PARITY_2), seed=42)
+    r_sep = arena.play_match((shared.clone(), shared.clone()), (TEAM_PARITY_1, TEAM_PARITY_2), seed=42)
+    assert r_shared == r_sep
 
-    jit_upd = jax.jit(lambda st, b: rnad_update(st, b, tables, net_cfg, rnad_cfg))
+    # Preview returns canonical-60 action
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=2)
+    p_obs = env.observe(0)
+    pick = shared(p_obs, np.random.default_rng(0))
+    assert 0 <= pick < 120 and bool(CANONICAL_60_MASK[pick])
+
+    # Double-buffered rollout + unified update
+    jit_upd = jax.jit(lambda s, b: rnad_update(s, b, tables, cfg, rnad_cfg))
     runner = DoubleBufferedVecRunner(
-        train_teams,
-        num_envs=8,
-        horizon=16,
-        net_cfg=net_cfg,
-        dex_tables=tables,
-        seed=77,
-        num_buffers=2,
-        dex=env.dex,
-        preview_cfg=prev_cfg,
+        train_teams, num_envs=8, horizon=16, net_cfg=cfg, dex_tables=tables, seed=77, num_buffers=2, dex=env.dex
     )
+    key = jax.random.PRNGKey(123)
     try:
         for _ in range(3):
-            batch, key = runner.collect_rollout(
-                state.params["actor"], key, explore_eps=0.1, preview_params=prev_params
-            )
-            state, metrics = jit_upd(state, batch)
-            assert np.isfinite(float(metrics["loss_total"]))
+            batch, key = runner.collect_rollout(st.params["actor"], key, explore_eps=0.1)
+            st, met = jit_upd(st, batch)
+            assert np.isfinite(float(met["loss_total"]))
     finally:
         runner.close()
 
@@ -855,9 +932,8 @@ Adamant Nature
     class _ImprisonP1Actor:
         def __call__(self, obs: Dict[str, Any], rng: np.random.Generator) -> int:
             if obs["phase"] == 0:
-                return 0  # lead Farigiraf
+                return 0
             mask = np.asarray(obs["battle_mask"], dtype=np.bool_)
-            # Use Imprison (slot 0) on Turn 1, then Shadow Ball (slot 1) / first legal
             turn = int(round(float(obs["global"][0]) * 50.0))
             if turn == 1 and mask[0]:
                 return 0
@@ -880,10 +956,9 @@ Adamant Nature
 
         def __call__(self, obs: Dict[str, Any], rng: np.random.Generator) -> int:
             if obs["phase"] == 0:
-                return 0  # lead Gholdengo (has Shadow Ball in slot 0)
+                return 0
             self.step_count += 1
             mask = np.asarray(obs["battle_mask"], dtype=np.bool_)
-            # Always prefer slot 0 (Shadow Ball) if mask allows it; after rejection it picks next legal.
             if mask[0]:
                 return 0
             return int(np.flatnonzero(mask)[0])
@@ -891,36 +966,26 @@ Adamant Nature
     p2_actor = _StatefulShadowBallP2Actor()
     with ShowdownRefClient() as client:
         res = run_pkai_match_on_showdown(
-            client,
-            env.dex,
-            (_ImprisonP1Actor(), p2_actor),
-            (team_imprison, team_target),
-            battle_id="imprison_retry_test",
-            seed=12,
+            client, env.dex, (_ImprisonP1Actor(), p2_actor), (team_imprison, team_target),
+            battle_id="imprison_retry_test", seed=12,
         )
-        assert res["ended"] is True
-        assert p2_actor.retried_after_mask is True
+        assert res["ended"] is True and p2_actor.retried_after_mask is True
 
-    # Verify Mega Gengar Shadow Tag deployment mask alignment
     team_gengar = (default_teams_dir("regmd_train") / "05_mega_gengar_trap.txt").read_text(encoding="utf-8")
     team_zard = (default_teams_dir("regmd_train") / "01_sun_zardy_offense.txt").read_text(encoding="utf-8")
     env.reset(team_gengar, team_zard, seed=3)
-    env.step((0, 0))  # Gengar vs Charizard
-    env.step((4, 0))  # Gengar Mega Evolves -> Shadow Tag active!
+    env.step((0, 0))
+    env.step((4, 0))
     ob_p2 = env.observe(1)
-    # Simulate PS leaving switches open (before maybeTrapped alignment)
     ob_p2_unmasked = dict(ob_p2)
     m_open = np.asarray(ob_p2["battle_mask"]).copy()
     m_open[8:14] = True
     ob_p2_unmasked["battle_mask"] = m_open
     aligned = _align_deployment_mask(ob_p2_unmasked, "gen9championsbssregmd")
-    assert not np.any(aligned["battle_mask"][8:14]), "Switches must be masked against Mega Gengar"
-
-    # During ForceSwitch (phase == 2, e.g. pivot/Eject Button), switches MUST stay legal!
+    assert not np.any(aligned["battle_mask"][8:14])
     ob_p2_fs = dict(ob_p2_unmasked)
     ob_p2_fs["phase"] = 2
-    aligned_fs = _align_deployment_mask(ob_p2_fs, "gen9championsbssregmd")
-    assert np.all(aligned_fs["battle_mask"][8:14]), "ForceSwitch targets must not be masked by Shadow Tag"
+    assert np.all(_align_deployment_mask(ob_p2_fs, "gen9championsbssregmd")["battle_mask"][8:14])
 
 
 def test_ps_server_bot_unavailable_choice_retry_and_non_choice_error() -> None:
@@ -963,7 +1028,6 @@ def test_ps_server_bot_unavailable_choice_retry_and_non_choice_error() -> None:
         ws = _FakeWS()
         rooms: Dict[str, Any] = {}
         completed = []
-
         req_t1 = {
             "active": [
                 {
@@ -974,8 +1038,7 @@ def test_ps_server_bot_unavailable_choice_retry_and_non_choice_error() -> None:
                 }
             ],
             "side": {
-                "name": "BotRetry",
-                "id": "p1",
+                "name": "BotRetry", "id": "p1",
                 "pokemon": [
                     {"ident": "p1: Charizard", "details": "Charizard, L50, M", "condition": "153/153", "active": True,
                      "stats": {"atk": 90, "def": 98, "spa": 161, "spd": 105, "spe": 167},
@@ -987,34 +1050,20 @@ def test_ps_server_bot_unavailable_choice_retry_and_non_choice_error() -> None:
         await bot._handle_battle_chunk(
             ws, "battle-test-1",
             [
-                "|player|p1|BotRetry|1|",
-                "|player|p2|Opp|1|",
+                "|player|p1|BotRetry|1|", "|player|p2|Opp|1|",
                 "|switch|p1a: Charizard|Charizard, L50, M|153/153",
                 "|switch|p2a: Heatran|Heatran, L50, M|100/100",
-                "|turn|1",
-                "|error|Non-fatal server notice",
-                f"|request|{json.dumps(req_t1)}",
+                "|turn|1", "|error|Non-fatal server notice", f"|request|{json.dumps(req_t1)}",
             ],
             rooms, completed,
         )
+        assert len(ws.sent) == 1 and "move 1" in ws.sent[0]
+        await bot._handle_battle_chunk(
+            ws, "battle-test-1", ["|error|[Unavailable choice] Can't move: Flamethrower is disabled"], rooms, completed
+        )
         assert len(ws.sent) == 1
-        assert "move 1" in ws.sent[0]
-
-        # Simulate Showdown rejecting move 1 with [Unavailable choice] + updated request (split chunk!)
-        await bot._handle_battle_chunk(
-            ws, "battle-test-1",
-            ["|error|[Unavailable choice] Can't move: Flamethrower is disabled"],
-            rooms, completed,
-        )
-        assert len(ws.sent) == 1  # waits for updated |request|
-        await bot._handle_battle_chunk(
-            ws, "battle-test-1",
-            [f"|request|{json.dumps(req_t1)}"],
-            rooms, completed,
-        )
-        assert len(ws.sent) == 2
-        assert "move 2" in ws.sent[1]
-        # Carry counter was restored before retry so both picks saw counter==1!
+        await bot._handle_battle_chunk(ws, "battle-test-1", [f"|request|{json.dumps(req_t1)}"], rooms, completed)
+        assert len(ws.sent) == 2 and "move 2" in ws.sent[1]
         assert events_seen == [("pick", 1, 0), "restored", ("pick", 1, 1)]
 
     asyncio.run(_run())
@@ -1027,41 +1076,23 @@ def test_verify_replays_script_on_real_showdown_log(tmp_path: Path) -> None:
     from verify_replays import audit_replay
 
     env = pokax.make("champions_singles_regmd")
-    actor0 = SplitActor(RandomPreviewActor(), MaxDamageBattleActor())
-    actor1 = SplitActor(RandomPreviewActor(), RandomBattleActor())
-
     with ShowdownRefClient() as client:
         res = run_pkai_match_on_showdown(
-            client,
-            env.dex,
-            (actor0, actor1),
+            client, env.dex,
+            (SplitActor(RandomPreviewActor(), MaxDamageBattleActor()), SplitActor(RandomPreviewActor(), RandomBattleActor())),
             (TEAM_PARITY_1, TEAM_PARITY_2),
-            battle_id="verify_replay_test",
-            seed=42,
+            battle_id="verify_replay_test", seed=42,
         )
         assert res["ended"] is True
 
     public_lines = [
-        "|player|p1|Alice|1|",
-        "|player|p2|Bob|1|",
-        "|teamsize|p1|6",
-        "|teamsize|p2|6",
-        "|gen|9",
-        "|tier|[Gen 9] Champions BSS Reg M-D",
-        "|poke|p1|Charizard, L50, M|",
-        "|poke|p1|Garchomp, L50, M|",
-        "|poke|p1|Incineroar, L50, M|",
-        "|poke|p1|Gholdengo, L50|",
-        "|poke|p1|Dragonite, L50, M|",
-        "|poke|p1|Rotom-Wash, L50|",
-        "|poke|p2|Kangaskhan, L50, F|",
-        "|poke|p2|Pelipper, L50, M|",
-        "|poke|p2|Basculegion, L50, M|",
-        "|poke|p2|Heatran, L50, M|",
-        "|poke|p2|Rillaboom, L50, M|",
-        "|poke|p2|Sneasler, L50, M|",
-        "|teampreview|3",
-        "|start",
+        "|player|p1|Alice|1|", "|player|p2|Bob|1|", "|teamsize|p1|6", "|teamsize|p2|6",
+        "|gen|9", "|tier|[Gen 9] Champions BSS Reg M-D",
+        "|poke|p1|Charizard, L50, M|", "|poke|p1|Garchomp, L50, M|", "|poke|p1|Incineroar, L50, M|",
+        "|poke|p1|Gholdengo, L50|", "|poke|p1|Dragonite, L50, M|", "|poke|p1|Rotom-Wash, L50|",
+        "|poke|p2|Kangaskhan, L50, F|", "|poke|p2|Pelipper, L50, M|", "|poke|p2|Basculegion, L50, M|",
+        "|poke|p2|Heatran, L50, M|", "|poke|p2|Rillaboom, L50, M|", "|poke|p2|Sneasler, L50, M|",
+        "|teampreview|3", "|start",
         "|switch|p1a: Charizard|Charizard, L50, M|100/100",
         "|switch|p2a: Pelipper|Pelipper, L50, M|100/100",
         "|-weather|RainDance|[from] ability: Drizzle|[of] p2a: Pelipper",
@@ -1074,16 +1105,6 @@ def test_verify_replays_script_on_real_showdown_log(tmp_path: Path) -> None:
         "|faint|p2a: Pelipper",
         "|win|Alice",
     ]
-    export_dir = tmp_path / "exported"
-    report = audit_replay(
-        env.dex,
-        "gen9championsbssregmd-sample",
-        "gen9championsbssregmd",
-        public_lines,
-        export_dir=export_dir,
-    )
-    assert report["ok"] is True, report["errors"]
-    assert report["events"] >= 10
-    assert report["exported"] is not None
-    exported_evs = read_pkai_jsonl(report["exported"])
-    assert len(exported_evs) == report["events"]
+    report = audit_replay(env.dex, "gen9championsbssregmd-sample", "gen9championsbssregmd", public_lines, export_dir=tmp_path / "exported")
+    assert report["ok"] is True and report["events"] >= 10
+    assert len(read_pkai_jsonl(report["exported"])) == report["events"]

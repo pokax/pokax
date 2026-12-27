@@ -102,11 +102,8 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                     2
                 } else {
                     let mut k = 0;
-                    for s in 0..2 {
-                        if self.state.sides[s]
-                            .active_mon(0)
-                            .is_some_and(|p| !p.fainted)
-                        {
+                    for (s, side) in self.state.sides.iter().enumerate() {
+                        if side.active_mon(0).is_some_and(|p| !p.fainted) {
                             ordered_w_buf[k] = s;
                             k += 1;
                         }
@@ -292,8 +289,8 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                 2
             } else {
                 let mut k = 0;
-                for s in 0..2 {
-                    if self.state.sides[s].active[0].is_some() {
+                for (s, side) in self.state.sides.iter().enumerate() {
+                    if side.active[0].is_some() {
                         gt_buf[k] = s;
                         k += 1;
                     }
@@ -1175,8 +1172,8 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         // Order 28 SubOrder 2: Moody, Harvest, Cud Chew, Pickup (only speed-sort when BOTH sides have a handler!)
         let mut ord28_buf = [0usize; 2];
         let mut ord28_len = 0usize;
-        for s in 0..2 {
-            if self.state.sides[s].active_mon(0).is_some_and(|m| {
+        for (s, side) in self.state.sides.iter().enumerate() {
+            if side.active_mon(0).is_some_and(|m| {
                 !m.fainted
                     && matches!(
                         eff_ability_str(dex, m),
@@ -1335,8 +1332,8 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         // Order 29: Shields Down & Hunger Switch (only speed-sort when BOTH sides have a handler!)
         let mut ord29_buf = [0usize; 2];
         let mut ord29_len = 0usize;
-        for s in 0..2 {
-            if self.state.sides[s].active_mon(0).is_some_and(|m| {
+        for (s, side) in self.state.sides.iter().enumerate() {
+            if side.active_mon(0).is_some_and(|m| {
                 !m.fainted && matches!(eff_ability_str(dex, m), "shieldsdown" | "hungerswitch")
             }) {
                 ord29_buf[ord29_len] = s;

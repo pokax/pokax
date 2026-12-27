@@ -6,7 +6,7 @@ import pytest
 
 import pokax
 from pokax.accelerator import battle
-from pokax.accelerator.fixtures import LEFT, RIGHT
+from pokax.accelerator.fixtures import LEFT, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
 from pokax.accelerator.matchup import compile_matchup
 from pokax.accelerator.queue import play_queue
 from pokax.common.constants import Phase, default_teams_dir
@@ -31,9 +31,10 @@ def test_packed_actions_tail(lanes):
         assert (actual[len(bits) :] == 15).all()
 
 
-def test_queue_preserves_game_ids_and_partial_tail():
-    assert verify(7, first=19) > 7
-    match = compile_matchup(LEFT, RIGHT)
+@pytest.mark.parametrize(("left", "right"), [(LEFT, RIGHT), (PIVOT_LEFT, PIVOT_RIGHT)])
+def test_queue_preserves_game_ids_and_partial_tail(left, right):
+    assert verify(7, first=19, left=left, right=right) > 7
+    match = compile_matchup(left, right)
     seeds = battle.prepare_seeds(19, 37)
     ref = battle.play(match, seeds)
     assert (np.asarray(ref.phase) == Phase.TERMINAL).all()
@@ -43,6 +44,49 @@ def test_queue_preserves_game_ids_and_partial_tail():
         for name in ("winner", "steps", "invalid"):
             np.testing.assert_array_equal(getattr(result, name), getattr(ref, name))
         assert int(result.rounds) * 7 >= int(ref.steps.sum()) - 37
+
+
+def test_pivot_order_waits_for_replacement_and_resumes_once():
+    match = compile_matchup(PIVOT_LEFT, PIVOT_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(party=jax.numpy.array([[[4, 1, 3], [0, 1, 3]]], dtype=np.int32))
+
+    def step(state, a, b):
+        result = battle.step(match, state, np.array([[a, b]], np.int32))
+        assert not result.invalid[0]
+        return result
+
+    # Volt Switch goes first. Scizor waits to use U-turn on the incoming Lucario.
+    first = step(start, 0, 0)
+    assert first.pivot_side[0] == 1
+    np.testing.assert_array_equal(first.pending[0], [0, -1])
+    assert first.pp[0, 0, 4, 0] == start.pp[0, 0, 4, 0]
+    assert first.pp[0, 1, 0, 0] == start.pp[0, 1, 0, 0] - 1
+    second = step(first, 15, 9)
+    assert second.pivot_side[0] == 0 and second.turn[0] == 1
+    np.testing.assert_array_equal(second.pending[0], [-1, -1])
+    assert second.hp[0, 1, 1] < start.hp[0, 1, 1]
+    assert second.pp[0, 0, 4, 0] == start.pp[0, 0, 4, 0] - 1
+    end = step(second, 9, 15)
+    assert end.phase[0] == Phase.TURN and end.turn[0] == 2
+    np.testing.assert_array_equal(end.pp, second.pp)
+
+    # A KO removes the pending attack. The attacker replaces before the KO victim.
+    ko = step(start._replace(hp=start.hp.at[0, 0, 4].set(1)), 0, 0)
+    assert ko.pivot_side[0] == 1
+    np.testing.assert_array_equal(ko.pending[0], [-1, -1])
+    forced = step(ko, 15, 9)
+    assert forced.phase[0] == Phase.FORCE_SWITCH and forced.pivot_side[0] == -1
+    assert forced.hp[0, 1, 1] == start.hp[0, 1, 1]
+    assert step(forced, 9, 15).turn[0] == 2
+
+    # Immunity or an empty bench suppresses the replacement request.
+    ground = start._replace(party=start.party.at[0, 0].set(np.array([3, 1, 4], np.int32)))
+    immune = step(ground, 0, 0)
+    assert immune.hp[0, 0, 3] == start.hp[0, 0, 3]
+    assert immune.pivot_side[0] == -1 and immune.turn[0] == 2
+    alone = step(start._replace(hp=start.hp.at[0, 1, 1].set(0).at[0, 1, 3].set(0)), 1, 0)
+    assert alone.pivot_side[0] == -1 and alone.turn[0] == 2
 
 
 def test_frame_preserves_ids_float_bits_and_reset_flags():

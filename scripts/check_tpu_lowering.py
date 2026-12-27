@@ -11,7 +11,7 @@ from jax import export
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import LEFT, RIGHT  # noqa: E402
+from pokax.accelerator.fixtures import PIVOT_LEFT, PIVOT_RIGHT  # noqa: E402
 from pokax.accelerator.matchup import compile_matchup  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import default_teams_dir  # noqa: E402
@@ -35,7 +35,7 @@ def check(name, fn, *args):
 
 def main():
     check("selection", select, np.ones((8, 2, 128), np.uint32))
-    match = compile_matchup(LEFT, RIGHT)
+    match = compile_matchup(PIVOT_LEFT, PIVOT_RIGHT)
     seeds = battle.prepare_seeds(0, 257)
     check("resident", battle.play, match, seeds)
     check("refill", jax.jit(partial(play_queue, lanes=128)), match, seeds)

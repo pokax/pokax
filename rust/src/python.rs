@@ -374,6 +374,12 @@ impl PyBattleEngine {
         self.inner.rng.showdown_seed()
     }
 
+    /// Diagnostics for device replay only. Never part of a player observation.
+    #[getter]
+    fn _xoshiro_state(&self) -> Option<[u64; 4]> {
+        self.inner.rng.xoshiro_state()
+    }
+
     fn needs_action(&self, side: usize) -> bool {
         self.inner.needs_action(side)
     }

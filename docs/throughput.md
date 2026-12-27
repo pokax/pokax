@@ -12,6 +12,39 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 and Showdown parity follow-up to dd96751
+
+### Full engine
+
+The 200-game sweep starting at 2000 now passes 200/200 with and without player trackers (5,884 turns, 6,788 decisions). The previous builds passed 193/200 with trackers. Keep these seeds in the regression suite.
+
+| Seeds | Corrected behavior |
+| --- | --- |
+| 2036, 2042 | Reveal Own Tempo and Limber when they prevent the corresponding direct status effect |
+| 2048 | A broken guard resets the consecutive protection counter |
+| 2070 | Chained Round spends PP. Round called by Sleep Talk stays free |
+| 2095 | A capped boost-only move fails without extra speed-tie draws |
+| 2158 | Smack Down cancels the grounded target's queued airborne attack |
+| 2163 | Refund free move PP before Mummy breaks the attacker's Illusion |
+
+Seed 2070 depends on the adapter correction in [pkai PR #1](https://github.com/pokax/pkai/pull/1). The submodule pins `16cfc4a`, which passed upstream CI. Update submodules before rebuilding the extension or packaging Colab sources.
+
+After the rule fixes, one million games in each of OutcomeOnly and Headless yielded identical totals across modes. Player 1 won 500,284, player 2 won 499,716, and there were zero draws, 18,138,244 turns and 23,463,024 decisions. The older controls below predate these fixes. These single runs check totals only.
+
+### Device pivots
+
+The fixed-shape kernel accepts U-turn, Volt Switch and Flip Turn. It stores the waiting move slot across a replacement decision and resumes against the incoming target. A KO cancels the queued attack. The pivot user replaces first if both sides need to switch. Immunity and an empty bench suppress the pivot. The original direct-damage fixture remains available without `--pivots`.
+
+Rust replay matched the device kernel on 256 games per fixture, covering 4,851 decisions with pivots and 4,910 without. Each step checks all four battle RNG words, HP, PP, party order, turn, phase, winner and both nonterminal action masks. Rebuild the extension with `maturin develop --release --locked` to include the private RNG diagnostic. It stays out of player observations.
+
+On a Ryzen 7 9700X using JAX on CPU, all three schedules agreed on winners, decision counts and invalid flags for 8,192 games (156,845 decisions). Five timed calls per schedule followed warm-up. With 512 lanes, refill raised utilization from 59.3% to 94.9% and reduced median time from 73.30 ms to 49.60 ms. Running all games together took 46.66 ms. These measurements cover the restricted pair only. Both single-chip TPU targets still need hardware runs.
+
+```sh
+python scripts/fuzz_parity.py --games 200 --seed 2000 --check-tracker --workers 4
+python scripts/benchmark_device_battles.py --pivots --verify 256 --games 8192 --lanes 512 --repeats 5
+python scripts/check_tpu_lowering.py
+```
+
 ## M4–M6 update on top of 219f378
 
 ### Full-game CPU control
@@ -94,7 +127,7 @@ The Python run used a separately profiled extension, the same teams and 16 live 
 - On this x86-64 build a move slot went from 16 to 6 bytes, and a Pokémon from 576 to 448 bytes. A side grew from 104 to 160 bytes because it now owns the singles Transform backup. The outcome engine occupies 672 bytes inline versus 13,576 bytes for the previous shared engine. These sizes exclude heap-backed arrays.
 - The allocation diagnostic counted 154 requests for 10,000 complete outcome games with one worker, including chunk initialization. The original measurement was 413,056 requests. Uncommon rules can still allocate.
 - The new and previous extension produced matching checksums of both observation buffers for 1,200 batches of 128 environments (6,496 completed games). All nine Rust tests passed in portable and native builds. All 18 singles tests passed on the rebuilt Python extension.
-- An extended 200-seed Showdown comparison with tracking enabled passed 193 games on both builds. Seeds 2048, 2095 and 2158 diverged in battle RNG. Seeds 2036, 2042, 2070 and 2163 differed in player observations. Each mismatch reproduced at the same step with the same values on the previous extension. Keep these as open parity issues.
+- An extended 200-seed Showdown comparison with tracking enabled passed 193 games on both builds. Seeds 2048, 2095 and 2158 diverged in battle RNG. Seeds 2036, 2042, 2070 and 2163 differed in player observations. Each mismatch reproduced at the same step with the same values on the previous extension. The M5 follow-up above covers all seven regressions.
 
 ### M4–M5 prototype
 

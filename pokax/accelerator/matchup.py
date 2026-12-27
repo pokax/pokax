@@ -23,6 +23,7 @@ class Matchup(NamedTuple):
     crit: np.ndarray         # denominator
     stab: np.ndarray
     base: np.ndarray         # [side, mon, move, opposing mon]
+    pivot: np.ndarray        # successful hit requests a mid-turn replacement
     effectiveness: np.ndarray  # quarter units, 0 = immune
 
 
@@ -37,7 +38,7 @@ _MOVES = set("""
 aerialace aquajet brickbreak bulletpunch crosschop dragonclaw dragonpulse
 drillrun earthquake extremespeed hypervoice iceshard leafblade megahorn
 nightslash powergem psychocut quickattack seedbomb shadowclaw slash
-smartstrike stoneedge surf xscissor
+smartstrike stoneedge surf xscissor uturn voltswitch flipturn
 """.split())
 
 
@@ -77,6 +78,7 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     pp, priority, accuracy, crit, stab = (np.empty((2, 6, 4), np.int32) for _ in range(5))
     base = np.empty((2, 6, 4, 6), np.int32)
     eff = np.empty_like(base)
+    pivot = np.zeros_like(pp, dtype=np.bool_)
     for s, team in enumerate(teams):
         for i, member in enumerate(team):
             me = species[member.species]
@@ -87,6 +89,7 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                 ix = (s, i, slot)
                 pp[ix] = (min(20, mv["pp"]) // 5 + 1) * 4
                 priority[ix] = mv["priority"]
+                pivot[ix] = mv.get("selfSwitch") is True
                 accuracy[ix] = 0 if mv["accuracy"] is True else mv["accuracy"]
                 crit[ix] = {1: 24, 2: 8}[mv["critRatio"]]
                 stab[ix] = mv["type"] in me["types"]
@@ -102,4 +105,4 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                     eff[ix][j] = multiplier
     if np.intersect1d(speed[0], speed[1]).size:
         raise ValueError("opposing speed ties require the full engine")
-    return Matchup(hp, speed, pp, priority, accuracy, crit, stab, base, eff)
+    return Matchup(hp, speed, pp, priority, accuracy, crit, stab, base, pivot, eff)

@@ -209,6 +209,14 @@ impl Rng {
         Self::from_showdown_seed(&format!("sodium,{hex}")).unwrap()
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn xoshiro_state(&self) -> Option<[u64; 4]> {
+        match &self.backend {
+            Backend::Xoshiro(words) => Some(*words),
+            Backend::Sodium(_) => None,
+        }
+    }
+
     pub fn showdown_seed(&self) -> Option<String> {
         match &self.backend {
             Backend::Sodium(key) => {

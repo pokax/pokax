@@ -26,6 +26,8 @@ class State(NamedTuple):
     phase: jax.Array
     winner: jax.Array  # 0 or 1, -1 for unfinished or draw
     steps: jax.Array
+    pivot_side: jax.Array  # -1 or the only side currently choosing a pivot replacement
+    pending: jax.Array  # move slot per player, -1 for no suspended attack
     invalid: jax.Array  # illegal choice or unsupported Struggle
 
 
@@ -72,7 +74,7 @@ def _initial(match, seed):
     preview = _scale(jnp.stack((a, b)), 120)
     party = jnp.asarray(PREVIEW_ORDERS, jnp.int32)[preview]
     state = State(match.hp, match.pp, party, seed[0], policy, jnp.int32(1),
-                  jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.bool_(False))
+                  jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.int32(-1), jnp.full(2, -1, jnp.int32), jnp.bool_(False))
     return state, preview
 
 
@@ -81,7 +83,11 @@ def _mask(state):
     active = state.party[:, 0]
     live = state.hp[side, active] > 0
     turn = state.phase == Phase.TURN
-    replace = (state.phase == Phase.FORCE_SWITCH) & ~live
+    # A pivot that KOs its target switches first. The KO replacement follows
+    # in a separate decision once the suspended action queue has drained.
+    replace = (state.phase == Phase.FORCE_SWITCH) & jnp.where(
+        state.pivot_side >= 0, state.pivot_side == side, ~live
+    )
     moves = (state.pp[side, active] > 0) & turn
     switch = jnp.any(state.party[:, 1:, None] == jnp.arange(6), axis=1)
     switch &= (state.hp > 0) & (turn | replace[:, None])
@@ -117,7 +123,7 @@ def _hit(match, rng, hp, pp, active, slot, side, moving):
     damage = damage * (2 + match.stab[ix]) // 2
     damage = jnp.where(hit, jnp.maximum(1, damage * mult // 4), 0)
     hp = hp.at[foe, defender].set(jnp.maximum(0, hp[foe, defender] - damage))
-    return rng, hp, pp
+    return rng, hp, pp, hit & match.pivot[ix]
 
 
 def _step(match, state, actions):
@@ -131,17 +137,27 @@ def _step(match, state, actions):
     active = jnp.where(switching, actions - 8, old)
     party = jnp.where(state.party == active[:, None], old[:, None], state.party)
     party = party.at[:, 0].set(active)
-    slot = actions.clip(0, 3)
+    # The waiting player chose this move before the pivot. Only resolve it
+    # against the incoming target, without resampling or spending PP twice.
+    moving = (actions < 4) | (state.pending >= 0)
+    slot = jnp.where(state.pending >= 0, state.pending, actions.clip(0, 3))
     priority = match.priority[side, active, slot]
     speed = match.speed[side, active]
     first = ((priority[1] > priority[0]) |
              ((priority[1] == priority[0]) & (speed[1] > speed[0]))).astype(jnp.int32)
-    rng, hp, pp = _hit(match, state.battle_rng, state.hp, state.pp, active, slot, first, actions < 4)
-    rng, hp, pp = _hit(match, rng, hp, pp, active, slot, 1-first, actions < 4)
+    second = 1 - first
+    bench = (state.hp[side[:, None], party[:, 1:]] > 0).any(axis=1)
+    rng, hp, pp, pivot_a = _hit(match, state.battle_rng, state.hp, state.pp, active, slot, first, moving)
+    pause = pivot_a & bench[first]
+    queued = pause & (side == second) & moving & (hp[side, active] > 0)
+    pending = jnp.where(queued, slot, -1)
+    rng, hp, pp, pivot_b = _hit(match, rng, hp, pp, active, slot, second, moving & ~pause)
+    pivot = jnp.where(pause, first, jnp.where(pivot_b & bench[second], second, -1))
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
     ko = (left == 0).any()
-    force = (hp[side, active] == 0).any() & ~ko
+    pivot = jnp.where(ko, -1, pivot)
+    force = ((hp[side, active] == 0).any() | (pivot >= 0)) & ~ko
     limit = (state.turn >= 200) & ~force
     done = ko | limit
     cur = hp[brought].sum(axis=1)
@@ -153,7 +169,7 @@ def _step(match, state, actions):
     winner = jnp.where(done & (diff != 0), (diff < 0).astype(jnp.int32), -1)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)
-    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, invalid)
+    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid)
     return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
 
 

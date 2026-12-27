@@ -18,3 +18,17 @@ RIGHT = (
     Member("tyranitar", "unnerve", ("stoneedge", "powergem", "earthquake", "dragonclaw")),
     Member("baxcalibur", "icebody", ("iceshard", "brickbreak", "dragonclaw", "earthquake")),
 )
+
+# Keep the original non-pivot pair for direct comparison with earlier benchmarks.
+PIVOT_LEFT = (
+    LEFT[0],
+    LEFT[1]._replace(moves=("flipturn", "surf", "dragonpulse", "earthquake")),
+    LEFT[2],
+    LEFT[3],
+    LEFT[4]._replace(moves=("uturn", "bulletpunch", "nightslash", "psychocut")),
+    LEFT[5],
+)
+PIVOT_RIGHT = (
+    Member("heliolisk", "solarpower", ("voltswitch", "dragonpulse", "surf", "quickattack")),
+    *RIGHT[1:],
+)

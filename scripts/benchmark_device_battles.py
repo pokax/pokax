@@ -15,23 +15,24 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import LEFT, RIGHT  # noqa: E402
+from pokax.accelerator.fixtures import LEFT, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
 from pokax.accelerator.matchup import compile_matchup, reference_team  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import Phase  # noqa: E402
 
 
-def verify(count: int, first: int = 0) -> int:
+def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT) -> int:
     """Replay device actions in Rust, comparing all lanes on every decision."""
-    match = compile_matchup(LEFT, RIGHT)
+    match = compile_matchup(left, right)
     seeds = battle.prepare_seeds(first, count)
     state, actions = battle.initial(match, seeds)
-    teams = reference_team(LEFT), reference_team(RIGHT)
+    teams = reference_team(left), reference_team(right)
     refs = [pokax.make("champions_singles_regmd") for _ in range(count)]
     for i, env in enumerate(refs):
         env.reset(*teams, seed=first + i)
     steps = 0
-    for _ in range(205):
+    # Preview, up to two pivot requests per turn, and KO replacements.
+    for _ in range(605):
         cpu, choices, masks = jax.device_get((state, actions, battle.legal_mask(state)))
         for i, env in enumerate(refs):
             if env.engine.terminated:
@@ -42,6 +43,11 @@ def verify(count: int, first: int = 0) -> int:
             env.engine.step_indices(*map(int, choices[i]))
             projection = env.state_projection()
             context = f"seed={first + i}, step={cpu.steps[i]}, actions={choices[i]}"
+            # Compare even on misses, forced replacements and the final step,
+            # where an extra draw can otherwise leave the projection unchanged.
+            words = [int(lo) | (int(hi) << 32) for lo, hi in cpu.battle_rng[i]]
+            if words != list(env.engine._xoshiro_state):
+                raise AssertionError(f"{context}: battle RNG diverged")
             for s, side in enumerate(projection["sides"]):
                 mons = side["pokemon"]
                 actual = {
@@ -82,6 +88,7 @@ def main() -> None:
     args.add_argument("--games", type=int, default=8192)
     args.add_argument("--lanes", type=int, help="queue width (default: up to 1024)")
     args.add_argument("--repeats", type=int, default=5)
+    args.add_argument("--pivots", action="store_true", help="Include U-turn, Volt Switch and Flip Turn")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -91,8 +98,9 @@ def main() -> None:
     if opt.require_tpu and jax.default_backend() != "tpu":
         args.error("TPU requested but JAX selected " + jax.default_backend())
 
-    checked = verify(opt.verify)
-    host = compile_matchup(LEFT, RIGHT), battle.prepare_seeds(0, opt.games)
+    left, right = (PIVOT_LEFT, PIVOT_RIGHT) if opt.pivots else (LEFT, RIGHT)
+    checked = verify(opt.verify, left=left, right=right)
+    host = compile_matchup(left, right), battle.prepare_seeds(0, opt.games)
     match, seeds = jax.block_until_ready(jax.device_put(host))
     methods = {
         "resident": lambda: battle.play(match, seeds),
@@ -124,8 +132,9 @@ def main() -> None:
 
     decisions = int(ref.steps.sum())
     report = {
-        "scope": "restricted direct damage, fixed pair; synchronized resident calls include dispatch",
+        "scope": "restricted fixed pair, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
+        "pivots": opt.pivots,
         "games": opt.games,
         "lanes": opt.lanes,
         "verified": opt.verify,

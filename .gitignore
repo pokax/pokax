@@ -21,3 +21,4 @@
 /pokax/data/formats/*.json
 /data/*.pkai.jsonl*
 /battle-logs/
+/third_party/ps-web/

@@ -138,8 +138,12 @@ def test_queue_ping_pong_and_dead_peer():
 def test_noinit_requeues_rotates_and_logs(monkeypatch, tmp_path):
     user = "|updateuser| TestBot|1|1|{}"
     first = Socket(user, ">battle-old\n|player|p1|TestBot|1")
-    second = Socket(user, ">battle-old\n|noinit|nonexistent",
-                    ">battle-old\n|noinit|nonexistent", ">battle-new\n|player|p1|TestBot|1\n|tie|")
+    second = Socket(
+        user,
+        ">battle-old\n|noinit|nonexistent",
+        ">battle-old\n|noinit|nonexistent",
+        ">battle-new\n|player|p1|TestBot|1\n|tie|",
+    )
     sockets = iter([first, second])
 
     async def connect(url, timeout):
@@ -166,3 +170,36 @@ def test_replay_uses_latest_history_and_excludes_requests(tmp_path):
         '|request|{"side":{}}\n|sentchoice|move 1\n>battle-room\n|win|TestBot\n'
     )
     assert _load_replay_source(path)[2] == ["|init|battle", "|turn|1", "|win|TestBot"]
+
+
+def test_incoming_pm_challenge(monkeypatch):
+    challenge = "|pm| Player| TestBot|/challenge gen9championsbssregmd|gen9championsbssregmd|||"
+    ws = Socket(
+        "|updateuser| TestBot|1|1|{}",
+        "|pm| TestBot| Player|/challenge gen9championsbssregmd|",
+        "|pm| Player| TestBot|/challenge gen9ou|",
+        challenge,
+        challenge,
+        "|pm| Player| TestBot|/challenge",
+        challenge,
+        ">battle-gen9championsbssregmd-1\n|player|p1|TestBot|1\n|tie|",
+    )
+
+    async def connect(url, timeout):
+        return ws
+
+    ready = asyncio.Event()
+    monkeypatch.setattr(bridge._AsyncWebSocketClient, "connect", connect)
+    asyncio.run(bot().run(ready=ready))
+    assert ready.is_set()
+    assert [line for line in ws.sent if line.startswith("|/accept")] == ["|/accept player", "|/accept player"]
+
+
+def test_room_log_hp_projection():
+    from scripts.verify_replays import _public_hp
+
+    assert (
+        _public_hp("|switch|p2a: Rotom|Rotom-Wash, L50|75/157 brn") == "|switch|p2a: Rotom|Rotom-Wash, L50|47/100 brn"
+    )
+    assert _public_hp("|-damage|p1a: A|1/220") == "|-damage|p1a: A|1/100"
+    assert _public_hp("|-sethp|p1a: A|40/200|p2a: B|101/200") == "|-sethp|p1a: A|20/100r|p2a: B|50/100g"

@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+export JAX_PLATFORMS="${JAX_PLATFORMS:-cpu}"
+
+for cmd in git curl node; do
+  if ! command -v "$cmd" >/dev/null 2>&1; then
+    echo "Missing required tool: $cmd (need git, curl, Node.js 22+, Python 3.11+, and Rust/cargo on first build)." >&2
+    exit 1
+  fi
+done
+
+if [ ! -f crates/pkai/Cargo.toml ]; then
+  echo "Initializing git submodules..." >&2
+  git submodule update --init --recursive
+fi
+
+has_deps() {
+  "$1" -c "import pokax._core, jax" >/dev/null 2>&1
+}
+
+PYTHON=""
+for candidate in .venv/bin/python "${VIRTUAL_ENV:+${VIRTUAL_ENV}/bin/python}" "$(command -v python3 || true)"; do
+  if [ -n "$candidate" ] && [ -x "$candidate" ] && has_deps "$candidate"; then
+    PYTHON="$candidate"
+    break
+  fi
+done
+
+if [ -z "$PYTHON" ]; then
+  if ! command -v cargo >/dev/null 2>&1; then
+    echo "First-time setup requires Rust (cargo) to build pokax._core. Install from https://rustup.rs and re-run ./play-local." >&2
+    exit 1
+  fi
+  echo "Bootstrapping .venv and building pokax Rust extension (first run only)..." >&2
+  if command -v uv >/dev/null 2>&1; then
+    [ -x .venv/bin/python ] || uv venv --python 3.12 .venv || uv venv .venv
+    uv pip install --python .venv/bin/python maturin
+    VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --extras jax --uv
+  else
+    [ -x .venv/bin/python ] || python3 -m venv .venv
+    .venv/bin/pip install --upgrade pip maturin
+    VIRTUAL_ENV="$PWD/.venv" .venv/bin/maturin develop --release --extras jax
+  fi
+  PYTHON=".venv/bin/python"
+fi
+
+exec "$PYTHON" -u scripts/local_battle.py "$@"

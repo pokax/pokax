@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -27,6 +28,28 @@ from pokax._core import Tracker
 import pokax
 from pokax.pkai import ShowdownAdapter, validate_viewer_isolation, write_pkai_jsonl
 from pokax.singles_63.observation import decode_single_obs
+
+
+def _public_hp(line: str) -> str:
+    """Project private Champions HP in bot room logs to Showdown spectator percentages."""
+    fields = line.split("|")
+    if len(fields) < 4 or fields[1] not in {"switch", "drag", "replace", "-damage", "-heal", "-sethp"}:
+        return line
+    for i in range(3, len(fields)):
+        match = re.fullmatch(r"(\d+)/(\d+)( .*)?", fields[i])
+        if not match:
+            continue
+        hp, maximum = map(int, match.group(1, 2))
+        if not 0 < hp <= maximum or maximum == 100:
+            continue
+        pct = max(1, hp * 100 // maximum)
+        color = ""
+        if pct == 20:
+            color = "y" if hp * 5 > maximum else "r"
+        elif pct == 50:
+            color = "g" if hp * 2 > maximum else "y"
+        fields[i] = f"{pct}/100{color}{match[3] or ''}"
+    return "|".join(fields)
 
 
 def _load_replay_source(path: Path) -> Tuple[str, str, List[str]]:
@@ -43,7 +66,7 @@ def _load_replay_source(path: Path) -> Tuple[str, str, List[str]]:
         # A rejoin provides the entire history again. Exclude private decisions
         # and room headers before replaying from both sides.
         start = max((i for i, line in enumerate(lines) if line == "|init|battle"), default=0)
-        lines = [line for line in lines[start:] if not line.startswith((">", "|request|", "|sentchoice|"))]
+        lines = [_public_hp(line) for line in lines[start:] if not line.startswith((">", "|request|", "|sentchoice|"))]
     return path.stem, "gen9championsbssregmd", lines
 
 
@@ -179,8 +202,7 @@ def main() -> int:
         status = "PASS" if res["ok"] else "FAIL"
         extra = f" -> {res['exported']}" if res["exported"] else ""
         print(
-            f"[{status}] {res['replay_id']} ({res['format_id']}) "
-            f"| turns={res['turns']} events={res['events']}{extra}"
+            f"[{status}] {res['replay_id']} ({res['format_id']}) | turns={res['turns']} events={res['events']}{extra}"
         )
         if res["ok"]:
             passed += 1

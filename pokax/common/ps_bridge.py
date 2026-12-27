@@ -880,6 +880,7 @@ class ShowdownServerBot:
         search: bool = False,
         timer: bool = False,
         reconnects: int = 0,
+        ready: Optional[asyncio.Event] = None,
     ) -> List[ServerMatchResult]:
         """Play sequential games, optionally rejoining active rooms after connection loss."""
         if search and challenge_user:
@@ -961,15 +962,36 @@ class ShowdownServerBot:
                             if len(parts) < 4 or parts[3] != "1" or to_ps_id(parts[2].split("@")[0]) != self.user_id:
                                 continue
                             logged_in = True
+                            if ready is not None:
+                                ready.set()
                             if active:
                                 for room in sorted(active):
                                     await self._send_room(ws, "", f"/join {room}")
                             else:
                                 await self._start_game(ws, challenge_user, search)
-                        elif (ln.startswith("|updatechallenges|") and logged_in and not pending
-                              and not (challenge_user or search or active)):
-                            info = json.loads(ln[len("|updatechallenges|"):] or "{}")
-                            for challenger, fmt in (info.get("challengesFrom") or {}).items():
+                        elif logged_in and not (challenge_user or search or active):
+                            if ln.startswith("|updatechallenges|"):
+                                info = json.loads(ln[len("|updatechallenges|") :] or "{}")
+                                incoming = info.get("challengesFrom") or {}
+                                if not any(fmt == self.format_id for fmt in incoming.values()):
+                                    pending = False
+                                    continue
+                            elif ln.startswith("|pm|"):
+                                # Current Showdown sends /challenge FORMAT|builder|... to both users.
+                                parts = ln.split("|", 5)
+                                if len(parts) < 5 or to_ps_id(parts[3]) != self.user_id:
+                                    continue
+                                if parts[4] == "/challenge":
+                                    pending = False
+                                    continue
+                                if not parts[4].startswith("/challenge "):
+                                    continue
+                                incoming = {parts[2]: parts[4].removeprefix("/challenge ")}
+                            else:
+                                continue
+                            if pending:
+                                continue
+                            for challenger, fmt in incoming.items():
                                 if fmt == self.format_id:
                                     await self._send_room(ws, "", f"/utm {next(self._teams)}")
                                     await self._send_room(ws, "", f"/accept {to_ps_id(challenger)}")

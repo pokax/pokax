@@ -171,9 +171,25 @@ python -m pokax.singles_63.play --checkpoint checkpoints/run1/step_002000.npz
 
 Use the notebook timings to choose staging and buffer count. Set `use_drive = True` before benchmarking to write periodic checkpoints and metrics to Drive. Use a separate directory per experiment. With `--resume PATH`, updates are additional and intervals use the global step. The sampling key is restored for new checkpoints. Rust episodes and recurrent carries restart. JSONL elapsed time and episode counts restart with each process.
 
-### Showdown
+### Local browser matches
 
-Both local play and the Showdown bot sample by default. Add `--greedy` to match greedy checkpoint evaluation.
+On a fresh clone (requires `git`, `curl`, `Node.js 22+` / `24`, `Python 3.11+`, and `Rust/cargo` on first build):
+
+```bash
+git clone --recurse-submodules https://github.com/pokax/pokax.git
+cd pokax
+./play-local
+```
+
+On first run, `./play-local` automatically initializes submodules, bootstraps `.venv` and builds the Rust extension via `maturin`, sets up the pinned Showdown server, exports Reg M-D format data, caches the Showdown Preact client, downloads the default demo checkpoint (`dist/cpu-smoke/step_000500.npz`, SHA-256 verified) from GitHub Releases, and opens [the modern Preact client](http://127.0.0.1:8000/) (also served at `/newclient`; classic UI remains at `/oldclient`). Pass `--checkpoint PATH` to use another local checkpoint. Sprites and battle audio load from the Showdown CDN.
+
+The client signs in as Player without a password (auto-falling back to Player2..20 across multiple tabs). Select a preset or custom Teambuilder team, hover over the icons to inspect moves, click **挑战 Pokax** and pick three in order. Return to **Home** to play again. The bot rotates training teams and plays greedily. Use `--sample` to sample actions, `--team FILE_OR_DIR` to set the bot pool, or `--port 8010 --no-browser` to open the page manually. Press Ctrl+C to stop both processes.
+
+Only the local loopback interface is used for battles. Keep the guest server private. Room logs under `battle-logs/local/<timestamp>/` include the bot's private requests. Run `python scripts/verify_replays.py --inputs battle-logs/local/<timestamp>/` to check a session.
+
+### Public Showdown
+
+The terminal game and public Showdown bot sample by default. Add `--greedy` to match greedy checkpoint evaluation.
 
 Set `PS_PASSWORD` outside the command line. Choose one of `--challenge-user NAME`, `--accept` (any incoming challenge for this format), or `--search`. The bot rotates directory entries in filename order. A single export also works.
 

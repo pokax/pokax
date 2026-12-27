@@ -695,6 +695,15 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                         });
                     let switch_flags =
                         self.execute_move(dex, item.side, eff_slot, eff_struggle, opp_pending_move);
+                    if let Some((side, id)) = self.cancel_queued_move.take() {
+                        if let Some(offset) = queue[idx..].iter().position(|q| {
+                            q.side == side as usize
+                                && matches!(q.kind, QueuedKind::Move { mon_id, .. } if mon_id == id)
+                        }) {
+                            queue.remove(idx + offset);
+                            self.queued_move_idx[side as usize] = None;
+                        }
+                    }
                     // Ensure Self-Destruct / Explosion fainted user has boosts/status cleared after move completes
                     if let Some(m) = self.state.sides[item.side].active_mon_mut(0) {
                         if m.fainted {

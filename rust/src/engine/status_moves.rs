@@ -625,10 +625,15 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
 
         // Self stat boosts (Swords Dance, Nasty Plot, Calm Mind, Dragon Dance, Bulk Up, Shell Smash, Growth, etc.)
         if !mv.boosts.is_empty() {
+            let mut changed = false;
             for (i, &d) in mv.boosts.values.iter().enumerate() {
                 if d != 0 {
-                    self.apply_stat_boost(side, i, d, false);
+                    changed |= self.apply_stat_boost(side, i, d, false);
                 }
+            }
+            // A capped boost-only move skips both hit-loop Update events (including speed ties).
+            if !changed && mv.data.volatile_status.is_none() && mv.data.heal.is_none() {
+                return (false, false);
             }
         }
         // Healing moves (fail at full HP; Roost does not ground if it fails!)
@@ -2185,14 +2190,16 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             let (def_ab, already_conf, grounded) = {
                 let om = &self.state.sides[opp].pokemon[opp_id as usize];
                 (
-                    om.ability_id(&self.dex).to_string(),
+                    self.eff_ability_rule(om),
                     om.confusion_turns > 0,
                     self.is_grounded(om),
                 )
             };
             let safe = self.state.sides[opp].safeguard > 0 && !atk_infiltrator;
             let misty = self.state.field.terrain == Terrain::Misty && grounded;
-            if !already_conf && !safe && !misty && def_ab != "owntempo" {
+            if def_ab == AbilityRule::OwnTempo {
+                self.reveal_current_ability(opp, opp_id);
+            } else if !already_conf && !safe && !misty {
                 self.state.sides[opp].pokemon[opp_id as usize].confusion_turns =
                     self.rng.random_range(2, 6) as u8;
                 self.emit_public(|_| PkAIEvent::Volatile {

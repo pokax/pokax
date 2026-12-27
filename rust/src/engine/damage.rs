@@ -1770,6 +1770,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                         };
                         if can_mummy {
                             if let Some(mummy_idx) = self.dex.ability_idx("mummy") {
+                                self.break_illusion_if_active(atk_side, atk_id);
                                 self.emit_public(|_| PkAIEvent::RevealAbility {
                                     side: pk_side(def_side),
                                     slot: Slot::A,
@@ -2431,8 +2432,17 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             {
                 return false
             }
-            Status::Par if mon.has_type(TypeId::Electric) || ab == AbilityRule::Limber => {
-                return false
+            Status::Par if mon.has_type(TypeId::Electric) => return false,
+            Status::Par if ab == AbilityRule::Limber => {
+                // Limber is public only for a direct status move, never a secondary roll.
+                if self
+                    .dex
+                    .move_idx(source)
+                    .is_some_and(|idx| self.dex.moves[idx].status.as_deref() == Some("par"))
+                {
+                    self.reveal_current_ability(side, mon_id);
+                }
+                return false;
             }
             Status::Psn | Status::Tox
                 if ((!opp_corrosion

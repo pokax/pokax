@@ -689,6 +689,20 @@ def test_m25_random_pool_regmd_fuzz_parity() -> None:
     assert rc == 0
 
 
+def test_regmd_showdown_tracker_regressions() -> None:
+    from scripts.fuzz_parity import _run_worker_chunk, load_supported_pools
+
+    # Own Tempo, Limber, broken guard, chained Round, capped boost,
+    # Smack Down against a charging move, and Mummy breaking Illusion.
+    seeds = [2036, 2042, 2048, 2070, 2095, 2158, 2163]
+    result = _run_worker_chunk(
+        0, seeds, load_supported_pools(), max_steps=160, stop_on_fail=False,
+        check_tracker=True, recycle_every=len(seeds), progress_every=0,
+    )
+    assert not result["failures"], [failure["error"] for failure in result["failures"]]
+    assert result["completed"] == len(seeds)
+
+
 def test_m4_live_websocket_showdown_server_bot_end_to_end() -> None:
     """End-to-end live RFC-6455 WebSocket test of `ShowdownServerBot` playing a real
     Reg M-D 6-choose-3 battle backed by pinned Pokémon Showdown (`refsim/server.js`)."""

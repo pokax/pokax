@@ -398,7 +398,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             || (self.state.sides[side].pokemon[mon_id as usize].uproar_turns > 0
                 && mv.rule == MoveRule::Uproar)
             || self.state.sides[side].pokemon[mon_id as usize].two_turn_move_idx == Some(move_idx);
-        let mut free_pp_refund = None;
+        self.pending_pp_refund = 0;
         if let Some(slot) = move_slot {
             // Mid-turn PP depletion (`Spite` / `Eerie Spell`): if PP dropped to 0 before this move runs, `cant|nopp`!
             if !is_continuing_lock
@@ -447,8 +447,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                 mon.move_used_mask |= 1u8 << slot;
             }
             if is_continuing_lock {
-                let delta = if opp_pressure { 2i8 } else { 1i8 };
-                free_pp_refund = Some(delta);
+                self.pending_pp_refund = if opp_pressure { 2 } else { 1 };
             }
         } else if is_struggle {
             let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -465,18 +464,8 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             opp_pending_move,
             None,
         );
+        self.pending_pp_refund = 0;
         self.check_leppa_berry(side);
-        if let Some(delta) = free_pp_refund {
-            // Continuing turns of Outrage/Thrash/Petal Dance/Raging Fury/Uproar/two-turn release spend 0 PP;
-            // offset `Tracker::Move`'s PP deduction publicly (matches `ShowdownAdapter` `[from] lockedmove`).
-            self.emit_public(|_| PkAIEvent::PpChange {
-                side: pk_side(side),
-                slot: Slot::A,
-                mon_id: pk_mon(mon_id),
-                move_id: mv.id.clone(),
-                delta,
-            });
-        }
         // Exact Showdown `runEvent('AfterMove')`: `charge` and `lockedmove` share `(ord=false, pri=0, sub=2)`!
         if !self.state.sides[side].pokemon[mon_id as usize].fainted
             && self.state.sides[side].pokemon[mon_id as usize].charged
@@ -1193,6 +1182,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                     .active_mon(0)
                     .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "pressure")
                     && dex.moves[called_idx].triggers_pressure;
+                self.pending_pp_refund = if called_opp_pressure { 2 } else { 1 };
                 let sub_flags = self.execute_move_inner(
                     dex,
                     side,
@@ -1203,14 +1193,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                     opp_pending_move,
                     Some((caller_slot, caller_prio, caller_prankster)),
                 );
-                // Called move (`Sleep Talk` / `Copycat`) spends 0 PP of the called move; offset `Tracker::Move`!
-                self.emit_public(|_| PkAIEvent::PpChange {
-                    side: pk_side(side),
-                    slot: Slot::A,
-                    mon_id: pk_mon(mon_id),
-                    move_id: dex.moves[called_idx].id.clone(),
-                    delta: if called_opp_pressure { 2 } else { 1 },
-                });
+                self.pending_pp_refund = 0;
                 // Exact Showdown: outer `Sleep Talk` / `Copycat` completes `hitStepMoveHitLoop` (2x `eachEvent('Update')`,
                 // both post-faint since the inner called move already resolved faints!).
                 self.each_event_update();
@@ -1403,11 +1386,17 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         if mv.data.rule == MoveRule::Feint || mv.data.breaks_protect {
             let type_immune = self.move_effectiveness(&mv, side, opp).is_none();
             if !type_immune {
-                let om = &mut self.state.sides[opp].pokemon[opp_id as usize];
+                let target = &mut self.state.sides[opp];
+                let om = &mut target.pokemon[opp_id as usize];
+                if om.protected || target.quick_guard || target.wide_guard {
+                    // Showdown removes stall only when a shield actually broke.
+                    om.protect_counter = 0;
+                    om.stall_turns = 0;
+                }
                 om.protected = false;
                 om.protect_kind = ProtectKind::None;
-                self.state.sides[opp].quick_guard = false;
-                self.state.sides[opp].wide_guard = false;
+                target.quick_guard = false;
+                target.wide_guard = false;
             }
         }
         // Quick Guard & Wide Guard (`onTryHitPriority: 4`, runs BEFORE Protect priority 3!)
@@ -2311,6 +2300,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                 let ws = om.semi_invuln == crate::state::SemiInvuln::Sky;
                 let hm = om.magnet_rise_turns > 0;
                 if ws {
+                    self.cancel_queued_move = Some((opp as u8, opp_id));
                     om.semi_invuln = crate::state::SemiInvuln::None;
                     om.two_turn_move_idx = None;
                     om.two_turn_turns = 0;

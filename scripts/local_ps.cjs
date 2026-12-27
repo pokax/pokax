@@ -21,6 +21,7 @@ const oldHtml = fs.readFileSync(path.join(web, 'testclient-old.html'), 'utf8')
   `)
   .replace(/<script>\s*window.onload =[\s\S]*?<\/script>/, '<script src="/pokax.js"></script>');
 const newHtml = fs.readFileSync(path.join(web, 'testclient-new.html'), 'utf8')
+  .replace('</head>', '\t<link rel="stylesheet" href="/champions-battle.css" />\n</head>')
   .replace('https://play.pokemonshowdown.com/iconbeta.png', '/iconbeta.png')
   .replace('https://play.pokemonshowdown.com/config/config.js', '/config/config.js')
   .replace('https://play.pokemonshowdown.com/data/pokedex-mini.js', '/data/pokedex-mini.js')
@@ -39,10 +40,15 @@ const newHtml = fs.readFileSync(path.join(web, 'testclient-new.html'), 'utf8')
   .replace("<script> Net.defaultRoute = 'https://play.pokemonshowdown.com'; </script>", "<script>Net.defaultRoute = '';</script>")
   .replace(
     '<script src="js/client-endload.js?"></script>',
-    '<script src="/pokax-new.js"></script>\n\t<script src="js/client-endload.js?"></script>'
+    '<script src="/pokax-new.js"></script>\n\t<script src="/champions-battle.js"></script>\n\t<script src="js/client-endload.js?"></script>'
   );
 const oldInit = fs.readFileSync(path.join(__dirname, 'local_client.js'));
 const newInit = fs.readFileSync(path.join(__dirname, 'local_client_new.js'));
+const championsCss = fs.readFileSync(path.join(__dirname, 'champions_battle.css'));
+const championsJs = fs.readFileSync(path.join(__dirname, 'champions_battle.js'));
+const championsStadiumBg = fs.readFileSync(path.join(__dirname, 'assets/champions_stadium.jpg'));
+const championsPreviewBg = fs.readFileSync(path.join(__dirname, 'assets/champions_preview_court.jpg'));
+
 function handleImportReplay(req, res) {
   if (req.method !== 'POST') {
     res.writeHead(405, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify({error: 'Method Not Allowed'}));
@@ -207,7 +213,17 @@ Object.assign(global.Config, {
       return true;
     }
     const isAppRoute = url === '/' || url === '/newclient' || (!url.startsWith('/showdown') && !/\.[a-z0-9]+$/i.test(url) && url !== '/oldclient');
-    if (isAppRoute || url === '/oldclient' || url === '/pokax.js' || url === '/pokax-new.js' || url === '/teams.json') {
+    if (
+      isAppRoute ||
+      url === '/oldclient' ||
+      url === '/pokax.js' ||
+      url === '/pokax-new.js' ||
+      url === '/champions-battle.css' ||
+      url === '/champions-battle.js' ||
+      url === '/champions-stadium.jpg' ||
+      url === '/champions-preview-court.jpg' ||
+      url === '/teams.json'
+    ) {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('Content-Security-Policy', `connect-src 'self' ws://localhost:${port}; script-src 'self' 'unsafe-inline' 'unsafe-eval'; frame-src 'none'; media-src https://play.pokemonshowdown.com`);
       if (isAppRoute) {
@@ -219,6 +235,18 @@ Object.assign(global.Config, {
       } else if (url === '/pokax-new.js') {
         res.setHeader('Content-Type', 'application/javascript');
         res.end(newInit);
+      } else if (url === '/champions-battle.css') {
+        res.setHeader('Content-Type', 'text/css; charset=utf-8');
+        res.end(championsCss);
+      } else if (url === '/champions-battle.js') {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.end(championsJs);
+      } else if (url === '/champions-stadium.jpg') {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.end(championsStadiumBg);
+      } else if (url === '/champions-preview-court.jpg') {
+        res.setHeader('Content-Type', 'image/jpeg');
+        res.end(championsPreviewBg);
       } else if (url === '/pokax.js') {
         res.setHeader('Content-Type', 'application/javascript');
         res.end(oldInit);

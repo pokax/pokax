@@ -1,0 +1,2105 @@
+/* ============================================================================
+ * Pokémon Champions Official Battle UI Replica for pokax / Pokémon Showdown
+ * Palette & geometry verified against official Pokémon Champions gameplay UI:
+ *   - Primary Indigo-Violet: #6C63F5 / #4D43CC / #352E99
+ *   - Active Highlight Neon Lime-Yellow: #C8F700 / #D8FF2A (with yellow '>' chevron)
+ *   - Deep Midnight Navy Surfaces: #131530 / rgba(16, 18, 42, 0.88)
+ *   - Opponent Plum Cards: rgba(68, 24, 56, 0.82) / #582046
+ *   - HP Bar Greens/Yellows/Reds: #5FE62E / #FFD428 / #FF3B52
+ *   - Crisp White Outer Borders: 2px solid rgba(255, 255, 255, 0.94)
+ * ============================================================================ */
+
+:root {
+  --pc-indigo-1: #756cff;
+  --pc-indigo-2: #554ae0;
+  --pc-indigo-3: #3930a8;
+  --pc-indigo-dark: #1d1a52;
+  --pc-navy: #12142c;
+  --pc-navy-glass: rgba(16, 18, 42, 0.84);
+  --pc-plum-1: #5e2249;
+  --pc-plum-2: rgba(58, 20, 48, 0.82);
+  --pc-lime: #c8f700;
+  --pc-lime-bright: #ddff38;
+  --pc-lime-glow: rgba(200, 247, 0, 0.72);
+  --pc-cyan: #4de8ff;
+  --pc-hp-green-1: #7df744;
+  --pc-hp-green-2: #44c91f;
+  --pc-hp-yellow-1: #ffe45e;
+  --pc-hp-yellow-2: #f0b400;
+  --pc-hp-red-1: #ff6978;
+  --pc-hp-red-2: #e6243d;
+  --pc-white: #ffffff;
+  --pc-ink: #12142c;
+  --pc-font: "Inter", "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, -apple-system, sans-serif;
+}
+
+/* ---------- Root Battle Room Container ---------- */
+.pc-battle-room {
+  position: absolute !important;
+  inset: 0 !important;
+  overflow: hidden !important;
+  background: radial-gradient(circle at 50% 30%, #171a42 0%, #0b0c1e 72%, #060712 100%) !important;
+  font-family: var(--pc-font) !important;
+  color: var(--pc-white);
+  user-select: none;
+}
+
+.pc-battle-room * {
+  box-sizing: border-box;
+}
+
+/* Full-bleed centered 16:9 esports stage */
+.pc-stage-shell {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  transition: right 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pc-stage-shell.pc-log-open {
+  right: 360px;
+}
+
+@media (max-width: 980px) {
+  .pc-stage-shell.pc-log-open {
+    right: 0;
+  }
+}
+
+.pc-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  max-width: 177.78vh;
+  max-height: 56.25vw;
+  min-width: 320px;
+  min-height: 200px;
+  overflow: hidden;
+  background: #0b0d20;
+  box-shadow: 0 0 80px rgba(0, 0, 0, 0.85), 0 0 0 1px rgba(117, 108, 255, 0.28);
+}
+
+/* ---------- Pokémon Champions Stadium & Training Court Backdrop ---------- */
+.pc-arena-bg {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+  z-index: 1;
+  isolation: isolate;
+  contain: layout paint style;
+  transform: translateZ(0);
+  background: #090b1a url('/champions-stadium.jpg') center center / cover no-repeat;
+}
+
+/* Soft broadcast edge vignette so HUD cards & sprites remain crisp */
+.pc-arena-bg::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    radial-gradient(ellipse 82% 78% at 50% 52%, transparent 56%, rgba(6, 8, 20, 0.42) 100%),
+    linear-gradient(180deg, rgba(8, 10, 24, 0.22) 0%, transparent 18%, transparent 82%, rgba(6, 8, 18, 0.34) 100%);
+}
+
+/* Team Preview Training Court Backdrop */
+.pc-arena-bg.pc-arena-preview {
+  background: #1d4eb8 url('/champions-preview-court.jpg') center center / cover no-repeat;
+}
+
+.pc-arena-bg.pc-arena-preview::after {
+  background:
+    radial-gradient(ellipse 86% 80% at 50% 50%, rgba(12, 16, 38, 0.1) 45%, rgba(8, 12, 30, 0.42) 100%),
+    linear-gradient(180deg, rgba(10, 14, 34, 0.28) 0%, transparent 24%, transparent 78%, rgba(8, 12, 28, 0.34) 100%);
+}
+
+.pc-arena-stands,
+.pc-arena-ribbon,
+.pc-arena-wall,
+.pc-arena-floor {
+  display: none;
+}
+
+/* Weather & Terrain Atmospheric Overlays */
+.pc-arena-tint {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  transition: background 0.5s ease, opacity 0.5s ease;
+  opacity: 0;
+}
+.pc-arena-tint.weather-sun {
+  opacity: 1;
+  background: radial-gradient(circle at 75% 15%, rgba(255, 200, 74, 0.34) 0%, rgba(255, 130, 30, 0.12) 48%, transparent 78%);
+}
+.pc-arena-tint.weather-rain {
+  opacity: 1;
+  background: linear-gradient(180deg, rgba(42, 112, 255, 0.24) 0%, rgba(20, 58, 145, 0.16) 100%);
+}
+.pc-arena-tint.weather-sand {
+  opacity: 1;
+  background: linear-gradient(180deg, rgba(212, 174, 92, 0.26) 0%, rgba(135, 100, 44, 0.18) 100%);
+}
+.pc-arena-tint.weather-snow {
+  opacity: 1;
+  background: radial-gradient(circle at 50% 20%, rgba(190, 238, 255, 0.28) 0%, rgba(92, 172, 224, 0.16) 100%);
+}
+.pc-arena-tint.terrain-electric {
+  box-shadow: inset 0 -90px 120px rgba(255, 224, 48, 0.28);
+  opacity: 1;
+}
+.pc-arena-tint.terrain-grassy {
+  box-shadow: inset 0 -90px 120px rgba(72, 224, 96, 0.28);
+  opacity: 1;
+}
+.pc-arena-tint.terrain-psychic {
+  box-shadow: inset 0 -90px 120px rgba(232, 82, 198, 0.28);
+  opacity: 1;
+}
+.pc-arena-tint.terrain-misty {
+  box-shadow: inset 0 -90px 120px rgba(255, 160, 224, 0.26);
+  opacity: 1;
+}
+.pc-arena-tint.pw-trickroom {
+  box-shadow: inset 0 0 90px rgba(178, 86, 255, 0.38);
+  opacity: 1;
+}
+
+/* ---------- Scaled Native PS Battle Sprite & FX Layer ---------- */
+.pc-scene-mount {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  overflow: hidden;
+  isolation: isolate;
+  transform: translateZ(0);
+}
+
+.pc-scene-mount > div {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 640px;
+  height: 360px;
+  transform-origin: top left;
+}
+
+.pc-battle-room .battle {
+  position: absolute !important;
+  top: 0 !important;
+  left: 0 !important;
+  width: 640px !important;
+  height: 360px !important;
+  border: 0 !important;
+  background: transparent !important;
+  overflow: hidden !important;
+}
+
+/* Hide legacy PS backdrop, gray sidebars, old statbars, old turn box */
+.pc-battle-room .battle .backdrop,
+.pc-battle-room .battle .leftbar,
+.pc-battle-room .battle .rightbar,
+.pc-battle-room .battle .statbar,
+.pc-battle-room .battle .turn {
+  display: none !important;
+}
+
+/* Keep weather/terrain visual particles subtle & blend nicely, hide legacy big italic weather text */
+.pc-battle-room .battle .weather {
+  opacity: 0.36 !important;
+  mix-blend-mode: screen;
+}
+.pc-battle-room .battle .weather em {
+  display: none !important;
+}
+
+/* Hide sprites during Team Preview because our Champions Team Preview cards show full teams cleanly */
+.pc-battle-room.pc-is-preview .battle .innerbattle > div:nth-child(5) {
+  opacity: 0 !important;
+  pointer-events: none;
+}
+
+/* Restyle PS live narration messagebar as Champions Broadcast Banner (bottom-center) */
+.pc-battle-room .battle .messagebar {
+  left: 165px !important;
+  right: 190px !important;
+  bottom: 10px !important;
+  padding: 5px 12px 3px !important;
+  background: linear-gradient(90deg, rgba(16, 18, 44, 0.9), rgba(29, 26, 82, 0.92), rgba(16, 18, 44, 0.9)) !important;
+  border: 1.5px solid rgba(117, 108, 255, 0.72) !important;
+  border-radius: 10px !important;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55) !important;
+  color: #e8e9ff !important;
+  font-family: var(--pc-font) !important;
+  font-size: 8.5pt !important;
+  line-height: 1.35 !important;
+  text-align: center;
+}
+.pc-battle-room .battle .messagebar strong {
+  font-size: 9pt !important;
+  color: #ffffff !important;
+}
+
+/* Damage / ability popups inside canvas */
+.pc-battle-room .battle .abilityresult strong {
+  background: linear-gradient(135deg, #5d53e8, #3b32a8) !important;
+  border: 1.5px solid #ffffff !important;
+  border-radius: 999px !important;
+  padding: 2px 10px !important;
+  font-family: var(--pc-font) !important;
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.55);
+}
+
+/* ---------- HUD Overlay Layer (Crisp High-DPI, Never Blurry!) ---------- */
+.pc-hud-layer {
+  position: absolute;
+  inset: 0;
+  z-index: 20;
+  pointer-events: none;
+  isolation: isolate;
+  transform: translateZ(0);
+}
+
+.pc-hud-layer button,
+.pc-hud-layer a,
+.pc-hud-layer .pc-interactive {
+  pointer-events: auto;
+}
+
+/* ---------- Top-Left Quick Action Pill (Matches gallery-1.jpg & gallery-2.jpg) ---------- */
+.pc-top-left-bar {
+  position: absolute;
+  top: 14px;
+  left: 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  z-index: 25;
+}
+
+.pc-pill-cluster {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(16, 18, 42, 0.72);
+  border: 1.5px solid rgba(255, 255, 255, 0.72);
+  backdrop-filter: blur(8px);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+}
+
+.pc-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 32px;
+  height: 30px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: #ffffff;
+  font-family: var(--pc-font);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease, transform 0.12s ease;
+}
+
+.pc-icon-btn:hover {
+  background: rgba(200, 247, 0, 0.22);
+  color: var(--pc-lime-bright);
+}
+
+.pc-icon-btn.pc-active {
+  background: var(--pc-lime);
+  color: var(--pc-ink);
+}
+
+.pc-icon-btn.pc-danger:hover {
+  background: rgba(255, 59, 82, 0.28);
+  color: #ff8e9c;
+}
+
+.pc-divider-v {
+  width: 1px;
+  height: 18px;
+  background: rgba(255, 255, 255, 0.28);
+  margin: 0 2px;
+}
+
+/* ---------- Top-Center Turn & Field Status Strip ---------- */
+.pc-top-center {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  z-index: 20;
+  max-width: 44%;
+}
+
+.pc-turn-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 18px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(22, 24, 56, 0.88), rgba(62, 54, 178, 0.9), rgba(22, 24, 56, 0.88));
+  border: 1.5px solid rgba(255, 255, 255, 0.78);
+  box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), 0 0 18px rgba(117, 108, 255, 0.35);
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  white-space: nowrap;
+}
+
+.pc-turn-badge .pc-turn-format {
+  font-weight: 600;
+  font-size: 11px;
+  color: #c8c5ff;
+  letter-spacing: 0.03em;
+  text-transform: none;
+}
+
+.pc-field-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 5px;
+}
+
+.pc-field-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: rgba(18, 20, 46, 0.86);
+  border: 1px solid rgba(117, 108, 255, 0.7);
+  font-size: 11px;
+  font-weight: 700;
+  color: #edf0ff;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4);
+}
+
+.pc-field-chip.pc-chip-sun { border-color: #ffb838; color: #ffe39c; }
+.pc-field-chip.pc-chip-rain { border-color: #4db8ff; color: #b8e6ff; }
+.pc-field-chip.pc-chip-sand { border-color: #e0b96a; color: #f5dfb0; }
+.pc-field-chip.pc-chip-snow { border-color: #8ee8ff; color: #dbf8ff; }
+.pc-field-chip.pc-chip-terrain { border-color: #c8f700; color: #ecff96; }
+.pc-field-chip.pc-chip-room { border-color: #d67bff; color: #f2ccff; }
+
+/* ---------- Slanted Active Pokémon HUD Cards (Matches gallery-1.jpg & gallery-2.jpg) ---------- */
+.pc-opp-hud-cluster {
+  position: absolute;
+  top: 14px;
+  right: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+  z-index: 22;
+}
+
+.pc-player-hud-cluster {
+  position: absolute;
+  bottom: 18px;
+  left: 18px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  z-index: 22;
+}
+
+.pc-active-cards-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+/* The signature slanted Pokémon Champions HUD card */
+.pc-mon-hud {
+  position: relative;
+  width: 248px;
+  cursor: pointer;
+  transition: transform 0.16s ease;
+}
+
+.pc-mon-hud:hover {
+  transform: translateY(-2px);
+}
+
+.pc-mon-hud-shell {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-height: 58px;
+  padding: 0 10px 6px 62px;
+  transform: skewX(-12deg);
+  border: 2px solid rgba(255, 255, 255, 0.95);
+  border-radius: 6px;
+  background: linear-gradient(180deg, #1b1a44 0%, #11132a 100%);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.62), inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  overflow: visible;
+}
+
+.pc-mon-hud-topband {
+  position: absolute;
+  top: 0;
+  left: 52px;
+  right: 0;
+  height: 28px;
+  background: linear-gradient(90deg, #6e66f8 0%, #4d44cf 65%, #3a32aa 100%);
+  border-radius: 0 4px 0 0;
+  border-bottom: 1.5px solid rgba(255, 255, 255, 0.35);
+}
+
+.pc-mon-hud-opp .pc-mon-hud-topband {
+  background: linear-gradient(90deg, #6b63f5 0%, #4c42cd 72%, #3a31a6 100%);
+}
+
+/* Portrait tile breaking slightly out of top/left edge like gallery-1.jpg */
+.pc-mon-portrait-box {
+  position: absolute;
+  left: -3px;
+  top: -2px;
+  bottom: -2px;
+  width: 58px;
+  background: linear-gradient(155deg, #8b84ff 0%, #5046d6 55%, #2b257a 100%);
+  border-right: 2px solid rgba(255, 255, 255, 0.9);
+  border-radius: 4px 0 0 4px;
+  overflow: visible;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.pc-mon-portrait-img {
+  width: 68px;
+  height: 68px;
+  object-fit: contain;
+  transform: skewX(12deg) translateY(-4px);
+  filter: drop-shadow(0 3px 6px rgba(0, 0, 0, 0.65));
+  pointer-events: none;
+}
+
+.pc-mon-hud-body {
+  position: relative;
+  z-index: 2;
+  flex: 1;
+  min-width: 0;
+  transform: skewX(12deg);
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding-top: 3px;
+}
+
+.pc-mon-name-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  height: 22px;
+}
+
+.pc-mon-name {
+  font-size: 14px;
+  font-weight: 800;
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.7);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-mon-badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pc-gender {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 17px;
+  height: 17px;
+  border-radius: 50%;
+  font-size: 11px;
+  font-weight: 900;
+  line-height: 1;
+}
+.pc-gender-m { background: #3ea6ff; color: #ffffff; box-shadow: 0 0 0 1.5px rgba(255,255,255,0.85); }
+.pc-gender-f { background: #ff699e; color: #ffffff; box-shadow: 0 0 0 1.5px rgba(255,255,255,0.85); }
+
+.pc-lv-tag {
+  font-size: 10px;
+  font-weight: 800;
+  color: rgba(235, 236, 255, 0.88);
+  letter-spacing: 0.02em;
+}
+
+/* Thick slanted Champions HP Bar */
+.pc-hp-wrap {
+  position: relative;
+  margin-top: 6px;
+  padding-bottom: 4px;
+}
+
+.pc-hp-track {
+  position: relative;
+  height: 12px;
+  border-radius: 3px;
+  background: #0c0e1f;
+  border: 1.5px solid rgba(255, 255, 255, 0.42);
+  overflow: hidden;
+  transform: skewX(-12deg);
+}
+
+.pc-hp-fill {
+  height: 100%;
+  background: linear-gradient(180deg, var(--pc-hp-green-1) 0%, var(--pc-hp-green-2) 100%);
+  box-shadow: 0 0 10px rgba(95, 230, 46, 0.6);
+  transition: width 0.38s cubic-bezier(0.22, 1, 0.36, 1), background 0.25s ease;
+}
+
+.pc-hp-fill.hp-y {
+  background: linear-gradient(180deg, var(--pc-hp-yellow-1) 0%, var(--pc-hp-yellow-2) 100%);
+  box-shadow: 0 0 10px rgba(255, 212, 40, 0.65);
+}
+
+.pc-hp-fill.hp-r {
+  background: linear-gradient(180deg, var(--pc-hp-red-1) 0%, var(--pc-hp-red-2) 100%);
+  box-shadow: 0 0 12px rgba(255, 59, 82, 0.8);
+}
+
+/* Overhanging bold italic outlined HP text (100% / 175 /175) */
+.pc-hp-readout {
+  position: absolute;
+  right: -2px;
+  bottom: -6px;
+  font-size: 16px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: -0.02em;
+  color: #ffffff;
+  text-shadow:
+    -1.5px -1.5px 0 #101228,
+     1.5px -1.5px 0 #101228,
+    -1.5px  1.5px 0 #101228,
+     1.5px  1.5px 0 #101228,
+     0      2px   4px rgba(0, 0, 0, 0.85);
+  line-height: 1;
+}
+
+.pc-hp-readout small {
+  font-size: 11px;
+  font-weight: 800;
+  opacity: 0.92;
+  margin-left: 2px;
+}
+
+/* Status & Stat Boost Chips row under HUD card */
+.pc-mon-subchips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 6px;
+  padding-left: 8px;
+}
+
+.pc-opp-hud-cluster .pc-mon-subchips {
+  justify-content: flex-end;
+  padding-left: 0;
+  padding-right: 4px;
+}
+
+.pc-status-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 900;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.7);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+}
+.pc-status-brn { background: #e84b2c; }
+.pc-status-psn, .pc-status-tox { background: #9c27b0; }
+.pc-status-par { background: #c7a200; color: #12142c; }
+.pc-status-slp { background: #6e7399; }
+.pc-status-frz { background: #1cb5e0; }
+
+.pc-boost-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 4px;
+  font-size: 10px;
+  font-weight: 800;
+  border: 1px solid;
+  backdrop-filter: blur(4px);
+}
+.pc-boost-up {
+  background: rgba(25, 118, 210, 0.82);
+  border-color: #7cc9ff;
+  color: #ffffff;
+}
+.pc-boost-down {
+  background: rgba(196, 36, 62, 0.82);
+  border-color: #ff9aa8;
+  color: #ffffff;
+}
+.pc-boost-neutral {
+  background: rgba(34, 38, 78, 0.86);
+  border-color: rgba(255, 255, 255, 0.45);
+  color: #e4e6ff;
+}
+.pc-mega-chip {
+  background: linear-gradient(120deg, #ff5e9a, #ffcf40, #4de8ff, #9b6bff);
+  border-color: #ffffff;
+  color: #101228;
+  font-weight: 900;
+}
+
+/* Remaining Team Pokéballs Row (matches gallery-1.jpg green glowing Pokéballs + dots) */
+.pc-pokeball-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: rgba(12, 14, 34, 0.56);
+  backdrop-filter: blur(4px);
+}
+
+.pc-trainer-tag {
+  font-size: 11px;
+  font-weight: 800;
+  color: #dde0ff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.8);
+  max-width: 110px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pc-balls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pc-ball {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  position: relative;
+  display: inline-block;
+  flex-shrink: 0;
+}
+
+.pc-ball-alive {
+  background: radial-gradient(circle at 35% 30%, #c8ff7a, #5ae02b 65%, #238c14 100%);
+  border: 1.5px solid #e9ffd0;
+  box-shadow: 0 0 6px rgba(100, 238, 56, 0.72);
+}
+.pc-ball-alive::after {
+  content: "";
+  position: absolute;
+  left: 1px;
+  right: 1px;
+  top: 50%;
+  height: 1.5px;
+  margin-top: -0.75px;
+  background: rgba(14, 38, 12, 0.75);
+}
+
+.pc-ball-status {
+  background: radial-gradient(circle at 35% 30%, #ffe680, #f0b400 70%, #996d00 100%);
+  border: 1.5px solid #fff5cc;
+  box-shadow: 0 0 6px rgba(255, 200, 40, 0.72);
+}
+
+.pc-ball-fainted {
+  background: rgba(52, 54, 80, 0.85);
+  border: 1.5px solid rgba(255, 92, 112, 0.75);
+  opacity: 0.7;
+}
+.pc-ball-fainted::before,
+.pc-ball-fainted::after {
+  content: "";
+  position: absolute;
+  left: 2px;
+  right: 2px;
+  top: 50%;
+  height: 1.5px;
+  background: #ff6978;
+}
+.pc-ball-fainted::before { transform: rotate(45deg); }
+.pc-ball-fainted::after { transform: rotate(-45deg); }
+
+.pc-ball-empty {
+  width: 6px;
+  height: 6px;
+  margin: 0 3px;
+  background: rgba(255, 255, 255, 0.34);
+}
+
+.pc-match-clock {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.9);
+  padding: 1px 8px;
+}
+
+/* Side Conditions Ribbon (Reflect / Light Screen / Stealth Rock / Spikes / Tailwind) */
+.pc-side-conds {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 260px;
+}
+
+.pc-side-cond-tag {
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: rgba(24, 28, 68, 0.88);
+  border: 1px solid rgba(77, 232, 255, 0.7);
+  font-size: 10px;
+  font-weight: 800;
+  color: #ccf8ff;
+}
+
+/* ---------- Right-Side Info & Command Stack (Matches gallery-1.jpg!) ---------- */
+.pc-right-command-zone {
+  position: absolute;
+  right: 16px;
+  bottom: 14px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  z-index: 25;
+  width: min(334px, 42vw);
+}
+
+/* [X] Battle Info / [Y] Move Info / YOUR TIME stack */
+.pc-info-ribbon-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  width: 192px;
+  margin-bottom: 1px;
+}
+
+.pc-info-ribbon {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 4px 12px 4px 8px;
+  border: 0;
+  border-radius: 4px 0 0 4px;
+  background: linear-gradient(90deg, rgba(16, 18, 44, 0.86) 0%, rgba(28, 30, 72, 0.72) 100%);
+  border-left: 3px solid rgba(117, 108, 255, 0.9);
+  color: #eef0ff;
+  font-family: var(--pc-font);
+  font-size: 12px;
+  font-weight: 700;
+  cursor: pointer;
+  transition: background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.pc-info-ribbon:hover,
+.pc-info-ribbon.pc-active {
+  background: linear-gradient(90deg, rgba(200, 247, 0, 0.92) 0%, rgba(165, 224, 0, 0.88) 100%);
+  border-left-color: #ffffff;
+  color: var(--pc-ink);
+  transform: translateX(-3px);
+}
+
+.pc-keycap {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #151733;
+  font-size: 10px;
+  font-weight: 900;
+  flex-shrink: 0;
+}
+
+.pc-your-time {
+  width: 100%;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 12px 4px 10px;
+  border-radius: 4px 0 0 4px;
+  background: linear-gradient(90deg, rgba(16, 18, 44, 0.88) 0%, rgba(28, 30, 72, 0.8) 100%);
+  border-left: 3px solid var(--pc-lime);
+}
+
+.pc-your-time-label {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #dcdeff;
+}
+
+.pc-your-time-val {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 13px;
+  font-weight: 900;
+  font-variant-numeric: tabular-nums;
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.85);
+}
+
+.pc-your-time-val.pc-time-warn {
+  color: #ffd428;
+}
+.pc-your-time-val.pc-time-crit {
+  color: #ff5268;
+  animation: pc-pulse 0.8s ease-in-out infinite;
+}
+
+/* Mode Toggle Tabs (Fight / Pokémon) */
+.pc-cmd-tabs {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+
+.pc-cmd-tab {
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  background: linear-gradient(180deg, #5d54e6 0%, #3d35b0 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  font-size: 13px;
+  font-weight: 800;
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.45);
+  transition: all 0.14s ease;
+}
+
+.pc-cmd-tab:hover {
+  transform: translateY(-1px);
+  border-color: var(--pc-lime-bright);
+}
+
+.pc-cmd-tab.pc-active {
+  background: linear-gradient(180deg, #dcff33 0%, #b4e600 100%);
+  color: var(--pc-ink);
+  border-color: #ffffff;
+  box-shadow: 0 0 14px var(--pc-lime-glow), 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.pc-cmd-tab:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+/* ---------- Omni Ring / Mega Evolution / Terastallize Trigger Pill ---------- */
+.pc-gimmick-row {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  width: 100%;
+}
+
+.pc-omni-btn {
+  flex: 1;
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 38px;
+  padding: 0 16px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: linear-gradient(110deg, #272268 0%, #4e3fc4 50%, #272268 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  font-size: 13px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  cursor: pointer;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.55);
+  transition: transform 0.14s ease, box-shadow 0.2s ease, background 0.2s ease;
+  overflow: hidden;
+}
+
+.pc-omni-btn:hover {
+  transform: translateX(-3px);
+  box-shadow: 0 0 18px rgba(117, 108, 255, 0.8), 0 4px 16px rgba(0, 0, 0, 0.55);
+}
+
+.pc-omni-btn.pc-armed {
+  background: linear-gradient(115deg, #ff5e9a 0%, #ffd83d 25%, #66ff99 50%, #4de8ff 75%, #b57bff 100%);
+  background-size: 200% 200%;
+  animation: pc-omni-shimmer 2.2s linear infinite;
+  color: #101228;
+  border-color: #ffffff;
+  box-shadow: 0 0 22px rgba(200, 247, 0, 0.85), 0 0 36px rgba(77, 232, 255, 0.6);
+}
+
+@keyframes pc-omni-shimmer {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+/* ---------- Official Champions Move Pills (Exact gallery-1.jpg Replica!) ---------- */
+.pc-moves-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+}
+
+.pc-move-pill {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 46px;
+  padding: 3px 12px 3px 8px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.94);
+  background: linear-gradient(180deg, #746cff 0%, #5248d8 52%, #4239bd 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  cursor: pointer;
+  text-align: left;
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.55);
+  transition: transform 0.12s ease, box-shadow 0.14s ease, background 0.12s ease;
+}
+
+/* Yellow '>' chevron pointer on hover/focus (signature Champions indicator!) */
+.pc-move-pill::before {
+  content: "";
+  position: absolute;
+  left: -22px;
+  top: 50%;
+  transform: translateY(-50%) scale(0.7);
+  width: 0;
+  height: 0;
+  border-top: 10px solid transparent;
+  border-bottom: 10px solid transparent;
+  border-left: 15px solid #ffee22;
+  filter: drop-shadow(0 0 6px rgba(255, 238, 34, 0.9));
+  opacity: 0;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+  pointer-events: none;
+}
+
+.pc-move-pill:hover:not(:disabled),
+.pc-move-pill:focus-visible:not(:disabled) {
+  outline: none;
+  transform: translateX(-5px);
+  background: linear-gradient(180deg, #e1ff42 0%, #c8f700 55%, #a7db00 100%);
+  border-color: #ffffff;
+  box-shadow: 0 0 20px var(--pc-lime-glow), 0 6px 18px rgba(0, 0, 0, 0.6);
+}
+
+.pc-move-pill:hover:not(:disabled)::before,
+.pc-move-pill:focus-visible:not(:disabled)::before {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+.pc-move-pill:hover:not(:disabled) .pc-move-pp,
+.pc-move-pill:focus-visible:not(:disabled) .pc-move-pp {
+  color: #101228;
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.55);
+}
+
+.pc-move-pill:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+  filter: grayscale(0.6);
+}
+
+/* Left Type Circle Badge inside Move Pill */
+.pc-type-badge {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.35);
+  margin-right: 8px;
+}
+
+.pc-type-badge svg {
+  width: 20px;
+  height: 20px;
+  fill: #ffffff;
+}
+
+/* Center Dark Chamfered Move Banner + Effectiveness Sub-strip */
+.pc-move-center {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  margin-right: 10px;
+}
+
+.pc-move-name-plate {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 5px;
+  background:
+    repeating-linear-gradient(
+      -45deg,
+      rgba(255, 255, 255, 0.035) 0 4px,
+      transparent 4px 8px
+    ),
+    linear-gradient(90deg, #12142e 0%, #191c42 100%);
+  transform: skewX(-10deg);
+}
+
+.pc-move-name-plate > * {
+  transform: skewX(10deg);
+}
+
+.pc-move-name {
+  font-size: 14px;
+  font-weight: 800;
+  color: #ffffff;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-move-cat {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 5px;
+  border-radius: 3px;
+  flex-shrink: 0;
+}
+.pc-cat-physical { background: #e84b2c; color: #fff; }
+.pc-cat-special { background: #3678f5; color: #fff; }
+.pc-cat-status { background: #6b7196; color: #fff; }
+
+/* Effectiveness Sub-Ribbon (gallery-1.jpg exact icons & colors) */
+.pc-move-eff {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 4px;
+  background: rgba(34, 30, 108, 0.88);
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #e9ebff;
+  transform: skewX(-10deg);
+  width: fit-content;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-move-eff > * {
+  transform: skewX(10deg);
+}
+
+.pc-eff-4x { background: rgba(74, 52, 186, 0.96); color: #fff478; }
+.pc-eff-2x { background: rgba(54, 48, 168, 0.94); color: #9eff7a; }
+.pc-eff-1x { background: rgba(32, 34, 88, 0.82); color: #d8dcff; }
+.pc-eff-half { background: rgba(48, 34, 88, 0.88); color: #ffbe88; }
+.pc-eff-zero { background: rgba(72, 24, 54, 0.92); color: #ff94a8; }
+
+.pc-move-extra-info {
+  font-size: 10px;
+  color: #d6daff;
+  padding: 1px 4px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-move-pill:hover:not(:disabled) .pc-move-extra-info {
+  color: #161834;
+  font-weight: 700;
+}
+
+/* Right PP Readout (bold italic 15 /15) */
+.pc-move-pp {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  min-width: 36px;
+  flex-shrink: 0;
+  font-style: italic;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: #ffffff;
+  text-shadow: 0 1px 3px rgba(0, 0, 0, 0.6);
+}
+
+.pc-move-pp-cur {
+  font-size: 19px;
+  font-weight: 900;
+}
+
+.pc-move-pp-max {
+  font-size: 11px;
+  font-weight: 800;
+  opacity: 0.88;
+}
+
+/* ---------- 18 Pokémon Type Badge Colors ---------- */
+.pc-type-normal   { background: #9da0aa; }
+.pc-type-fire     { background: #ff7a33; }
+.pc-type-water    { background: #3896ff; }
+.pc-type-electric { background: #f2c918; }
+.pc-type-grass    { background: #50bf49; }
+.pc-type-ice      { background: #4bd1e8; }
+.pc-type-fighting { background: #d94158; }
+.pc-type-poison   { background: #a84ec7; }
+.pc-type-ground   { background: #d68142; }
+.pc-type-flying   { background: #84a4e8; }
+.pc-type-psychic  { background: #f55c82; }
+.pc-type-bug      { background: #91bd2c; }
+.pc-type-rock     { background: #c4b072; }
+.pc-type-ghost    { background: #625da8; }
+.pc-type-dragon   { background: #266dd9; }
+.pc-type-dark     { background: #595266; }
+.pc-type-steel    { background: #5391a8; }
+.pc-type-fairy    { background: #f282d5; }
+.pc-type-stellar  { background: linear-gradient(135deg, #4de8ff, #ffcf40, #ff66a8); }
+
+/* ---------- Switch / Party Roster Panel (In-Battle Pokémon Tab & ForceSwitch) ---------- */
+.pc-switch-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+}
+
+.pc-switch-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 48px;
+  padding: 5px 12px 5px 10px;
+  border-radius: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  background: linear-gradient(180deg, #6d64f5 0%, #4c43cc 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  cursor: pointer;
+  text-align: left;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.5);
+  transition: transform 0.12s ease, background 0.12s ease, box-shadow 0.14s ease;
+}
+
+.pc-switch-card:hover:not(:disabled) {
+  transform: translateX(-5px);
+  background: linear-gradient(180deg, #e1ff42 0%, #c8f700 100%);
+  color: var(--pc-ink);
+  box-shadow: 0 0 18px var(--pc-lime-glow), 0 4px 14px rgba(0, 0, 0, 0.55);
+}
+
+.pc-switch-card:disabled {
+  opacity: 0.52;
+  cursor: not-allowed;
+  background: linear-gradient(180deg, #32315c 0%, #222244 100%);
+  border-color: rgba(255, 255, 255, 0.38);
+}
+
+.pc-switch-card.pc-is-active-mon {
+  border-color: var(--pc-cyan);
+}
+
+.pc-switch-sprite {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+  flex-shrink: 0;
+  filter: drop-shadow(0 2px 4px rgba(0, 0, 0, 0.5));
+}
+
+.pc-switch-info {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.pc-switch-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pc-switch-name {
+  font-size: 13px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-switch-tag {
+  font-size: 10px;
+  font-weight: 800;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(16, 18, 42, 0.65);
+  color: #e6e8ff;
+}
+
+.pc-switch-hpbar {
+  height: 7px;
+  border-radius: 999px;
+  background: rgba(12, 14, 34, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  overflow: hidden;
+}
+
+.pc-switch-hpbar > span {
+  display: block;
+  height: 100%;
+  background: linear-gradient(90deg, #62eb34, #8eff57);
+}
+.pc-switch-hpbar.hp-y > span { background: linear-gradient(90deg, #f0b400, #ffe45e); }
+.pc-switch-hpbar.hp-r > span { background: linear-gradient(90deg, #e6243d, #ff6978); }
+
+.pc-switch-hp-txt {
+  font-size: 11px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  opacity: 0.92;
+}
+
+.pc-warn-banner {
+  width: 100%;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: rgba(255, 72, 96, 0.24);
+  border: 1.5px solid rgba(255, 110, 128, 0.85);
+  color: #ffdce0;
+  font-size: 12px;
+  font-weight: 700;
+  text-align: center;
+}
+
+/* ---------- Official Champions Team Preview Screen (Exact gallery-3.jpg Replica!) ---------- */
+.pc-preview-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 24;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 12px 22px 16px;
+  pointer-events: none;
+}
+
+.pc-preview-header {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  padding: 4px 0 8px;
+}
+
+.pc-preview-title {
+  padding: 4px 28px;
+  font-size: 17px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  color: #ffffff;
+  text-shadow: 0 2px 10px rgba(0, 0, 0, 0.85);
+  border-bottom: 2px solid transparent;
+  background-image: linear-gradient(90deg, transparent, rgba(162, 152, 255, 0.9), transparent);
+  background-size: 100% 2px;
+  background-repeat: no-repeat;
+  background-position: bottom;
+}
+
+.pc-preview-timer {
+  position: absolute;
+  right: 0;
+  top: 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: rgba(16, 18, 42, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  font-size: 14px;
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+}
+
+.pc-preview-columns {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  min-height: 0;
+}
+
+.pc-preview-col {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  width: min(296px, 37%);
+  pointer-events: auto;
+}
+
+.pc-preview-col-opp {
+  width: min(210px, 28%);
+}
+
+.pc-preview-nameplate {
+  align-self: center;
+  min-width: 164px;
+  padding: 4px 20px;
+  border-radius: 999px;
+  text-align: center;
+  font-size: 13px;
+  font-weight: 800;
+  color: #ffffff;
+  background: linear-gradient(180deg, #5449d4 0%, #3a31a3 100%);
+  border: 1.5px solid rgba(255, 255, 255, 0.65);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.45);
+}
+
+.pc-preview-col-opp .pc-preview-nameplate {
+  background: linear-gradient(180deg, #68254f 0%, #451535 100%);
+  border-color: rgba(255, 190, 224, 0.45);
+}
+
+/* Player Team Preview Card (Matches gallery-3.jpg left stack) */
+.pc-preview-card {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 54px;
+  padding: 0 10px 0 12px;
+  border-radius: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  background: linear-gradient(180deg, #746bff 0%, #5248d8 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  cursor: pointer;
+  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.42);
+  transition: transform 0.12s ease, background 0.14s ease, box-shadow 0.14s ease;
+}
+
+.pc-preview-card::before {
+  content: "";
+  position: absolute;
+  left: -20px;
+  top: 50%;
+  transform: translateY(-50%) scale(0.75);
+  width: 0;
+  height: 0;
+  border-top: 9px solid transparent;
+  border-bottom: 9px solid transparent;
+  border-left: 14px solid #ffee22;
+  opacity: 0;
+  transition: opacity 0.12s ease, transform 0.12s ease;
+}
+
+.pc-preview-card:hover,
+.pc-preview-card.pc-preview-latest {
+  background: linear-gradient(180deg, #ddff38 0%, #c4f200 100%);
+  color: var(--pc-ink);
+  box-shadow: 0 0 18px var(--pc-lime-glow), 0 4px 14px rgba(0, 0, 0, 0.48);
+  transform: translateX(4px);
+}
+
+.pc-preview-card:hover::before,
+.pc-preview-card.pc-preview-latest::before {
+  opacity: 1;
+  transform: translateY(-50%) scale(1);
+}
+
+.pc-preview-card.pc-preview-picked {
+  border-color: var(--pc-lime-bright);
+  box-shadow: inset 0 0 0 1.5px rgba(200, 247, 0, 0.65), 0 4px 12px rgba(0, 0, 0, 0.45);
+}
+
+.pc-preview-card-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.pc-preview-order {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  font-size: 22px;
+  font-weight: 900;
+  font-style: italic;
+  line-height: 1;
+  color: #ffffff;
+  text-shadow:
+    -1.5px -1.5px 0 #1c1854,
+     1.5px -1.5px 0 #1c1854,
+    -1.5px  1.5px 0 #1c1854,
+     1.5px  1.5px 0 #1c1854;
+}
+
+.pc-preview-mon-meta {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  text-align: left;
+}
+
+.pc-preview-mon-name {
+  font-size: 14px;
+  font-weight: 800;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-preview-mon-item {
+  font-size: 10px;
+  font-weight: 600;
+  opacity: 0.84;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-preview-card-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.pc-preview-sprite {
+  width: 52px;
+  height: 52px;
+  object-fit: contain;
+  filter: drop-shadow(0 2px 5px rgba(0, 0, 0, 0.45));
+}
+
+/* Bottom "3/3 | Done" Bar (Matches gallery-3.jpg exact bottom-left capsule!) */
+.pc-preview-done-bar {
+  display: flex;
+  align-items: stretch;
+  height: 44px;
+  margin-top: 4px;
+  border-radius: 12px;
+  border: 2px solid rgba(255, 255, 255, 0.92);
+  overflow: hidden;
+  background: #272272;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+}
+
+.pc-preview-counter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 44%;
+  background: linear-gradient(115deg, #272272 0%, #37309c 85%, transparent 85.5%);
+  font-size: 15px;
+  font-weight: 900;
+  color: #ffffff;
+}
+
+.pc-preview-done-btn {
+  flex: 1;
+  border: 0;
+  background: linear-gradient(180deg, #746bff 0%, #554bd9 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  font-size: 15px;
+  font-weight: 900;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.pc-preview-done-btn.pc-ready {
+  background: linear-gradient(180deg, #e1ff42 0%, #c8f700 100%);
+  color: var(--pc-ink);
+  box-shadow: inset 0 0 16px rgba(255, 255, 255, 0.45);
+}
+
+.pc-preview-done-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+/* Opponent Team Preview Cards (Matches gallery-3.jpg translucent dark-plum right stack!) */
+.pc-preview-opp-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  height: 54px;
+  padding: 4px 10px 4px 8px;
+  border-radius: 10px;
+  background: var(--pc-plum-2);
+  border: 1.5px solid rgba(255, 194, 224, 0.34);
+  backdrop-filter: blur(6px);
+  box-shadow: 0 3px 12px rgba(0, 0, 0, 0.4);
+}
+
+.pc-preview-opp-left {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.pc-preview-opp-name {
+  font-size: 12px;
+  font-weight: 700;
+  color: #fce8f4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.pc-preview-opp-right {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.pc-type-squares {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.pc-type-square {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 1.5px solid rgba(255, 255, 255, 0.82);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+
+.pc-type-square svg {
+  width: 14px;
+  height: 14px;
+  fill: #ffffff;
+}
+
+/* ---------- Waiting / Animation Skip / Post-Battle Overlays ---------- */
+.pc-waiting-card {
+  width: 100%;
+  padding: 12px 16px;
+  border-radius: 14px;
+  background: linear-gradient(180deg, rgba(28, 28, 78, 0.92), rgba(16, 18, 44, 0.94));
+  border: 2px solid rgba(117, 108, 255, 0.85);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.6);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pc-waiting-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 800;
+  color: var(--pc-lime-bright);
+}
+
+.pc-spinner-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: var(--pc-lime);
+  box-shadow: 0 0 10px var(--pc-lime);
+  animation: pc-pulse 1s ease-in-out infinite;
+}
+
+@keyframes pc-pulse {
+  0%, 100% { opacity: 1; transform: scale(1); }
+  50% { opacity: 0.45; transform: scale(0.75); }
+}
+
+.pc-waiting-choice {
+  font-size: 12px;
+  color: #e4e6ff;
+  line-height: 1.4;
+}
+
+.pc-action-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 16px;
+  border-radius: 999px;
+  border: 2px solid rgba(255, 255, 255, 0.88);
+  background: linear-gradient(180deg, #685ff2 0%, #443bc2 100%);
+  color: #ffffff;
+  font-family: var(--pc-font);
+  font-size: 12px;
+  font-weight: 800;
+  text-decoration: none;
+  cursor: pointer;
+  transition: all 0.14s ease;
+}
+
+.pc-action-pill:hover {
+  background: linear-gradient(180deg, #e1ff42 0%, #c8f700 100%);
+  color: var(--pc-ink);
+  box-shadow: 0 0 14px var(--pc-lime-glow);
+}
+
+.pc-action-pill.pc-primary {
+  background: linear-gradient(180deg, #e1ff42 0%, #c8f700 100%);
+  color: var(--pc-ink);
+  box-shadow: 0 0 16px var(--pc-lime-glow);
+}
+
+.pc-action-pill.pc-secondary {
+  background: rgba(20, 22, 54, 0.88);
+  border-color: rgba(255, 255, 255, 0.55);
+}
+
+/* Post-Battle Match Result Overlay */
+.pc-end-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: radial-gradient(circle at 50% 45%, rgba(28, 24, 86, 0.65), rgba(8, 10, 24, 0.82));
+  backdrop-filter: blur(4px);
+  pointer-events: auto;
+}
+
+.pc-end-card {
+  width: min(520px, 90%);
+  padding: 24px 28px;
+  border-radius: 20px;
+  border: 2px solid rgba(255, 255, 255, 0.9);
+  background: linear-gradient(180deg, #5850dc 0%, #322b96 42%, #191845 100%);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.78), 0 0 40px rgba(117, 108, 255, 0.45);
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.pc-end-kicker {
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: 0.16em;
+  text-transform: uppercase;
+  color: #d6d4ff;
+}
+
+.pc-end-headline {
+  font-size: 38px;
+  font-weight: 900;
+  font-style: italic;
+  letter-spacing: 0.04em;
+  line-height: 1.05;
+  margin: 0;
+  text-shadow: 0 4px 18px rgba(0, 0, 0, 0.65);
+}
+.pc-end-headline.pc-win { color: var(--pc-lime-bright); }
+.pc-end-headline.pc-lose { color: #ff8ea0; }
+.pc-end-headline.pc-neutral { color: #ffffff; }
+
+.pc-end-sub {
+  font-size: 14px;
+  font-weight: 700;
+  color: #eceeff;
+}
+
+.pc-end-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+/* ---------- Champions Battle Info Modal (Matches p01_01.jpg Indigo Modal Style!) ---------- */
+.pc-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  background: rgba(8, 10, 26, 0.66);
+  backdrop-filter: blur(5px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  pointer-events: auto;
+}
+
+.pc-info-modal {
+  width: min(720px, 92%);
+  max-height: 86%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 18px;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: linear-gradient(180deg, #6259e6 0%, #443cbd 100%);
+  box-shadow: 0 22px 60px rgba(0, 0, 0, 0.78);
+  overflow: hidden;
+}
+
+.pc-info-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 18px;
+  background: linear-gradient(180deg, #4b42c4 0%, #37309c 100%);
+  border-bottom: 1.5px solid rgba(255, 255, 255, 0.3);
+}
+
+.pc-info-modal-title {
+  font-size: 16px;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+}
+
+.pc-info-modal-body {
+  padding: 16px 18px;
+  overflow-y: auto;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 14px;
+  background: rgba(24, 22, 74, 0.55);
+}
+
+@media (max-width: 680px) {
+  .pc-info-modal-body {
+    grid-template-columns: 1fr;
+  }
+}
+
+.pc-info-section {
+  background: rgba(16, 18, 46, 0.8);
+  border: 1.5px solid rgba(255, 255, 255, 0.28);
+  border-radius: 12px;
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.pc-info-section-full {
+  grid-column: 1 / -1;
+}
+
+.pc-info-section h4 {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--pc-lime-bright);
+  border-bottom: 1px solid rgba(255, 255, 255, 0.16);
+  padding-bottom: 5px;
+}
+
+.pc-info-mon-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: rgba(85, 74, 224, 0.24);
+}
+
+.pc-info-mon-row img {
+  width: 44px;
+  height: 44px;
+  object-fit: contain;
+}
+
+.pc-info-kv {
+  font-size: 12px;
+  line-height: 1.45;
+  color: #e6e8ff;
+}
+
+/* ---------- Slide-Over Battle Log & Chat Drawer ---------- */
+.pc-log-drawer {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 360px;
+  max-width: 92vw;
+  z-index: 35;
+  background: linear-gradient(180deg, #17193a 0%, #0f1128 100%);
+  border-left: 2px solid rgba(117, 108, 255, 0.58);
+  box-shadow: -12px 0 36px rgba(0, 0, 0, 0.68);
+  display: flex;
+  flex-direction: column;
+  transform: translateX(100%);
+  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.pc-log-drawer.pc-open {
+  transform: translateX(0);
+}
+
+.pc-log-drawer-head {
+  height: 44px;
+  padding: 0 12px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  background: linear-gradient(90deg, #433ab8 0%, #2b2578 100%);
+  border-bottom: 1.5px solid rgba(255, 255, 255, 0.24);
+  flex-shrink: 0;
+}
+
+.pc-log-drawer-head strong {
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.04em;
+}
+
+.pc-log-drawer-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Force PS's mounted ChatLog & ChatTextEntry to sit cleanly inside our slide-over drawer */
+.pc-log-drawer-body .battle-log {
+  position: absolute !important;
+  inset: 0 0 42px 0 !important;
+  left: 0 !important;
+  right: 0 !important;
+  top: 0 !important;
+  bottom: 42px !important;
+  height: auto !important;
+  width: auto !important;
+  background: #10122a !important;
+  color: #e6e8ff !important;
+  border: 0 !important;
+  font-family: var(--pc-font) !important;
+  font-size: 12.5px !important;
+}
+
+.pc-log-drawer-body .battle-log h2 {
+  background: linear-gradient(90deg, #4b42c4, #28236b) !important;
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.25) !important;
+  border-radius: 6px;
+  margin: 8px 0 4px !important;
+}
+
+.pc-log-drawer-body .battle-log .battle-history {
+  color: #d6daff !important;
+}
+
+.pc-log-drawer-body .battle-log .battle-history strong {
+  color: #ffffff !important;
+}
+
+.pc-log-drawer-body .battle-log .chat {
+  color: #eef0ff !important;
+}
+
+.pc-log-drawer-body .battle-log-add,
+.pc-log-drawer-body .chat-log-add {
+  position: absolute !important;
+  left: 0 !important;
+  right: 0 !important;
+  bottom: 0 !important;
+  top: auto !important;
+  height: 42px !important;
+  background: #181a3d !important;
+  border: 0 !important;
+  border-top: 1px solid rgba(117, 108, 255, 0.45) !important;
+  padding: 5px 8px !important;
+}
+
+.pc-log-drawer-body .chat-log-add .textbox {
+  background: #0d0f24 !important;
+  color: #ffffff !important;
+  border: 1px solid rgba(117, 108, 255, 0.55) !important;
+  border-radius: 8px !important;
+}
+
+/* ---------- Restyle PS Hover Tooltips in Pokémon Champions Style ---------- */
+#tooltipwrapper .tooltip {
+  background: rgba(16, 18, 46, 0.96) !important;
+  color: #eef0ff !important;
+  border: 2px solid rgba(117, 108, 255, 0.88) !important;
+  border-radius: 12px !important;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.72) !important;
+  font-family: var(--pc-font) !important;
+  overflow: hidden;
+}
+
+#tooltipwrapper .tooltip h2 {
+  background: linear-gradient(90deg, #564ce0, #3830a6) !important;
+  color: #ffffff !important;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.25) !important;
+  padding: 6px 10px !important;
+}
+
+#tooltipwrapper .tooltip p {
+  padding: 4px 10px !important;
+  color: #dfe3ff !important;
+}
+
+#tooltipwrapper .tooltip small {
+  color: #b8beed !important;
+}
+
+/* ---------- Subtle Pokax Main Menu Champions Card Polish ---------- */
+.pokax-champions-menu {
+  background: linear-gradient(180deg, rgba(64, 56, 192, 0.94) 0%, rgba(28, 26, 78, 0.96) 100%) !important;
+  border: 2px solid rgba(255, 255, 255, 0.82) !important;
+  border-radius: 14px !important;
+  color: #ffffff !important;
+  box-shadow: 0 8px 26px rgba(15, 16, 48, 0.45) !important;
+}
+
+.pokax-champions-menu .label {
+  color: var(--pc-lime-bright) !important;
+  font-weight: 800 !important;
+  letter-spacing: 0.03em;
+}
+
+.pokax-champions-menu select.textbox {
+  background: #12142e !important;
+  color: #ffffff !important;
+  border: 1.5px solid rgba(117, 108, 255, 0.8) !important;
+  border-radius: 8px !important;
+}
+
+.pokax-champions-menu .pokax-challenge-btn {
+  background: linear-gradient(180deg, #e1ff42 0%, #c4f200 100%) !important;
+  color: #12142c !important;
+  border: 2px solid #ffffff !important;
+  border-radius: 999px !important;
+  box-shadow: 0 0 18px rgba(200, 247, 0, 0.55) !important;
+  text-shadow: none !important;
+  font-weight: 900 !important;
+  height: 44px !important;
+  font-size: 15px !important;
+}
+
+.pokax-champions-menu .pokax-challenge-btn:hover:not(:disabled) {
+  filter: brightness(1.06);
+  transform: translateY(-1px);
+}
+
+/* ---------- Responsive & Log-Open Compact Adjustments ---------- */
+.pc-stage-shell.pc-log-open .pc-mon-hud {
+  width: 214px;
+}
+.pc-stage-shell.pc-log-open .pc-turn-badge {
+  font-size: 11px;
+  padding: 3px 12px;
+}
+.pc-stage-shell.pc-log-open .pc-turn-badge .pc-turn-format {
+  display: none;
+}
+.pc-stage-shell.pc-log-open .pc-right-command-zone {
+  width: min(286px, 44%);
+}
+
+@media (max-width: 820px) {
+  .pc-mon-hud {
+    width: 204px;
+  }
+  .pc-right-command-zone {
+    width: min(296px, 52vw);
+  }
+  .pc-move-pill {
+    min-height: 44px;
+  }
+  .pc-preview-card,
+  .pc-preview-opp-card {
+    height: 44px;
+  }
+  .pc-preview-sprite {
+    width: 40px;
+    height: 40px;
+  }
+}

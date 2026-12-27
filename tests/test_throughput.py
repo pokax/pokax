@@ -7,6 +7,8 @@ import pytest
 import pokax
 from pokax.accelerator import battle
 from pokax.accelerator.fixtures import (
+    ABILITY_LEFT,
+    ABILITY_RIGHT,
     HELD_LEFT,
     HELD_RIGHT,
     ITEM_LEFT,
@@ -138,6 +140,45 @@ def test_held_item_mixed_queue_matches_independent_games():
         np.testing.assert_array_equal(results.steps[chosen], direct.steps)
 
 
+def test_ability_queue_and_contact_stacking():
+    assert verify(23, first=51, left=ABILITY_LEFT, right=ABILITY_RIGHT) > 23
+    match = compile_matchup(ABILITY_LEFT, ABILITY_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(party=jax.numpy.array([[[3, 1, 2], [4, 3, 2]]], dtype=np.int32))
+    # Garchomp's Earthquake fails against Flygon. U-turn into Rough Skin
+    # and Rocky Helmet pays two independently rounded damage amounts.
+    end = battle.step(match, start, np.array([[2, 0]], np.int32))
+    maximum = match.hp[1, 4]
+    assert end.pivot_side[0] == 1 and not end.invalid[0]
+    assert end.hp[0, 1, 4] == maximum - maximum // 8 - maximum // 6
+    assert match.contact_damage[1, 4, 1, 3] == 0
+    switched = start._replace(party=jax.numpy.array([[[3, 1, 2], [3, 4, 2]]], dtype=np.int32))
+    immune = battle.step(match, switched, np.array([[2, 12]], np.int32))
+    np.testing.assert_array_equal(immune.battle_rng, start.battle_rng)
+    assert immune.hp[0, 1, 4] == maximum and immune.pp[0, 0, 3, 2] == start.pp[0, 0, 3, 2] - 1
+
+    # The same contact effect must also work in a batch with no item state.
+    bare = compile_matchup(
+        tuple(m._replace(item="") for m in ABILITY_LEFT), tuple(m._replace(item="") for m in ABILITY_RIGHT)
+    )
+    solo = battle.step(bare, start._replace(items=None), np.array([[2, 0]], np.int32))
+    assert solo.items is None and solo.hp[0, 1, 4] == maximum - maximum // 8
+
+
+def test_multiscale_uses_current_hp_and_preserves_draws():
+    match = compile_matchup(ABILITY_LEFT, ABILITY_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(party=jax.numpy.array([[[1, 0, 4], [3, 2, 0]]], dtype=np.int32))
+    # Dragonite switches into Surf at full HP, then in a separate replay at -1 HP.
+    actions = np.array([[1, 10]], np.int32)
+    full = battle.step(match, start, actions)
+    chipped = battle.step(match, start._replace(hp=start.hp.at[0, 1, 2].add(-1)), actions)
+    maximum = match.hp[1, 2]
+    loss = maximum - 1 - chipped.hp[0, 1, 2]
+    assert loss > 1 and maximum - full.hp[0, 1, 2] == loss // 2
+    np.testing.assert_array_equal(full.battle_rng, chipped.battle_rng)
+
+
 def test_stat_builds_scale_damage_and_speed_without_changing_the_kernel():
     assert verify(17, first=62, left=STAT_LEFT, right=STAT_RIGHT) > 17
     trained = compile_matchup(STAT_LEFT, STAT_RIGHT)
@@ -147,7 +188,8 @@ def test_stat_builds_scale_damage_and_speed_without_changing_the_kernel():
     assert trained.base[0, 0, 0, 1] < neutral.base[0, 0, 0, 1]
     assert trained.base[0, 1, 1, 1] > neutral.base[0, 1, 1, 1]
     assert trained.leftovers[1, 3] == trained.hp[1, 3] // 16
-    assert trained.helmet_damage[0, 4, 0] == trained.hp[0, 4] // 6
+    assert trained.contact_damage[0, 4, 0, 4] == trained.hp[0, 4] // 6
+    assert trained.contact_damage[0, 4, 0, 0] == 0
     assert jax.tree.structure(trained) == jax.tree.structure(neutral)
 
 

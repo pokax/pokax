@@ -12,6 +12,16 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 defensive abilities
+
+The `--abilities` pair adds Garchomp with Rough Skin and Rocky Helmet, Flygon with Levitate and Dragonite with Multiscale. Contact damage is precomputed per target using independent rounding for the ability and item. The same rule supports Iron Barbs. Levitate removes Ground attacks from hit checks before RNG consumption. Multiscale uses the current HP at the time of the hit.
+
+The 512 Rust replays matched all 10,110 decisions. A separate 100-game Rust versus Showdown sweep passed from seed 4000. All three schedules agreed on 163,177 decisions across 8,192 games. On the development CPU, seven synchronized calls gave medians of 60.11 ms resident, 97.25 ms in waves and 61.42 ms with refill at width 512. Mixed batches with defensive abilities exported to TPU StableHLO.
+
+```sh
+python scripts/benchmark_device_battles.py --abilities --verify 512 --games 8192 --lanes 512 --repeats 7
+```
+
 ## M5 Champions stat builds
 
 The host compiler accepts a nature ID and six stat points in HP, Atk, Def, SpA, SpD, Spe order. It applies the level-50 Champions formula and integer nature rounding before computing speed, damage and item effects. Each stat accepts 0–32 points, with at most 66 overall. Opposing speed ties are checked after these adjustments and still require the full engine. The per-step JAX state and tensor shapes stay unchanged.
@@ -24,9 +34,9 @@ python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --l
 
 ### Remaining training coverage
 
-All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 7 of 120 ability slots and 89 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
+All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 30 of 120 ability slots and 89 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
 
-The next candidates are Rough Skin (9 slots), which shares contact timing with Rocky Helmet, and Levitate (8 slots), which needs an immunity check before damage and accuracy draws. Speed ties, stat stages and switching effects remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
+The next candidates are Intimidate and Swords Dance, which both need Attack stages and resets on switching. Speed ties remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
 
 ## M5 permanent held items
 

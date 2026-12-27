@@ -650,6 +650,15 @@ def test_device_held_item_teams_against_showdown() -> None:
     )
 
 
+def test_device_ability_teams_against_showdown() -> None:
+    from pokax.accelerator.fixtures import ABILITY_LEFT, ABILITY_RIGHT
+    from pokax.accelerator.matchup import reference_team
+
+    _assert_showdown_parity_games(
+        reference_team(ABILITY_LEFT), reference_team(ABILITY_RIGHT), num_games=25, seed_base=4000, tag="ability"
+    )
+
+
 def test_m21_pivot_fang_mega_parity_against_showdown() -> None:
     _assert_showdown_parity_games(TEAM_PIVOT_1, TEAM_PIVOT_2, num_games=40, seed_base=501, tag="m21")
 

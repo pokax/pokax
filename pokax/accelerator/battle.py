@@ -133,7 +133,7 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     # A slower move against a slot emptied by contact damage costs PP but
     # has no target and consumes no battle RNG.
     eligible = use & (mult != 0)
-    if match.helmet_damage is not None:
+    if match.contact_damage is not None:
         eligible &= hp[foe, defender] > 0
     rng, check = _draw(rng, eligible & (acc != 0))
     hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
@@ -143,27 +143,33 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     damage = jnp.where(_scale(crit, match.crit[key]) == 0, (3 * damage) // 2, damage)
     damage = damage * (100 - _scale(roll, 16)) // 100
     damage = damage * (2 + match.stab[key]) // 2
-    damage = jnp.where(hit, jnp.maximum(1, damage * mult // 4), 0)
+    damage = damage * mult // 4
     target = (foe, defender)
+    source = (side, attacker)
+    if match.multiscale is not None:
+        full = hp[target] == match.hp[(*pair, *target)]
+        damage = jnp.where(full & match.multiscale[(*pair, *target)], damage // 2, damage)
+    damage = jnp.where(hit, jnp.maximum(1, damage), 0)
     if items is None:
         remaining = jnp.maximum(0, hp[target] - damage)
     else:
-        source = (side, attacker)
         remaining, held, dealt = _after_damage(hp[target], damage, match.hp[(*pair, *target)], items[target])
         items = items.at[target].set(held)
-        if match.helmet_damage is not None:
-            # Contact retaliation still applies if this hit knocked the target out.
-            helmet = (dealt > 0) & (held == Item.ROCKY_HELMET)
-            recoil = jnp.where(helmet, match.helmet_damage[key], 0)
+    if match.contact_damage is not None:
+        # Contact retaliation still applies if this hit knocked the target out.
+        recoil = jnp.where(hit, match.contact_damage[(*key, defender)], 0)
+        if items is None:
+            hp = hp.at[source].set(jnp.maximum(0, hp[source] - recoil))
+        else:
             current, retained, _ = _after_damage(hp[source], recoil, match.hp[(*pair, *source)], items[source])
             hp = hp.at[source].set(current)
             items = items.at[source].set(retained)
-        if match.shell_bell is not None:
-            bell = match.shell_bell[(*pair, *source)] & (dealt > 0) & (hp[source] > 0)
-            heal = jnp.where(bell, jnp.maximum(1, dealt // 8), 0)
-            hp = hp.at[source].set(jnp.minimum(match.hp[(*pair, *source)], hp[source] + heal))
+    if match.shell_bell is not None:
+        bell = match.shell_bell[(*pair, *source)] & (dealt > 0) & (hp[source] > 0)
+        heal = jnp.where(bell, jnp.maximum(1, dealt // 8), 0)
+        hp = hp.at[source].set(jnp.minimum(match.hp[(*pair, *source)], hp[source] + heal))
     pivot = hit & match.pivot[key]
-    if match.helmet_damage is not None:
+    if match.contact_damage is not None:
         pivot &= hp[side, attacker] > 0
     return rng, hp.at[target].set(remaining), pp, items, pivot
 
@@ -196,7 +202,7 @@ def _step(match, state, actions, pair=()):
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
     pending = jnp.where(queued, slot, -1)
     stop = pause
-    if match.helmet_damage is not None:
+    if match.contact_damage is not None:
         first_fainted = hp[first, active[first]] == 0
         stop |= first_fainted & ~bench[first]
     rng, hp, pp, items, pivot_b = _hit(match, rng, hp, pp, items, active, slot, second, moving & ~stop, pair)
@@ -225,9 +231,9 @@ def _step(match, state, actions, pair=()):
     diff = jnp.where(left[0] != left[1], left[0] - left[1],
                      jnp.where(ratio != 0, ratio, cur[0] - cur[1]))
     winner = jnp.where(done & (diff != 0), (diff < 0).astype(jnp.int32), -1)
-    # On a simultaneous last-mon KO the helmet user faints before the
+    # On a simultaneous last-mon KO the defender faints before the
     # contact attacker. Rust awards the game to the last side to faint.
-    if match.helmet_damage is not None:
+    if match.contact_damage is not None:
         winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)

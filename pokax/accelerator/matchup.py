@@ -47,7 +47,8 @@ class Matchup(NamedTuple):
     items: np.ndarray | None  # omit item state entirely for item-free kernels
     # Permanent items cannot move or be consumed in this subset. Compile their
     # effects only for batches that use them, indexed by stable member IDs.
-    helmet_damage: np.ndarray | None  # [side, attacker, move] for hits into a helmet
+    contact_damage: np.ndarray | None  # [side, attacker, move, defender]
+    multiscale: np.ndarray | None
     shell_bell: np.ndarray | None
     leftovers: np.ndarray | None
 
@@ -79,11 +80,12 @@ def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids
 
 
 # In this subset there are no weather, terrain, status or stat changes.
-# No incoming ability may react to damage, new targets, or switches.
+# Abilities and types cannot be suppressed or changed in this subset.
 _ABILITIES = set("""
 chlorophyll solarpower raindish immunity sandveil innerfocus snowcloak
 lightmetal rockhead guts unnerve unburden damp sandrush icebody leafguard
 synchronize quickfeet hydration telepathy competitive steadfast
+roughskin ironbarbs levitate multiscale
 """.split())
 _MOVES = set("""
 aerialace aquajet brickbreak bulletpunch crosschop dragonclaw dragonpulse
@@ -189,17 +191,26 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                     for element in foe["types"]:
                         code = data["typechart"][element].get(mv["type"], 0)
                         multiplier = multiplier * (2, 4, 1, 0)[code] // 2
+                    if mv["type"] == "Ground" and target.ability == "levitate":
+                        multiplier = 0
                     eff[ix][j] = multiplier
     if np.intersect1d(speed[0], speed[1]).size:
         raise ValueError("opposing speed ties require the full engine")
     items = np.array([[ITEM_NAMES.index(m.item) for m in team] for team in teams], np.int32)
-    helmet_damage = None
-    if (items == Item.ROCKY_HELMET).any():
-        helmet_damage = contact * np.maximum(1, hp[:, :, None] // 6)
+    abilities = np.array([[m.ability for m in team] for team in teams])
+    multiscale = abilities == "multiscale"
+    # Both effects use the attacker's maximum HP, rounded independently.
+    # No supported effect can remove a helmet or change the target's ability.
+    rough = np.isin(abilities[::-1], ("roughskin", "ironbarbs"))
+    helmet = items[::-1] == Item.ROCKY_HELMET
+    recoil = np.maximum(1, hp[:, :, None] // 8) * rough[:, None, :]
+    recoil += np.maximum(1, hp[:, :, None] // 6) * helmet[:, None, :]
+    contact_damage = contact[..., None] * recoil[:, :, None, :]
     shell_bell = items == Item.SHELL_BELL
     leftovers = (items == Item.LEFTOVERS) * np.maximum(1, hp // 16)
     return Matchup(
         hp, speed, pp, priority, accuracy, crit, stab, base, pivot, eff,
-        items if items.any() else None, helmet_damage,
+        items if items.any() else None, contact_damage if contact_damage.any() else None,
+        multiscale if multiscale.any() else None,
         shell_bell if shell_bell.any() else None, leftovers if leftovers.any() else None,
     )

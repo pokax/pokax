@@ -83,3 +83,12 @@ STAT_RIGHT = (
     HELD_RIGHT[4]._replace(nature="modest", sp=(32, 0, 2, 32, 0, 0)),
     HELD_RIGHT[5]._replace(nature="adamant", sp=(2, 32, 0, 0, 0, 32)),
 )
+
+ABILITY_LEFT = (*STAT_LEFT[:3], STAT_LEFT[3]._replace(ability="roughskin"), *STAT_LEFT[4:])
+ABILITY_RIGHT = (
+    *STAT_RIGHT[:2],
+    STAT_RIGHT[2]._replace(species="dragonite", ability="multiscale", moves=RIGHT[0].moves),
+    STAT_RIGHT[3],
+    STAT_RIGHT[4]._replace(species="flygon", ability="levitate", moves=("uturn", "earthquake", "dragonclaw", "stoneedge")),
+    STAT_RIGHT[5],
+)

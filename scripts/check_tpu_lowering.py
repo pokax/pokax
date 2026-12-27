@@ -12,6 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
 from pokax.accelerator.fixtures import (  # noqa: E402
+    ABILITY_LEFT,
+    ABILITY_RIGHT,
     HELD_LEFT,
     HELD_RIGHT,
     ITEM_LEFT,
@@ -56,6 +58,8 @@ def main():
         [(PIVOT_LEFT, PIVOT_RIGHT), (HELD_LEFT, HELD_RIGHT), (STAT_LEFT, STAT_RIGHT)], np.arange(len(seeds)) % 3
     )
     check("held_refill", jax.jit(partial(play_queue, lanes=128)), held, seeds)
+    abilities = compile_pool([(STAT_LEFT, STAT_RIGHT), (ABILITY_LEFT, ABILITY_RIGHT)], np.arange(len(seeds)) % 2)
+    check("ability_refill", jax.jit(partial(play_queue, lanes=128)), abilities, seeds)
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)

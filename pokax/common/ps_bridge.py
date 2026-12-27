@@ -1,10 +1,10 @@
-"""Local Pokémon Showdown bridges backed by native Rust `ShowdownAdapter` + `Tracker`.
+"""Pokémon Showdown bridges backed by native Rust `ShowdownAdapter` + `Tracker`.
 
 Provides:
 1. `ShowdownRefClient` + `run_pkai_match_on_showdown`: direct subprocess RPC bridge to the
    pinned `refsim/server.js` Showdown oracle for bit-exact differential verification.
 2. `ShowdownServerBot`: zero-dependency RFC-6455 async WebSocket client for live play on a
-   local Pokémon Showdown private server (`ws://127.0.0.1:8000/showdown/websocket`).
+   guest server or with a Showdown login assertion over WSS.
 3. `pack_showdown_team`: lightweight Showdown export -> packed `/utm` team encoder.
 
 Zero Python protocol parsing in the live battle loop — every room log chunk & `|request|`
@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import http.client
 import json
 import logging
 import os
@@ -26,7 +27,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import numpy as np
 
@@ -535,7 +536,6 @@ class _AsyncWebSocketClient:
             try:
                 head = await asyncio.wait_for(self._reader.readexactly(2), timeout=timeout)
             except (asyncio.IncompleteReadError, ConnectionError):
-                self._closed = True
                 return None
             b0, b1 = head[0], head[1]
             fin = (b0 & 0x80) != 0
@@ -566,11 +566,11 @@ class _AsyncWebSocketClient:
 
     async def close(self) -> None:
         if not self._closed:
-            self._closed = True
             try:
                 await self._send_frame(0x8, b"")
             except Exception:
                 pass
+            self._closed = True
             self._writer.close()
             try:
                 await self._writer.wait_closed()
@@ -617,6 +617,7 @@ class _LiveRoomSession:
         self.rejected_actions: Set[int] = set()
         self.awaiting_retry_request: bool = False
         self.retry_count: int = 0
+        self.timer_requested = False
 
     def ensure_initialized(self, side: int) -> None:
         if self.side is not None:
@@ -629,14 +630,29 @@ class _LiveRoomSession:
             self.buffered_lines.clear()
 
 
-class ShowdownServerBot:
-    """Live local Pokémon Showdown private-server bot powered by Rust `ShowdownAdapter` + `Tracker`.
+def _login_assertion(username: str, password: str, challenge: str, timeout: float) -> str:
+    """Exchange the server challenge at the fixed HTTPS login endpoint without redirects."""
+    body = urlencode({"name": username, "pass": password, "challstr": challenge})
+    conn = http.client.HTTPSConnection("play.pokemonshowdown.com", timeout=timeout)
+    try:
+        conn.request("POST", "/api/login", body, {"Content-Type": "application/x-www-form-urlencoded"})
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"Showdown login returned HTTP {response.status}")
+        try:
+            data = json.loads(response.read().decode().removeprefix("]"))
+        except ValueError:
+            raise ValueError("invalid Showdown login response") from None
+        token = data.get("assertion") if isinstance(data, dict) else None
+        if not isinstance(token, str) or not token or token.startswith(";") or "\n" in token or "\r" in token:
+            raise ValueError("Showdown login failed")
+        return token
+    finally:
+        conn.close()
 
-    Connects over RFC-6455 WebSocket (e.g. `ws://127.0.0.1:8000/showdown/websocket`),
-    runs any `pokax` `Actor` or `SplitActor(preview_actor, battle_actor)` with zero
-    Python protocol parsing, and supports both challenging an opponent and accepting
-    incoming challenges on a local PS server.
-    """
+
+class ShowdownServerBot:
+    """Guest or authenticated WebSocket play with one isolated tracker per battle."""
 
     def __init__(
         self,
@@ -648,7 +664,11 @@ class ShowdownServerBot:
         format_id: str = "gen9championsbssregmd",
         dex: Optional[Dex] = None,
         seed: int = 0,
+        password: Optional[str] = None,
     ):
+        if password is not None and urlparse(server_url).scheme != "wss":
+            raise ValueError("authenticated play requires wss://")
+        self._password = password
         self.username = username
         self.user_id = to_ps_id(username)
         self.actor = actor
@@ -659,6 +679,8 @@ class ShowdownServerBot:
         self.rng = np.random.default_rng(seed)
 
     async def _send_room(self, ws: _AsyncWebSocketClient, room_id: str, cmd: str) -> None:
+        if any(ch in room_id or ch in cmd for ch in ("\n", "\r")):
+            raise ValueError("expected a single Showdown command")
         prefix = f"{room_id}|" if room_id else "|"
         await ws.send_text(f"{prefix}{cmd}")
 
@@ -694,6 +716,8 @@ class ShowdownServerBot:
                 payload = ln[len("|request|") :].strip()
                 if payload:
                     req_obj = json.loads(payload)
+                    if not req_obj:
+                        continue
                     side_id = (req_obj.get("side") or {}).get("id")
                     if side_id in ("p1", "p2"):
                         sess.ensure_initialized(0 if side_id == "p1" else 1)
@@ -783,6 +807,8 @@ class ShowdownServerBot:
             rooms.pop(room_id, None)
             return
 
+        if any(line.startswith("|sentchoice|") for line in lines):
+            return
         should_retry_invalid = (
             saw_invalid_choice_error
             and not saw_unavailable_error
@@ -822,65 +848,111 @@ class ShowdownServerBot:
             else:
                 await self._send_room(ws, room_id, f"/choose {choice}")
 
+    async def _start_game(self, ws, challenge_user, search):
+        if search or challenge_user:
+            await self._send_room(ws, "", f"/utm {self.packed_team}")
+            command = f"/search {self.format_id}" if search else f"/challenge {challenge_user}, {self.format_id}"
+            await self._send_room(ws, "", command)
+
     async def run(
         self,
         *,
         challenge_user: Optional[str] = None,
         max_games: int = 1,
         timeout: float = 60.0,
+        search: bool = False,
+        timer: bool = False,
+        reconnects: int = 0,
     ) -> List[ServerMatchResult]:
-        """Connect to the local Showdown server and play `max_games` battle(s)."""
-        ws = await _AsyncWebSocketClient.connect(self.server_url, timeout=timeout)
-        rooms: Dict[str, _LiveRoomSession] = {}
+        """Play sequential games, optionally rejoining active rooms after connection loss."""
+        if search and challenge_user:
+            raise ValueError("choose either search or challenge_user")
+        if reconnects < 0 or max_games < 1 or timeout <= 0:
+            raise ValueError("invalid reconnect count, game count or timeout")
         completed: List[ServerMatchResult] = []
-        logged_in = False
-        challenge_sent = False
-
-        try:
-            while len(completed) < max_games:
-                raw = await ws.recv_text(timeout=timeout)
-                if raw is None:
-                    break
-                lines = raw.splitlines()
-                if not lines:
-                    continue
-
-                room_id = ""
-                if lines[0].startswith(">"):
-                    room_id = lines[0][1:].strip()
-                    lines = lines[1:]
-
-                if room_id.startswith("battle-"):
-                    await self._handle_battle_chunk(ws, room_id, lines, rooms, completed)
-                    continue
-
-                for ln in lines:
-                    if ln.startswith("|challstr|") and not logged_in:
-                        # Local private Showdown server guest login (no external loginserver needed)
-                        await self._send_room(ws, "", f"/trn {self.username},0")
-                    elif ln.startswith("|updateuser|"):
-                        parts = ln.split("|")
-                        if len(parts) >= 3 and to_ps_id(parts[2]) == self.user_id:
-                            logged_in = True
-                            if challenge_user and not challenge_sent:
-                                await self._send_room(ws, "", f"/utm {self.packed_team}")
-                                await self._send_room(
-                                    ws, "", f"/challenge {challenge_user}, {self.format_id}"
+        active: Dict[str, int] = {}
+        for attempt in range(reconnects + 1):
+            if attempt:
+                await asyncio.sleep(min(2 ** (attempt - 1), 15))
+            ws = None
+            try:
+                ws = await _AsyncWebSocketClient.connect(self.server_url, timeout=timeout)
+                # A rejoin supplies a fresh battle history. Rebuild the tracker once from that history.
+                rooms: Dict[str, _LiveRoomSession] = {}
+                logged_in = False
+                pending = False
+                while len(completed) < max_games:
+                    raw = await asyncio.wait_for(ws.recv_text(timeout=timeout), timeout)
+                    if raw is None:
+                        raise ConnectionError("Showdown disconnected before match completion")
+                    lines = raw.splitlines()
+                    if not lines:
+                        continue
+                    room_id = lines.pop(0)[1:].strip() if lines[0].startswith(">") else ""
+                    if room_id.startswith("battle-"):
+                        if any(r.room_id == room_id for r in completed):
+                            continue
+                        if room_id not in rooms:
+                            session = _LiveRoomSession(room_id, self.format_id, self.dex, self.user_id, self.actor)
+                            session.steps = active.get(room_id, 0)
+                            rooms[room_id] = session
+                        active[room_id] = rooms[room_id].steps
+                        previous = len(completed)
+                        await self._handle_battle_chunk(ws, room_id, lines, rooms, completed)
+                        if len(completed) > previous:
+                            active.pop(room_id)
+                            pending = False
+                            if len(completed) < max_games and not active:
+                                await self._start_game(ws, challenge_user, search)
+                        else:
+                            active[room_id] = rooms[room_id].steps
+                        if timer and room_id in rooms and rooms[room_id].side is not None and not rooms[room_id].timer_requested:
+                            await self._send_room(ws, room_id, "/timer on")
+                            rooms[room_id].timer_requested = True
+                        continue
+                    if room_id:
+                        continue
+                    for ln in lines:
+                        if ln.startswith("|challstr|") and not logged_in:
+                            command = f"/trn {self.username},0"
+                            if self._password is not None:
+                                assertion = await asyncio.to_thread(
+                                    _login_assertion, self.username, self._password, ln.split("|", 2)[2], timeout
                                 )
-                                challenge_sent = True
-                    elif ln.startswith("|updatechallenges|") and challenge_user is None:
-                        payload = ln[len("|updatechallenges|") :].strip()
-                        if payload:
-                            info = json.loads(payload)
-                            incoming = info.get("challengesFrom") or {}
-                            for challenger, fmt in incoming.items():
+                                command += "," + assertion
+                            await self._send_room(ws, "", command)
+                        elif ln.startswith("|nametaken|"):
+                            raise ValueError("Showdown rejected the username or login assertion")
+                        elif ln.startswith("|updateuser|") and not logged_in:
+                            parts = ln.split("|")
+                            if len(parts) < 4 or parts[3] != "1" or to_ps_id(parts[2].split("@")[0]) != self.user_id:
+                                continue
+                            logged_in = True
+                            if active:
+                                for room in sorted(active):
+                                    await self._send_room(ws, "", f"/join {room}")
+                            else:
+                                await self._start_game(ws, challenge_user, search)
+                        elif (ln.startswith("|updatechallenges|") and logged_in and not pending
+                              and not (challenge_user or search or active)):
+                            info = json.loads(ln[len("|updatechallenges|"):] or "{}")
+                            for challenger, fmt in (info.get("challengesFrom") or {}).items():
                                 if fmt == self.format_id:
                                     await self._send_room(ws, "", f"/utm {self.packed_team}")
-                                    await self._send_room(ws, "", f"/accept {challenger}")
+                                    await self._send_room(ws, "", f"/accept {to_ps_id(challenger)}")
+                                    pending = True
                                     break
-        finally:
-            await ws.close()
-
+                return completed
+            except (OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                for result in completed:
+                    active.pop(result.room_id, None)
+                if len(completed) >= max_games:
+                    return completed
+                if attempt == reconnects:
+                    raise
+            finally:
+                if ws is not None:
+                    await ws.close()
         return completed
 
 

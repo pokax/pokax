@@ -128,7 +128,11 @@ target/throughput/throughput 1000000 headless
 
 The script trains the compiler on two separate ranges of 50,000 battles each, starting at ID 100,000,000. Omit `--python` for the Rust executable alone. With `--python`, a separate 50,000-game sample trains the Python extension with the same features it uses at runtime. The Linux extension is written to `target/throughput/_core.abi3.so`. To use it locally, copy it to `pokax/_core.abi3.so` while Python is stopped. These builds use the host CPU's instruction set. Use the portable release build for distribution.
 
-## Live Local Pokémon Showdown Server Usage
+## Live Pokémon Showdown
+
+Guest login is the default. For registered accounts, pass a trusted `wss://` server URL and `password=os.environ["SHOWDOWN_PASSWORD"]` to the constructor. The client posts the challenge to the Showdown HTTPS login endpoint. Use `bot.run(search=True, timer=True, reconnects=3)` for ladder search with the room timer and up to three reconnect attempts. The server must offer the chosen format. Search and a direct challenge are mutually exclusive.
+
+Reconnects reauthenticate, rejoin known active rooms and rebuild the tracker from the room history. The actor starts with fresh recurrent state. Already submitted choices marked by the server are skipped.
 
 ```python
 import asyncio

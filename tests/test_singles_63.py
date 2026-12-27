@@ -639,11 +639,14 @@ def _assert_showdown_parity_games(
 
 
 def test_device_held_item_teams_against_showdown() -> None:
-    from pokax.accelerator.fixtures import HELD_LEFT, HELD_RIGHT
+    from pokax.accelerator.fixtures import HELD_LEFT, HELD_RIGHT, STAT_LEFT, STAT_RIGHT
     from pokax.accelerator.matchup import reference_team
 
     _assert_showdown_parity_games(
         reference_team(HELD_LEFT), reference_team(HELD_RIGHT), num_games=25, seed_base=3400, tag="held"
+    )
+    _assert_showdown_parity_games(
+        reference_team(STAT_LEFT), reference_team(STAT_RIGHT), num_games=25, seed_base=3700, tag="stats"
     )
 
 

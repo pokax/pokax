@@ -12,6 +12,22 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 Champions stat builds
+
+The host compiler accepts a nature ID and six stat points in HP, Atk, Def, SpA, SpD, Spe order. It applies the level-50 Champions formula and integer nature rounding before computing speed, damage and item effects. Each stat accepts 0–32 points, with at most 66 overall. Opposing speed ties are checked after these adjustments and still require the full engine. The per-step JAX state and tensor shapes stay unchanged.
+
+`--stats` uses the held-item teams with 66 points per member and non-neutral natures. The device replay matched Rust across 512 games and 9,746 decisions. Separately, 100 Rust games starting at seed 3700 matched Showdown with these builds. On 8,192 seeds all three schedules agreed on 157,285 decisions, 3,722 player-one wins and 4,470 player-two wins. Seven synchronized CPU calls gave median times of 60.39 ms resident, 91.69 ms in waves and 61.59 ms with refill at 512 lanes. A mixed batch containing neutral, invested and item-free teams exported to TPU StableHLO. Hardware timing remains open.
+
+```sh
+python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --lanes 512 --repeats 7
+```
+
+### Remaining training coverage
+
+All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 7 of 120 ability slots and 89 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
+
+The next candidates are Rough Skin (9 slots), which shares contact timing with Rocky Helmet, and Levitate (8 slots), which needs an immunity check before damage and accuracy draws. Speed ties, stat stages and switching effects remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
+
 ## M5 permanent held items
 
 The `--held` fixture adds Rocky Helmet, Shell Bell and Leftovers to the consumable and pivot teams. The kernel uses actual damage before berry healing for Shell Bell. Helmet retaliation can cancel a pivot, trigger an attacker berry or cause a double KO. Leftovers applies once after the final pivot and before ordinary KO replacement, unless the game has ended. These effects use per-member tables and assume items cannot be removed or exchanged. Batches without the relevant items omit each new path at compile time.

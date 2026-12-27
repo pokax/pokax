@@ -16,6 +16,8 @@ from pokax.accelerator.fixtures import (
     PIVOT_LEFT,
     PIVOT_RIGHT,
     RIGHT,
+    STAT_LEFT,
+    STAT_RIGHT,
 )
 from pokax.accelerator.matchup import Item, compile_matchup, compile_pool
 from pokax.accelerator.queue import play_queue
@@ -124,8 +126,8 @@ def test_unsupported_item_interactions_are_rejected():
 
 def test_held_item_mixed_queue_matches_independent_games():
     assert verify(21, first=47, left=HELD_LEFT, right=HELD_RIGHT) > 21
-    pairs = [(LEFT, RIGHT), (HELD_LEFT, HELD_RIGHT), (ITEM_LEFT, ITEM_RIGHT)]
-    ids = np.arange(45) % len(pairs)
+    pairs = [(LEFT, RIGHT), (HELD_LEFT, HELD_RIGHT), (ITEM_LEFT, ITEM_RIGHT), (STAT_LEFT, STAT_RIGHT)]
+    ids = np.arange(60) % len(pairs)
     seeds = battle.prepare_seeds(107, len(ids))
     results = play_queue(compile_pool(pairs, ids), seeds, lanes=7)
     assert not results.invalid.any()
@@ -134,6 +136,33 @@ def test_held_item_mixed_queue_matches_independent_games():
         direct = battle.play(compile_matchup(*pair), seeds[chosen])
         np.testing.assert_array_equal(results.winner[chosen], direct.winner)
         np.testing.assert_array_equal(results.steps[chosen], direct.steps)
+
+
+def test_stat_builds_scale_damage_and_speed_without_changing_the_kernel():
+    assert verify(17, first=62, left=STAT_LEFT, right=STAT_RIGHT) > 17
+    trained = compile_matchup(STAT_LEFT, STAT_RIGHT)
+    neutral = compile_matchup(HELD_LEFT, HELD_RIGHT)
+    assert trained.hp[0, 0] == 155 and trained.speed[0, 0] == 167
+    # Timid Charizard loses attack. Modest Blastoise gains special attack.
+    assert trained.base[0, 0, 0, 1] < neutral.base[0, 0, 0, 1]
+    assert trained.base[0, 1, 1, 1] > neutral.base[0, 1, 1, 1]
+    assert trained.leftovers[1, 3] == trained.hp[1, 3] // 16
+    assert trained.helmet_damage[0, 4, 0] == trained.hp[0, 4] // 6
+    assert jax.tree.structure(trained) == jax.tree.structure(neutral)
+
+
+@pytest.mark.parametrize("sp", [(1,), (33, 0, 0, 0, 0, 0), (32, 32, 3, 0, 0, 0), (1.5, 0, 0, 0, 0, 0), (0, 0, -1, 0, 0, 0)])
+def test_invalid_stat_spreads_are_rejected(sp):
+    with pytest.raises(ValueError, match="stat points"):
+        compile_matchup((LEFT[0]._replace(sp=sp), *LEFT[1:]), RIGHT)
+
+
+def test_unknown_nature_and_invested_speed_ties_are_rejected():
+    with pytest.raises(ValueError, match="nature"):
+        compile_matchup((LEFT[0]._replace(nature="unknown"), *LEFT[1:]), RIGHT)
+    tie = STAT_LEFT[0]._replace(nature="modest", sp=(0, 0, 0, 0, 0, 17))
+    with pytest.raises(ValueError, match="speed ties"):
+        compile_matchup((tie, *STAT_LEFT[1:]), STAT_RIGHT)
 
 
 def test_leftovers_runs_after_final_pivot_and_before_ko_replacement():

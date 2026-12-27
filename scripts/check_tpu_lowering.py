@@ -11,7 +11,16 @@ from jax import export
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import HELD_LEFT, HELD_RIGHT, ITEM_LEFT, ITEM_RIGHT, PIVOT_LEFT, PIVOT_RIGHT  # noqa: E402
+from pokax.accelerator.fixtures import (  # noqa: E402
+    HELD_LEFT,
+    HELD_RIGHT,
+    ITEM_LEFT,
+    ITEM_RIGHT,
+    PIVOT_LEFT,
+    PIVOT_RIGHT,
+    STAT_LEFT,
+    STAT_RIGHT,
+)
 from pokax.accelerator.matchup import compile_matchup, compile_pool  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import default_teams_dir  # noqa: E402
@@ -43,7 +52,9 @@ def main():
     check("mixed_refill", jax.jit(partial(play_queue, lanes=128)), mixed_schedule(0, len(seeds)), seeds)
     items = compile_pool([(ITEM_LEFT, ITEM_RIGHT), (PIVOT_LEFT, PIVOT_RIGHT)], np.arange(len(seeds)) % 2)
     check("item_refill", jax.jit(partial(play_queue, lanes=128)), items, seeds)
-    held = compile_pool([(PIVOT_LEFT, PIVOT_RIGHT), (HELD_LEFT, HELD_RIGHT)], np.arange(len(seeds)) % 2)
+    held = compile_pool(
+        [(PIVOT_LEFT, PIVOT_RIGHT), (HELD_LEFT, HELD_RIGHT), (STAT_LEFT, STAT_RIGHT)], np.arange(len(seeds)) % 3
+    )
     check("held_refill", jax.jit(partial(play_queue, lanes=128)), held, seeds)
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)

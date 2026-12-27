@@ -65,3 +65,21 @@ HELD_RIGHT = (
     ITEM_RIGHT[4]._replace(item="rockyhelmet"),
     ITEM_RIGHT[5]._replace(item="shellbell"),
 )
+
+# Preserve the legal moves and held items, changing only Champions stat builds.
+STAT_LEFT = (
+    HELD_LEFT[0]._replace(nature="timid", sp=(2, 0, 0, 32, 0, 32)),
+    HELD_LEFT[1]._replace(nature="modest", sp=(32, 0, 2, 32, 0, 0)),
+    HELD_LEFT[2]._replace(nature="careful", sp=(32, 2, 0, 0, 32, 0)),
+    HELD_LEFT[3]._replace(nature="jolly", sp=(2, 32, 0, 0, 0, 32)),
+    HELD_LEFT[4]._replace(nature="adamant", sp=(32, 32, 0, 0, 2, 0)),
+    HELD_LEFT[5]._replace(nature="timid", sp=(2, 0, 0, 32, 0, 32)),
+)
+STAT_RIGHT = (
+    HELD_RIGHT[0]._replace(nature="timid", sp=(2, 0, 0, 32, 0, 32)),
+    HELD_RIGHT[1]._replace(nature="jolly", sp=(2, 32, 0, 0, 0, 32)),
+    HELD_RIGHT[2]._replace(nature="adamant", sp=(2, 32, 0, 0, 0, 32)),
+    HELD_RIGHT[3]._replace(nature="jolly", sp=(2, 32, 0, 0, 0, 32)),
+    HELD_RIGHT[4]._replace(nature="modest", sp=(32, 0, 2, 32, 0, 0)),
+    HELD_RIGHT[5]._replace(nature="adamant", sp=(2, 32, 0, 0, 0, 32)),
+)

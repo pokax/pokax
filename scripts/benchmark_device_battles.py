@@ -25,6 +25,8 @@ from pokax.accelerator.fixtures import (  # noqa: E402
     PIVOT_LEFT,
     PIVOT_RIGHT,
     RIGHT,
+    STAT_LEFT,
+    STAT_RIGHT,
 )
 from pokax.accelerator.matchup import ITEM_NAMES, compile_matchup, compile_pool, reference_team  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
@@ -111,6 +113,7 @@ def main() -> None:
     mode.add_argument("--mixed", action="store_true", help="Interleave direct and pivot pairs in both orientations")
     mode.add_argument("--items", action="store_true", help="Test Focus Sash and HP berries with pivots")
     mode.add_argument("--held", action="store_true", help="Add Leftovers, Rocky Helmet and Shell Bell to the item fixture")
+    mode.add_argument("--stats", action="store_true", help="Use Champions SP and natures on the held-item teams")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -125,6 +128,8 @@ def main() -> None:
         left, right = ITEM_LEFT, ITEM_RIGHT
     if opt.held:
         left, right = HELD_LEFT, HELD_RIGHT
+    if opt.stats:
+        left, right = STAT_LEFT, STAT_RIGHT
     checked = verify(opt.verify, left=left, right=right, mixed=opt.mixed)
     tables = mixed_schedule(0, opt.games) if opt.mixed else compile_matchup(left, right)
     host = tables, battle.prepare_seeds(0, opt.games)
@@ -163,9 +168,10 @@ def main() -> None:
     report = {
         "scope": "restricted matchups, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
-        "pivots": opt.pivots or opt.mixed or opt.items or opt.held,
-        "items": opt.items or opt.held,
-        "persistent_items": opt.held,
+        "pivots": opt.pivots or opt.mixed or opt.items or opt.held or opt.stats,
+        "items": opt.items or opt.held or opt.stats,
+        "persistent_items": opt.held or opt.stats,
+        "stat_builds": opt.stats,
         "matchups": len(MIXED_PAIRS) if opt.mixed else 1,
         "games": opt.games,
         "lanes": opt.lanes,

@@ -21,6 +21,7 @@ class Item(IntEnum):
 
 ITEM_NAMES = ("", "focussash", "sitrusberry", "oranberry", "leftovers", "shellbell", "rockyhelmet")
 CONSUMABLES = {"focussash", "sitrusberry", "oranberry"}
+STAT_NAMES = ("HP", "Atk", "Def", "SpA", "SpD", "Spe")
 
 
 class Member(NamedTuple):
@@ -28,6 +29,8 @@ class Member(NamedTuple):
     ability: str
     moves: tuple[str, ...]
     item: str = ""
+    nature: str = "hardy"
+    sp: tuple[int, ...] = (0, 0, 0, 0, 0, 0)
 
 
 class Matchup(NamedTuple):
@@ -91,17 +94,40 @@ smartstrike stoneedge surf xscissor uturn voltswitch flipturn
 
 
 def reference_team(team: tuple[Member, ...]) -> str:
-    """Use fixed gender and Hardy to mark zero stat points as intentional in Showdown."""
-    return "\n\n".join(
-        f"{m.species} (M)" + (f" @ {m.item}" if m.item else "")
-        + f"\nAbility: {m.ability}\nLevel: 50\nHardy Nature\n"
-        + "\n".join(f"- {move}" for move in m.moves)
-        for m in team
-    )
+    """Showdown's Champions format reads stat points from the EVs line."""
+    sets = []
+    for m in team:
+        name = f"{m.species} (M)" + (f" @ {m.item}" if m.item else "")
+        lines = [name, f"Ability: {m.ability}", "Level: 50"]
+        spread = [f"{n} {stat}" for n, stat in zip(m.sp, STAT_NAMES, strict=True) if n]
+        if spread:
+            lines.append("EVs: " + " / ".join(spread))
+        lines.append(f"{m.nature.capitalize()} Nature")
+        lines.extend(f"- {move}" for move in m.moves)
+        sets.append("\n".join(lines))
+    return "\n\n".join(sets)
+
+
+def _stats(member, base, natures):
+    """Level-50 Champions SP, matching rust/src/ruleset.rs compute_stats."""
+    if member.nature not in natures:
+        raise ValueError(f"unknown nature: {member.nature}")
+    if len(member.sp) != 6 or any(type(v) is not int or not 0 <= v <= 32 for v in member.sp) or sum(member.sp) > 66:
+        raise ValueError("expected six integer stat points in 0..32 totaling at most 66")
+    nature = natures[member.nature]
+    result = {}
+    for stat, points in zip(STAT_NAMES, member.sp, strict=True):
+        key = stat.lower()
+        if key == "hp":
+            result[key] = 1 if base[key] == 1 else base[key] + points + 75
+        else:
+            percent = 110 if nature["plus"] == key else 90 if nature["minus"] == key else 100
+            result[key] = (base[key] + points + 20) * percent // 100
+    return result
 
 
 def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matchup:
-    """Use canonical dex IDs, neutral nature, zero SP and supported held items."""
+    """Compile stats and damage tables on the host using canonical dex IDs."""
     data = json.loads(format_json_path("gen9championsbssregmd").read_text())
     species = {s["id"]: s for s in data["species"]}
     moves = {m["id"]: m for m in data["moves"]}
@@ -131,6 +157,7 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                 if move not in _MOVES or move not in data["learnsets"][m.species]:
                     raise ValueError(f"unsupported move: {m.species}/{move}")
 
+    stats = [[_stats(m, species[m.species]["baseStats"], data["natures"]) for m in team] for team in teams]
     hp = np.empty((2, 6), np.int32)
     speed = np.empty_like(hp)
     pp, priority, accuracy, crit, stab = (np.empty((2, 6, 4), np.int32) for _ in range(5))
@@ -141,8 +168,8 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     for s, team in enumerate(teams):
         for i, member in enumerate(team):
             me = species[member.species]
-            hp[s, i] = me["baseStats"]["hp"] + 75
-            speed[s, i] = me["baseStats"]["spe"] + 20
+            hp[s, i] = stats[s][i]["hp"]
+            speed[s, i] = stats[s][i]["spe"]
             for slot, name in enumerate(member.moves):
                 mv = moves[name]
                 ix = (s, i, slot)
@@ -154,10 +181,10 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                 crit[ix] = {1: 24, 2: 8}[mv["critRatio"]]
                 stab[ix] = mv["type"] in me["types"]
                 a, d = ("atk", "def") if mv["category"] == "Physical" else ("spa", "spd")
-                power = 22 * mv["basePower"] * (me["baseStats"][a] + 20)
+                power = 22 * mv["basePower"] * stats[s][i][a]
                 for j, target in enumerate(teams[1 - s]):
                     foe = species[target.species]
-                    base[ix][j] = power // (foe["baseStats"][d] + 20) // 50 + 2
+                    base[ix][j] = power // stats[1 - s][j][d] // 50 + 2
                     multiplier = 4
                     for element in foe["types"]:
                         code = data["typechart"][element].get(mv["type"], 0)

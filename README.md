@@ -17,7 +17,8 @@ Pokémon Champions battle simulator featuring a **Rust exact core**, the **[`PkA
     - **Moves**: `520 / 520` supported (**100.0%**)
     - **Items**: `178 / 178` supported (**100.0%**)
     - **Abilities**: `236 / 236` supported (**100.0%**)
-  - Verified **2,000 / 2,000** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all eligible Reg M-D species, 520 moves, 178 items, and 236 abilities) with **PRNG seed / HP / status / boost / faint / winner parity**, official 200-turn Judge tiebreaker (`alive brought → HP% → total raw HP`), **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`), and legal action mask parity **except** Showdown's intentionally hidden `maybeDisabled` (Imprison) disables in CTS `|request|` payloads (handled at deployment via `[Unavailable choice]` + updated `|request|` retry in `ps_bridge.py`; in Reg M-D `Shadow Tag` exists only on `Gengar-Mega` — publicly inferable after Mega Evolution and aligned against `maybeTrapped` in `ps_bridge.py`).
+  - The [current throughput audit](docs/throughput.md) reproduced seven pre-existing differences in 200 random seeds with tracker checks enabled.
+  - A previous validation run reported **2,000 / 2,000** bit-exact battles vs pinned Pokémon Showdown (structured feature suites + full random-pool fuzz battles across all eligible Reg M-D species, 520 moves, 178 items, and 236 abilities) with **PRNG seed / HP / status / boost / faint / winner parity**, official 200-turn Judge tiebreaker (`alive brought → HP% → total raw HP`), **3-way 0-error observation parity** (`engine.observe` == `tracker_from_pkai_replay.observe` == `tracker_from_showdown.observe`), and legal action mask parity **except** Showdown's intentionally hidden `maybeDisabled` (Imprison) disables in CTS `|request|` payloads (handled at deployment via `[Unavailable choice]` + updated `|request|` retry in `ps_bridge.py`; in Reg M-D `Shadow Tag` exists only on `Gengar-Mega` — publicly inferable after Mega Evolution and aligned against `maybeTrapped` in `ps_bridge.py`).
   - Rayon-parallel `Singles63VecEnv` outputting fixed-shape zero-copy NumPy / `jax.Array` dicts (`OBS_SCHEMA_VERSION = 2`: `global[44]`, `pokemon_entities[2,6,52]`, `pokemon_ids[2,6,4]`, `move_entities[2,6,4,12]`, `move_ids[2,6,4]`, `move_physics[4,12]`, `event_ids[64,4]`, `event_feats[64,8]`, `preview_mask[120]`, `battle_mask[16]`).
 - **Pure-JAX Unified R-NaD Training Stack (`pokax/rl/`)**:
   - **Unified BattleNet**: 3-level Hierarchical Entity-Transformer (Intra-Mon Move Encoder + Pre-LN RMSNorm/QK-Norm/SwiGLU Entity Transformer over `17` tokens + permutation-equivariant structured Event Cross-Attention with categorical type/side/move embeddings & entity-token gather + Single-Layer GRU) with BOTH a **canonical-60 Team Preview lineup head** and **16-action Entity-Pointer battle heads**, **History-Aware Asymmetric Privileged Critic** (`none` / `gru` / `actor_carry`), and **Aux-Belief Head** (predicting hidden opponent ability/item/moves/speed).
@@ -60,6 +61,46 @@ python scripts/verify_replays.py --inputs path/to/replays/ --export-dir pkai_rep
 # 5. Run Colab GPU / JAX pure-JAX R-NaD self-play trainer (BattleNet + 2-Layer PreviewNet)
 python examples/train_jax_rnad.py --updates 10 --num-envs 16 --horizon 16 --eval-games 4
 ```
+
+## Complete battle throughput
+
+See the [throughput milestones](docs/throughput.md) for the measurement protocol and optimization plan.
+
+Run from the repository root with the Reg M-D training teams and uniformly sampled legal actions.
+
+```bash
+cargo build --release --example throughput
+target/release/examples/throughput 1000000 headless
+target/release/examples/throughput 1000000 outcome
+```
+
+Timing includes team sampling, reset, preview, every decision through termination and winner counting. It excludes startup, observation encoding, Python and model inference. A step can be a preview, a turn or a forced switch. Only terminal games count toward games/s.
+
+The default `headless` mode maintains both player trackers. Rust callers needing only state and results can construct `OutcomeEngine::new_headless_from_templates` and use `step_with_policy` or `step_random`. This specialization has zero tracker slots. Keep the default mode for RL observations.
+
+Use `RAYON_NUM_THREADS` to control parallelism. The optional third argument sets the first game ID (default 0). For independent shards of a million games each, start them at 0, 1000000, 2000000 and so on.
+
+Python can run a complete batch in one call. The simulator releases the GIL and returns aggregate statistics. It samples from the vector environment's compiled team pool with a separate seed, leaving the current episodes and observations unchanged.
+
+```python
+from pathlib import Path
+import pokax
+
+teams = [p.read_text() for p in sorted(Path("pokax/data/teams/regmd_train").glob("*.txt"))]
+vec = pokax.make("champions_singles_regmd", team_pool=teams, num_envs=16)
+print(vec.simulate_random(1_000_000, seed=42, first_game_id=0))
+```
+
+For a host-specific build, install the Rust toolchain's matching profiling tools and run the following commands on Linux.
+
+```bash
+rustup component add llvm-tools-preview
+PYO3_PYTHON="$PWD/.venv/bin/python" scripts/build_throughput.sh --python
+target/throughput/throughput 1000000 outcome
+target/throughput/throughput 1000000 headless
+```
+
+The script trains the compiler on two separate ranges of 50,000 battles each, starting at ID 100,000,000. Omit `--python` for the Rust executable alone. With `--python`, a separate 50,000-game sample trains the Python extension with the same features it uses at runtime. The Linux extension is written to `target/throughput/_core.abi3.so`. To use it locally, copy it to `pokax/_core.abi3.so` while Python is stopped. These builds use the host CPU's instruction set. Use the portable release build for distribution.
 
 ## Live Local Pokémon Showdown Server Usage
 

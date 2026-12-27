@@ -54,44 +54,48 @@ pub fn visible_speed_bounds(
         lo *= 1.5;
         hi *= 1.5;
     }
-    match mon.ability_id(dex) {
-        "swiftswim" if weather == Weather::Rain => {
-            lo *= 2.0;
-            hi *= 2.0;
+    if weather != Weather::None || terrain != Terrain::None {
+        match mon.ability_id(dex) {
+            "swiftswim" if weather == Weather::Rain => {
+                lo *= 2.0;
+                hi *= 2.0;
+            }
+            "chlorophyll" if weather == Weather::Sun => {
+                lo *= 2.0;
+                hi *= 2.0;
+            }
+            "sandrush" if weather == Weather::Sand => {
+                lo *= 2.0;
+                hi *= 2.0;
+            }
+            "slushrush" if weather == Weather::Snow => {
+                lo *= 2.0;
+                hi *= 2.0;
+            }
+            "surgesurfer" if terrain == Terrain::Electric => {
+                lo *= 2.0;
+                hi *= 2.0;
+            }
+            _ => {}
         }
-        "chlorophyll" if weather == Weather::Sun => {
-            lo *= 2.0;
-            hi *= 2.0;
-        }
-        "sandrush" if weather == Weather::Sand => {
-            lo *= 2.0;
-            hi *= 2.0;
-        }
-        "slushrush" if weather == Weather::Snow => {
-            lo *= 2.0;
-            hi *= 2.0;
-        }
-        "surgesurfer" if terrain == Terrain::Electric => {
-            lo *= 2.0;
-            hi *= 2.0;
-        }
-        _ => {}
     }
     (lo, hi)
 }
 
 /// Compute analytical physics features `[4, MOVE_PHYSICS_DIM]` for viewer's active mon's 4 moves
-/// against opponent's active mon using ONLY visible Tracker state.
-pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS_DIM]; 4] {
+/// against an explicit opponent `TrackedSide` (allows zero-clone privileged encoding).
+pub fn compute_move_physics_with_opp(
+    tracker: &Tracker,
+    opp_side: &crate::tracker::TrackedSide,
+    dex: &Dex,
+) -> [[f32; MOVE_PHYSICS_DIM]; 4] {
     let mut out = [[0.0f32; MOVE_PHYSICS_DIM]; 4];
-    let (Some(me_id), Some(opp_id)) = (
-        tracker.sides[0].active_mon_id,
-        tracker.sides[1].active_mon_id,
-    ) else {
+    let (Some(me_id), Some(opp_id)) = (tracker.sides[0].active_mon_id, opp_side.active_mon_id)
+    else {
         return out;
     };
     let me = &tracker.sides[0].mons[me_id as usize];
-    let opp = &tracker.sides[1].mons[opp_id as usize];
+    let opp = &opp_side.mons[opp_id as usize];
     let (Some(me_sp_i), Some(opp_sp_i)) = (me.species_idx, opp.species_idx) else {
         return out;
     };
@@ -108,7 +112,7 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
     let (opp_spe_lo, opp_spe_hi) = visible_speed_bounds(
         opp,
         dex,
-        tracker.sides[1].tailwind > 0,
+        opp_side.tailwind > 0,
         tracker.weather,
         tracker.terrain,
     );
@@ -157,6 +161,15 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
         let eff_exp = dex.type_effectiveness(mv.move_type, opp_types, opp_has_second);
         let eff_mult = match eff_exp {
             None => 0.0,
+            Some(-4) => 0.0625,
+            Some(-3) => 0.125,
+            Some(-2) => 0.25,
+            Some(-1) => 0.5,
+            Some(0) => 1.0,
+            Some(1) => 2.0,
+            Some(2) => 4.0,
+            Some(3) => 8.0,
+            Some(4) => 16.0,
             Some(e) => 2.0f32.powi(e as i32),
         };
         let is_stab = mv.move_type == me_types[0] || (me_has_second && mv.move_type == me_types[1]);
@@ -168,86 +181,84 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
         };
         let prio_norm = mv.priority as f32 / 5.0;
 
-        let (min_frac, max_frac, ko_prob) = if mv.category == MoveCategory::Status
-            || mv.base_power == 0
-            || eff_mult == 0.0
-        {
-            (0.0, 0.0, 0.0)
-        } else {
-            let is_phys = mv.category == MoveCategory::Physical;
-            let atk_base = me
-                .known_stats
-                .map(|s| if is_phys { s[1] } else { s[3] } as f32)
-                .unwrap_or_else(|| {
-                    (if is_phys {
-                        me_sp.base_stats[1]
-                    } else {
-                        me_sp.base_stats[3]
-                    }) as f32
-                        + 20.0
-                });
-            let mut atk = atk_base * stage_mult(me.boosts[if is_phys { 0 } else { 2 }]);
-            let mut def = (if is_phys { opp_def } else { opp_spd })
-                * stage_mult(opp.boosts[if is_phys { 1 } else { 3 }]);
-            let me_item = me.item_id(dex);
-            if !me.item_consumed {
-                if is_phys && me_item == "choiceband" {
-                    atk *= 1.5;
-                }
-                if !is_phys && me_item == "choicespecs" {
-                    atk *= 1.5;
-                }
-            }
-            if !opp.item_consumed && !is_phys && opp.item_id(dex) == "assaultvest" {
-                def *= 1.5;
-            }
-            let base = (((2.0 * me.level as f32 / 5.0 + 2.0) * mv.base_power as f32 * atk
-                / def.max(1.0))
-                / 50.0)
-                + 2.0;
-            let mut mult = eff_mult * if is_stab { 1.5 } else { 1.0 };
-            if is_phys
-                && me.status == Status::Brn
-                && me.ability_id(dex) != "guts"
-                && mv.id != "facade"
-            {
-                mult *= 0.5;
-            }
-            if !me.item_consumed && me_item == "lifeorb" {
-                mult *= 1.3;
-            }
-            if tracker.weather == Weather::Sun {
-                if mv.move_type == TypeId::Fire {
-                    mult *= 1.5;
-                }
-                if mv.move_type == TypeId::Water {
-                    mult *= 0.5;
-                }
-            } else if tracker.weather == Weather::Rain {
-                if mv.move_type == TypeId::Water {
-                    mult *= 1.5;
-                }
-                if mv.move_type == TypeId::Fire {
-                    mult *= 0.5;
-                }
-            }
-            if is_phys && (tracker.sides[1].reflect > 0 || tracker.sides[1].aurora_veil > 0) {
-                mult *= 0.5;
-            }
-            if !is_phys && (tracker.sides[1].light_screen > 0 || tracker.sides[1].aurora_veil > 0) {
-                mult *= 0.5;
-            }
-            let min_d = (base * 0.85 * mult) / opp_hp.max(1.0);
-            let max_d = (base * 1.00 * mult) / opp_hp.max(1.0);
-            let ko = if min_d >= opp_cur_hp_frac {
-                1.0
-            } else if max_d < opp_cur_hp_frac {
-                0.0
+        let (min_frac, max_frac, ko_prob) =
+            if mv.category == MoveCategory::Status || mv.base_power == 0 || eff_mult == 0.0 {
+                (0.0, 0.0, 0.0)
             } else {
-                ((max_d - opp_cur_hp_frac) / (max_d - min_d).max(1e-5)).clamp(0.0, 1.0)
+                let is_phys = mv.category == MoveCategory::Physical;
+                let atk_base = me
+                    .known_stats
+                    .map(|s| if is_phys { s[1] } else { s[3] } as f32)
+                    .unwrap_or_else(|| {
+                        (if is_phys {
+                            me_sp.base_stats[1]
+                        } else {
+                            me_sp.base_stats[3]
+                        }) as f32
+                            + 20.0
+                    });
+                let mut atk = atk_base * stage_mult(me.boosts[if is_phys { 0 } else { 2 }]);
+                let mut def = (if is_phys { opp_def } else { opp_spd })
+                    * stage_mult(opp.boosts[if is_phys { 1 } else { 3 }]);
+                let me_item = me.item_id(dex);
+                if !me.item_consumed {
+                    if is_phys && me_item == "choiceband" {
+                        atk *= 1.5;
+                    }
+                    if !is_phys && me_item == "choicespecs" {
+                        atk *= 1.5;
+                    }
+                }
+                if !opp.item_consumed && !is_phys && opp.item_id(dex) == "assaultvest" {
+                    def *= 1.5;
+                }
+                let base = (((2.0 * me.level as f32 / 5.0 + 2.0) * mv.base_power as f32 * atk
+                    / def.max(1.0))
+                    / 50.0)
+                    + 2.0;
+                let mut mult = eff_mult * if is_stab { 1.5 } else { 1.0 };
+                if is_phys
+                    && me.status == Status::Brn
+                    && me.ability_id(dex) != "guts"
+                    && mv.id != "facade"
+                {
+                    mult *= 0.5;
+                }
+                if !me.item_consumed && me_item == "lifeorb" {
+                    mult *= 1.3;
+                }
+                if tracker.weather == Weather::Sun {
+                    if mv.move_type == TypeId::Fire {
+                        mult *= 1.5;
+                    }
+                    if mv.move_type == TypeId::Water {
+                        mult *= 0.5;
+                    }
+                } else if tracker.weather == Weather::Rain {
+                    if mv.move_type == TypeId::Water {
+                        mult *= 1.5;
+                    }
+                    if mv.move_type == TypeId::Fire {
+                        mult *= 0.5;
+                    }
+                }
+                if is_phys && (opp_side.reflect > 0 || opp_side.aurora_veil > 0) {
+                    mult *= 0.5;
+                }
+                if !is_phys && (opp_side.light_screen > 0 || opp_side.aurora_veil > 0) {
+                    mult *= 0.5;
+                }
+                let min_d = (base * 0.85 * mult) / opp_hp.max(1.0);
+                let max_d = (base * 1.00 * mult) / opp_hp.max(1.0);
+                let ko = if min_d >= opp_cur_hp_frac {
+                    1.0
+                } else if max_d < opp_cur_hp_frac {
+                    0.0
+                } else {
+                    ((max_d - opp_cur_hp_frac) / (max_d - min_d).max(1e-5)).clamp(0.0, 1.0)
+                };
+                (min_d.min(2.0), max_d.min(2.0), ko)
             };
-            (min_d.min(2.0), max_d.min(2.0), ko)
-        };
 
         *out_slot = [
             match eff_exp {
@@ -280,4 +291,11 @@ pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS
         ];
     }
     out
+}
+
+/// Compute analytical physics features `[4, MOVE_PHYSICS_DIM]` for viewer's active mon's 4 moves
+/// against opponent's active mon using ONLY visible Tracker state.
+#[inline]
+pub fn compute_move_physics(tracker: &Tracker, dex: &Dex) -> [[f32; MOVE_PHYSICS_DIM]; 4] {
+    compute_move_physics_with_opp(tracker, &tracker.sides[1], dex)
 }

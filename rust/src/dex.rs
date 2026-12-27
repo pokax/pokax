@@ -155,6 +155,8 @@ pub struct SupportSummary {
 #[derive(Clone, Debug)]
 pub struct SpeciesData {
     pub idx: u16, // 1-based in embeddings (0 = unknown)
+    /// Publicly visible species index (maps `greninjabond` -> `greninja`, `rockruffdusk` -> `rockruff`).
+    pub public_species_idx: usize,
     pub id: String,
     pub name: String,
     pub base_species: String,
@@ -198,6 +200,7 @@ pub enum MultiHit {
 
 #[derive(Clone, Debug)]
 pub struct MoveData {
+    pub(crate) rule: crate::dispatch::MoveRule,
     pub idx: u16, // 1-based (0 = unknown)
     pub id: String,
     pub name: String,
@@ -264,10 +267,15 @@ pub struct MoveData {
     pub callbacks: Vec<String>,
     pub core_ref: bool,
     pub support: SupportStatus,
+    /// Precomputed static observation feature vector for `encode_move_slot_into` (slot `[1]` = PP ratio filled dynamically).
+    pub encoded_feat: [f32; 12],
+    /// Precomputed `crate::engine::move_triggers_pressure(&id, &target)`.
+    pub triggers_pressure: bool,
 }
 
 #[derive(Clone, Debug)]
 pub struct ItemData {
+    pub(crate) rule: crate::dispatch::ItemRule,
     pub idx: u16,
     pub id: String,
     pub name: String,
@@ -284,6 +292,7 @@ pub struct ItemData {
 
 #[derive(Clone, Debug)]
 pub struct AbilityData {
+    pub(crate) rule: crate::dispatch::AbilityRule,
     pub idx: u16,
     pub id: String,
     pub name: String,
@@ -326,6 +335,8 @@ pub struct Dex {
     pub species: Vec<SpeciesData>,
     pub species_by_id: HashMap<String, usize>,
     pub moves: Vec<MoveData>,
+    /// Hot move restrictions, one byte per move, indexed by MoveSlot::move_idx.
+    pub(crate) move_restrictions: Vec<u8>,
     pub moves_by_id: HashMap<String, usize>,
     pub items: Vec<ItemData>,
     pub items_by_id: HashMap<String, usize>,
@@ -336,6 +347,8 @@ pub struct Dex {
     pub type_chart: [[u8; NUM_TYPES]; NUM_TYPES],
     /// Mega lookup: `(base_species_id, item_id) -> mega_species_idx`
     pub mega_table: HashMap<(String, String), usize>,
+    /// Skip hash lookups for items absent from all Mega mappings.
+    mega_candidates: Vec<bool>,
     /// Zero-allocation mega lookup: `(species_idx, item_idx) -> mega_species_idx`
     pub mega_by_idx: HashMap<(usize, usize), usize>,
     /// Cached index of `struggle` move for zero-hash hot-path access.
@@ -1140,6 +1153,7 @@ impl Dex {
                 species_by_id.insert(id.clone(), i);
                 species.push(SpeciesData {
                     idx: (i + 1) as u16,
+                    public_species_idx: i,
                     id,
                     name,
                     base_species: to_id(&base_species),
@@ -1291,7 +1305,41 @@ impl Dex {
                 };
 
                 moves_by_id.insert(id.clone(), i);
+                let contact = flag("contact");
+                let protectable = flag("protect");
+                let encoded_feat = [
+                    1.0,
+                    0.0,
+                    (base_power as f32 / 150.0).min(2.0),
+                    if accuracy == 0 {
+                        1.0
+                    } else {
+                        accuracy as f32 / 100.0
+                    },
+                    priority as f32 / 5.0,
+                    if category == MoveCategory::Physical {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if category == MoveCategory::Special {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    if category == MoveCategory::Status {
+                        1.0
+                    } else {
+                        0.0
+                    },
+                    move_type as u8 as f32 / 18.0,
+                    if self_switch { 1.0 } else { 0.0 },
+                    if contact { 1.0 } else { 0.0 },
+                    if protectable { 1.0 } else { 0.0 },
+                ];
+                let triggers_pressure = crate::engine::move_triggers_pressure(&id, &target);
                 moves.push(MoveData {
+                    rule: crate::dispatch::MoveRule::from_id(&id),
                     idx: (i + 1) as u16,
                     id,
                     name,
@@ -1320,8 +1368,8 @@ impl Dex {
                     self_boosts,
                     self_boost_always,
                     secondaries,
-                    contact: flag("contact"),
-                    protectable: flag("protect"),
+                    contact,
+                    protectable,
                     sound: flag("sound"),
                     pulse: flag("pulse"),
                     powder: flag("powder"),
@@ -1370,6 +1418,8 @@ impl Dex {
                     callbacks,
                     core_ref,
                     support,
+                    encoded_feat,
+                    triggers_pressure,
                 });
             }
         }
@@ -1379,6 +1429,7 @@ impl Dex {
             let i = moves.len();
             moves_by_id.insert("struggle".to_string(), i);
             moves.push(MoveData {
+                rule: crate::dispatch::MoveRule::from_id("struggle"),
                 idx: (i + 1) as u16,
                 id: "struggle".to_string(),
                 name: "Struggle".to_string(),
@@ -1445,6 +1496,24 @@ impl Dex {
                 callbacks: vec![],
                 core_ref: false,
                 support: SupportStatus::Implemented,
+                encoded_feat: [
+                    1.0,
+                    0.0,
+                    (50.0f32 / 150.0).min(2.0),
+                    1.0,
+                    0.0,
+                    1.0,
+                    0.0,
+                    0.0,
+                    TypeId::Typeless as u8 as f32 / 18.0,
+                    0.0,
+                    1.0,
+                    1.0,
+                ],
+                triggers_pressure: crate::engine::move_triggers_pressure(
+                    "struggle",
+                    "randomNormal",
+                ),
             });
         }
 
@@ -1527,6 +1596,7 @@ impl Dex {
 
                 items_by_id.insert(id.clone(), i);
                 items.push(ItemData {
+                    rule: crate::dispatch::ItemRule::from_id(&id),
                     idx: (i + 1) as u16,
                     id,
                     name,
@@ -1553,15 +1623,26 @@ impl Dex {
             }
         }
         // Build zero-allocation `(species_idx, item_idx) -> mega_species_idx` map
+        let mut mega_candidates = vec![false; items.len()];
         let mut mega_by_idx = HashMap::with_capacity(mega_table.len());
         for ((base_sp_id, item_id), &mega_idx) in &mega_table {
             if let (Some(&sp_i), Some(&it_i)) =
                 (species_by_id.get(base_sp_id), items_by_id.get(item_id))
             {
+                mega_candidates[it_i] = true;
                 mega_by_idx.insert((sp_i, it_i), mega_idx);
             }
         }
         let struggle_move_idx = moves_by_id.get("struggle").copied().unwrap_or(0);
+        // Precompute public species indices (maps `greninjabond` -> `greninja`, `rockruffdusk` -> `rockruff`).
+        for (i, sp) in species.iter_mut().enumerate() {
+            let pub_idx = match sp.id.as_str() {
+                "greninjabond" => species_by_id.get("greninja").copied().unwrap_or(i),
+                "rockruffdusk" => species_by_id.get("rockruff").copied().unwrap_or(i),
+                _ => i,
+            };
+            sp.public_species_idx = pub_idx;
+        }
 
         // Abilities
         let mut abilities = Vec::new();
@@ -1598,6 +1679,7 @@ impl Dex {
                 };
                 abilities_by_id.insert(id.clone(), i);
                 abilities.push(AbilityData {
+                    rule: crate::dispatch::AbilityRule::from_id(&id),
                     idx: (i + 1) as u16,
                     id,
                     name,
@@ -1636,6 +1718,10 @@ impl Dex {
             showdown_commit,
             species,
             species_by_id,
+            move_restrictions: moves
+                .iter()
+                .map(crate::dispatch::restriction_flags)
+                .collect(),
             moves,
             moves_by_id,
             items,
@@ -1645,6 +1731,7 @@ impl Dex {
             natures,
             type_chart,
             mega_table,
+            mega_candidates,
             mega_by_idx,
             struggle_move_idx,
             learnsets,
@@ -1710,6 +1797,9 @@ impl Dex {
     /// Zero-allocation mega evolution target lookup by `(species_idx, item_idx)`.
     #[inline]
     pub fn mega_target(&self, species_idx: usize, item_idx: usize) -> Option<usize> {
+        if !self.mega_candidates.get(item_idx).copied().unwrap_or(false) {
+            return None;
+        }
         self.mega_by_idx.get(&(species_idx, item_idx)).copied()
     }
 

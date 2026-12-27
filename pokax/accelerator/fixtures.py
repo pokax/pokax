@@ -1,0 +1,20 @@
+"""Fixed opposing teams for device parity tests and microbenchmarks."""
+
+from .matchup import Member
+
+LEFT = (
+    Member("charizard", "solarpower", ("aerialace", "brickbreak", "dragonclaw", "earthquake")),
+    Member("blastoise", "raindish", ("aquajet", "surf", "dragonpulse", "earthquake")),
+    Member("snorlax", "immunity", ("brickbreak", "hypervoice", "earthquake", "seedbomb")),
+    Member("garchomp", "sandveil", ("dragonclaw", "stoneedge", "earthquake", "surf")),
+    Member("scizor", "lightmetal", ("xscissor", "bulletpunch", "nightslash", "psychocut")),
+    Member("sceptile", "unburden", ("leafblade", "dragonpulse", "quickattack", "xscissor")),
+)
+RIGHT = (
+    Member("dragonite", "innerfocus", ("dragonclaw", "extremespeed", "stoneedge", "surf")),
+    Member("lucario", "innerfocus", ("crosschop", "bulletpunch", "dragonpulse", "extremespeed")),
+    Member("heracross", "guts", ("megahorn", "brickbreak", "smartstrike", "earthquake")),
+    Member("excadrill", "sandrush", ("drillrun", "smartstrike", "xscissor", "shadowclaw")),
+    Member("tyranitar", "unnerve", ("stoneedge", "powergem", "earthquake", "dragonclaw")),
+    Member("baxcalibur", "icebody", ("iceshard", "brickbreak", "dragonclaw", "earthquake")),
+)

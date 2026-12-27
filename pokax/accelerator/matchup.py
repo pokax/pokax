@@ -1,0 +1,105 @@
+"""Compile a checked direct-damage singles matchup for the device kernel."""
+
+import json
+from typing import NamedTuple
+
+import numpy as np
+
+from pokax.common.constants import format_json_path
+
+
+class Member(NamedTuple):
+    species: str
+    ability: str
+    moves: tuple[str, ...]
+
+
+class Matchup(NamedTuple):
+    hp: np.ndarray           # [side, mon]
+    speed: np.ndarray
+    pp: np.ndarray           # [side, mon, move]
+    priority: np.ndarray
+    accuracy: np.ndarray     # 0 means no accuracy roll
+    crit: np.ndarray         # denominator
+    stab: np.ndarray
+    base: np.ndarray         # [side, mon, move, opposing mon]
+    effectiveness: np.ndarray  # quarter units, 0 = immune
+
+
+# In this subset there are no weather, terrain, items, status or stat changes.
+# No incoming ability may react to damage, new targets, or switches.
+_ABILITIES = set("""
+chlorophyll solarpower raindish immunity sandveil innerfocus snowcloak
+lightmetal rockhead guts unnerve unburden damp sandrush icebody leafguard
+synchronize quickfeet hydration telepathy competitive steadfast
+""".split())
+_MOVES = set("""
+aerialace aquajet brickbreak bulletpunch crosschop dragonclaw dragonpulse
+drillrun earthquake extremespeed hypervoice iceshard leafblade megahorn
+nightslash powergem psychocut quickattack seedbomb shadowclaw slash
+smartstrike stoneedge surf xscissor
+""".split())
+
+
+def reference_team(team: tuple[Member, ...]) -> str:
+    """Fixed gender avoids RNG consumption during team instantiation."""
+    return "\n\n".join(
+        f"{m.species} (M)\nAbility: {m.ability}\nLevel: 50\nSerious Nature\n"
+        + "\n".join(f"- {move}" for move in m.moves)
+        for m in team
+    )
+
+
+def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matchup:
+    """Use canonical dex IDs, neutral nature, zero SP and no held items."""
+    data = json.loads(format_json_path("gen9championsbssregmd").read_text())
+    species = {s["id"]: s for s in data["species"]}
+    moves = {m["id"]: m for m in data["moves"]}
+    teams = (left, right)
+    for team in teams:
+        if len(team) != 6 or len({m.species for m in team}) != 6:
+            raise ValueError("expected six distinct species per team")
+        for m in team:
+            sp = species.get(m.species)
+            if not sp or sp["forme"] or sp["battleOnly"] or sp["gender"] in ("F", "N"):
+                raise ValueError(f"unsupported species: {m.species}")
+            abilities = {a.lower().replace(" ", "") for a in sp["abilities"].values()}
+            if m.ability not in _ABILITIES or m.ability not in abilities:
+                raise ValueError(f"unsupported ability: {m.ability}")
+            if len(m.moves) != 4 or len(set(m.moves)) != 4:
+                raise ValueError("expected four distinct moves per member")
+            for move in m.moves:
+                if move not in _MOVES or move not in data["learnsets"][m.species]:
+                    raise ValueError(f"unsupported move: {m.species}/{move}")
+
+    hp = np.empty((2, 6), np.int32)
+    speed = np.empty_like(hp)
+    pp, priority, accuracy, crit, stab = (np.empty((2, 6, 4), np.int32) for _ in range(5))
+    base = np.empty((2, 6, 4, 6), np.int32)
+    eff = np.empty_like(base)
+    for s, team in enumerate(teams):
+        for i, member in enumerate(team):
+            me = species[member.species]
+            hp[s, i] = me["baseStats"]["hp"] + 75
+            speed[s, i] = me["baseStats"]["spe"] + 20
+            for slot, name in enumerate(member.moves):
+                mv = moves[name]
+                ix = (s, i, slot)
+                pp[ix] = (min(20, mv["pp"]) // 5 + 1) * 4
+                priority[ix] = mv["priority"]
+                accuracy[ix] = 0 if mv["accuracy"] is True else mv["accuracy"]
+                crit[ix] = {1: 24, 2: 8}[mv["critRatio"]]
+                stab[ix] = mv["type"] in me["types"]
+                a, d = ("atk", "def") if mv["category"] == "Physical" else ("spa", "spd")
+                power = 22 * mv["basePower"] * (me["baseStats"][a] + 20)
+                for j, target in enumerate(teams[1 - s]):
+                    foe = species[target.species]
+                    base[ix][j] = power // (foe["baseStats"][d] + 20) // 50 + 2
+                    multiplier = 4
+                    for element in foe["types"]:
+                        code = data["typechart"][element].get(mv["type"], 0)
+                        multiplier = multiplier * (2, 4, 1, 0)[code] // 2
+                    eff[ix][j] = multiplier
+    if np.intersect1d(speed[0], speed[1]).size:
+        raise ValueError("opposing speed ties require the full engine")
+    return Matchup(hp, speed, pp, priority, accuracy, crit, stab, base, eff)

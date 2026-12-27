@@ -220,10 +220,7 @@ impl TrackedMon {
         self.consecutive_same_move = 0;
     }
 
-    pub fn record_move_used(&mut self, move_id: &str, pp_cost: u8, dex: &Dex) {
-        let Some(m_idx) = dex.move_idx(move_id) else {
-            return;
-        };
+    pub fn record_move_used_idx(&mut self, m_idx: usize, pp_cost: u8, dex: &Dex) {
         for slot in &mut self.moves {
             if slot.move_idx == Some(m_idx) {
                 slot.revealed = true;
@@ -246,6 +243,13 @@ impl TrackedMon {
                 return;
             }
         }
+    }
+
+    pub fn record_move_used(&mut self, move_id: &str, pp_cost: u8, dex: &Dex) {
+        let Some(m_idx) = dex.move_idx(move_id) else {
+            return;
+        };
+        self.record_move_used_idx(m_idx, pp_cost, dex);
     }
 }
 
@@ -312,14 +316,17 @@ pub struct Tracker {
     pub preview_mask: [bool; PREVIEW_ACTION_DIM],
     pub battle_mask: [bool; BATTLE_ACTION_DIM],
     pub winner: Option<u8>,
-    /// Newest-first structured event ring buffer (`[0]` is always the most recent event).
+    /// Newest-first structured event ring buffer (`event_head` is the most recent slot).
     pub event_ids: [[i32; EVENT_ID_DIM]; EVENT_HISTORY_LEN],
     pub event_feats: [[f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
     pub event_turns: [u16; EVENT_HISTORY_LEN],
+    pub event_head: usize,
+    pub event_len: usize,
 }
 
 impl Tracker {
     pub fn new(viewer_side: usize) -> Self {
+        debug_assert!(EVENT_HISTORY_LEN.is_power_of_two());
         let mut t = Self {
             viewer_side,
             shape: FormatShape::SINGLES_63,
@@ -349,6 +356,8 @@ impl Tracker {
             event_ids: [[0; EVENT_ID_DIM]; EVENT_HISTORY_LEN],
             event_feats: [[0.0; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN],
             event_turns: [0; EVENT_HISTORY_LEN],
+            event_head: 0,
+            event_len: 0,
         };
         for side in &mut t.sides {
             for (m, mon) in side.mons.iter_mut().enumerate() {
@@ -359,12 +368,17 @@ impl Tracker {
     }
 
     #[inline]
-    fn rel_side(&self, abs_side: Side) -> usize {
-        if abs_side.as_usize() == self.viewer_side {
+    fn rel_side_usize(&self, abs_side: usize) -> usize {
+        if abs_side == self.viewer_side {
             0
         } else {
             1
         }
+    }
+
+    #[inline]
+    fn rel_side(&self, abs_side: Side) -> usize {
+        self.rel_side_usize(abs_side.as_usize())
     }
 
     #[inline]
@@ -380,13 +394,15 @@ impl Tracker {
         }
     }
 
-    fn push_event(&mut self, ids: [i32; EVENT_ID_DIM], feats: [f32; EVENT_FEAT_DIM]) {
-        self.event_ids.rotate_right(1);
-        self.event_ids[0] = ids;
-        self.event_feats.rotate_right(1);
-        self.event_feats[0] = feats;
-        self.event_turns.rotate_right(1);
-        self.event_turns[0] = self.turn;
+    #[inline]
+    pub(crate) fn push_event(&mut self, ids: [i32; EVENT_ID_DIM], feats: [f32; EVENT_FEAT_DIM]) {
+        self.event_head = self.event_head.wrapping_sub(1) & (EVENT_HISTORY_LEN - 1);
+        self.event_ids[self.event_head] = ids;
+        self.event_feats[self.event_head] = feats;
+        self.event_turns[self.event_head] = self.turn;
+        if self.event_len < EVENT_HISTORY_LEN {
+            self.event_len += 1;
+        }
     }
 
     fn populate_preview_side(side: &mut TrackedSide, list: &[PreviewMon], dex: &Dex, is_own: bool) {
@@ -467,12 +483,7 @@ impl Tracker {
             for (i, p) in list.iter().take(6).enumerate() {
                 let mon = &mut side.mons[i];
                 mon.mon_id = p.mon_id;
-                let sp_id = &dex.species[p.base_species_idx].id;
-                mon.species_idx = match sp_id.as_str() {
-                    "greninjabond" => dex.species_idx("greninja").or(Some(p.base_species_idx)),
-                    "rockruffdusk" => dex.species_idx("rockruff").or(Some(p.base_species_idx)),
-                    _ => Some(p.base_species_idx),
-                };
+                mon.species_idx = Some(dex.species[p.base_species_idx].public_species_idx);
                 mon.level = p.level;
                 mon.revealed = is_own;
                 if full_info {
@@ -490,7 +501,7 @@ impl Tracker {
                     mon.item_idx = p.item_idx;
                     for (j, ms) in p.moves_slice().iter().enumerate() {
                         mon.moves[j] = TrackedMove {
-                            move_idx: Some(ms.move_idx),
+                            move_idx: Some(ms.index()),
                             pp: ms.max_pp,
                             max_pp: ms.max_pp,
                             revealed: true,
@@ -549,7 +560,7 @@ impl Tracker {
                 }
                 if p.is_active {
                     for (j, ms) in p.moves_slice().iter().enumerate() {
-                        if j < 4 && self.sides[0].mons[idx].moves[j].move_idx == Some(ms.move_idx) {
+                        if j < 4 && self.sides[0].mons[idx].moves[j].move_idx == Some(ms.index()) {
                             self.sides[0].mons[idx].moves[j].pp = ms.pp;
                         }
                     }
@@ -558,6 +569,224 @@ impl Tracker {
         }
         self.preview_mask = preview_mask;
         self.battle_mask = battle_mask;
+    }
+
+    /// Reset all battle state in-place for `VecEngine` auto-reset (reusing `slot_requests` capacity
+    /// and avoiding zeroing unused event ring buffer slots since `event_len = 0`).
+    pub fn reset_headless(&mut self) {
+        self.phase = Phase::TeamPreview;
+        self.turn = 0;
+        self.needs_action = false;
+        self.can_mega = false;
+        self.can_tera = false;
+        self.trapped = false;
+        self.slot_requests.clear();
+        self.legal_switch_mask = 0;
+        self.legal_revive_mask = 0;
+        self.weather = Weather::None;
+        self.weather_turns = 0;
+        self.terrain = Terrain::None;
+        self.terrain_turns = 0;
+        self.trick_room = 0;
+        self.gravity = 0;
+        self.sides = Default::default();
+        for side in &mut self.sides {
+            for (m, mon) in side.mons.iter_mut().enumerate() {
+                mon.mon_id = m as u8;
+            }
+        }
+        self.preview_mask = [false; PREVIEW_ACTION_DIM];
+        self.battle_mask = [false; BATTLE_ACTION_DIM];
+        self.winner = None;
+        self.event_head = 0;
+        self.event_len = 0;
+    }
+
+    /// Zero-alloc fast event handlers for `EmitMode::Headless` (bit-exact with `Tracker::feed`).
+    #[inline]
+    pub fn feed_damage_fast(
+        &mut self,
+        abs_side: usize,
+        mon_id: u8,
+        hp_num: u16,
+        hp_den: u16,
+        crit: bool,
+        effectiveness: i8,
+    ) {
+        let rs = self.rel_side_usize(abs_side);
+        let (delta, cur_hp_f) = {
+            let mon = &mut self.sides[rs].mons[mon_id as usize];
+            let prev = mon.hp_frac();
+            mon.hp_num = hp_num;
+            mon.hp_den = hp_den;
+            let cur = mon.hp_frac();
+            ((prev - cur).max(0.0), cur)
+        };
+        self.push_event(
+            [6, (rs + 1) as i32, (mon_id + 1) as i32, 0],
+            [
+                self.turn as f32 / 50.0,
+                0.0,
+                cur_hp_f,
+                delta,
+                0.0,
+                effectiveness as f32 / 2.0,
+                if crit { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        );
+    }
+
+    #[inline]
+    pub fn feed_heal_fast(&mut self, abs_side: usize, mon_id: u8, hp_num: u16, hp_den: u16) {
+        let rs = self.rel_side_usize(abs_side);
+        let mon = &mut self.sides[rs].mons[mon_id as usize];
+        mon.hp_num = hp_num;
+        mon.hp_den = hp_den;
+    }
+
+    #[inline]
+    pub fn feed_status_fast(&mut self, abs_side: usize, mon_id: u8, status: Status) {
+        let rs = self.rel_side_usize(abs_side);
+        let st_f = {
+            let mon = &mut self.sides[rs].mons[mon_id as usize];
+            mon.status = status;
+            mon.status_turns = 0;
+            mon.status as u8 as f32 / 6.0
+        };
+        self.push_event(
+            [7, (rs + 1) as i32, (mon_id + 1) as i32, 0],
+            [self.turn as f32 / 50.0, 0.0, 0.0, 0.0, st_f, 0.0, 0.0, 0.0],
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn feed_switch_fast(
+        &mut self,
+        abs_side: usize,
+        slot: usize,
+        mon_id: u8,
+        preserve_species: bool,
+        apparent_sp_idx: usize,
+        hp_num: u16,
+        hp_den: u16,
+        status: Status,
+        dex: &Dex,
+    ) {
+        let rs = self.rel_side_usize(abs_side);
+        let opp_rs = 1 - rs;
+        if let Some(prev) = self.sides[rs].active_mon_ids[slot] {
+            if prev != mon_id {
+                self.sides[rs].mons[prev as usize].clear_volatiles_on_switch_out();
+                if let Some(opp_mid) = self.sides[opp_rs].active_mon_ids[0] {
+                    self.sides[opp_rs].mons[opp_mid as usize].partially_trapped = false;
+                }
+            }
+        }
+        self.sides[rs].set_active(slot, Some(mon_id));
+        let (prev_n, prev_d, prev_st) = {
+            let mon = &self.sides[rs].mons[mon_id as usize];
+            (mon.hp_num, mon.hp_den, mon.status)
+        };
+        self.sides[rs].pre_switch_snapshot[slot] = Some((mon_id, prev_n, prev_d, prev_st));
+        let (hp_f, st_f) = {
+            let mon = &mut self.sides[rs].mons[mon_id as usize];
+            mon.is_active = true;
+            mon.brought = true;
+            mon.revealed = true;
+            mon.switched_in_turn = self.turn;
+            mon.active_move_actions = 0;
+            mon.last_move_idx = None;
+            mon.consecutive_same_move = 0;
+            if !preserve_species {
+                mon.species_idx = Some(dex.species[apparent_sp_idx].public_species_idx);
+            }
+            mon.hp_num = hp_num;
+            mon.hp_den = hp_den;
+            mon.status = status;
+            (mon.hp_frac(), mon.status as u8 as f32 / 6.0)
+        };
+        self.push_event(
+            [2, (rs + 1) as i32, (mon_id + 1) as i32, 0],
+            [
+                self.turn as f32 / 50.0,
+                0.0,
+                hp_f,
+                0.0,
+                st_f,
+                0.0,
+                0.0,
+                slot as f32,
+            ],
+        );
+    }
+
+    #[inline]
+    pub fn feed_move_fast(
+        &mut self,
+        abs_side: usize,
+        mon_id: u8,
+        move_idx: usize,
+        spread: bool,
+        failed: bool,
+        dex: &Dex,
+    ) {
+        let rs = self.rel_side_usize(abs_side);
+        let opp_rs = 1 - rs;
+        let md = &dex.moves[move_idx];
+        let opp_pressure = self.sides[opp_rs].active_mon_ids[0].is_some_and(|oid| {
+            let om = &self.sides[opp_rs].mons[oid as usize];
+            !om.fainted && om.ability_id(dex) == "pressure"
+        });
+        let pp_cost = if opp_pressure && md.triggers_pressure {
+            2
+        } else {
+            1
+        };
+        let mon = &mut self.sides[rs].mons[mon_id as usize];
+        mon.glaive_rush = false;
+        if md.id != "destinybond" {
+            mon.destiny_bond = false;
+        }
+        if mon.is_active && !mon.fainted {
+            mon.active_move_actions = mon.active_move_actions.saturating_add(1);
+            if mon.last_move_idx == Some(move_idx) {
+                mon.consecutive_same_move = mon.consecutive_same_move.saturating_add(1);
+            } else {
+                mon.consecutive_same_move = 1;
+            }
+            mon.last_move_idx = Some(move_idx);
+        }
+        mon.record_move_used_idx(move_idx, pp_cost, dex);
+        if mon.is_active && !mon.fainted {
+            if matches!(
+                md.id.as_str(),
+                "protect" | "detect" | "spikyshield" | "kingsshield" | "banefulbunker" | "endure"
+            ) {
+                if !failed {
+                    mon.protect_counter = mon.protect_counter.saturating_add(1);
+                } else {
+                    mon.protect_counter = 0;
+                }
+            } else {
+                mon.protect_counter = 0;
+            }
+        }
+        let mv_id = md.idx as i32;
+        self.push_event(
+            [5, (rs + 1) as i32, (mon_id + 1) as i32, mv_id],
+            [
+                self.turn as f32 / 50.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                if failed { 1.0 } else { 0.0 },
+                if spread { 1.0 } else { 0.0 },
+            ],
+        );
     }
 
     /// Return a Mortal-style multi-mode `ActionCandidate` snapshot.
@@ -1015,19 +1244,14 @@ impl Tracker {
             } => {
                 let rs = self.rel_side(*side);
                 let opp_rs = 1 - rs;
+                let cur_midx = dex.move_idx(move_id);
                 let opp_pressure = self.sides[opp_rs].active_mon_ids[0].is_some_and(|oid| {
                     let om = &self.sides[opp_rs].mons[oid as usize];
                     !om.fainted && om.ability_id(dex) == "pressure"
                 });
-                let pressure_applies = opp_pressure
-                    && dex.move_idx(move_id).is_some_and(|idx| {
-                        crate::engine::move_triggers_pressure(
-                            move_id,
-                            dex.moves[idx].target.as_str(),
-                        )
-                    });
+                let pressure_applies =
+                    opp_pressure && cur_midx.is_some_and(|idx| dex.moves[idx].triggers_pressure);
                 let pp_cost = if pressure_applies { 2 } else { 1 };
-                let cur_midx = dex.move_idx(move_id);
                 let mon = &mut self.sides[rs].mons[mon_id.as_usize()];
                 mon.glaive_rush = false;
                 if move_id != "destinybond" {
@@ -1042,7 +1266,9 @@ impl Tracker {
                     }
                     mon.last_move_idx = cur_midx;
                 }
-                mon.record_move_used(move_id, pp_cost, dex);
+                if let Some(m_idx) = cur_midx {
+                    mon.record_move_used_idx(m_idx, pp_cost, dex);
+                }
                 if mon.is_active && !mon.fainted {
                     if matches!(
                         move_id.as_str(),

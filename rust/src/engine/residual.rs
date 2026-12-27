@@ -1,81 +1,57 @@
 //! End-of-turn residual phase in exact Pokémon Showdown priority order.
 
-use crate::dex::TypeId;
+use crate::dex::{Dex, TypeId};
+use crate::dispatch::{AbilityRule, ItemRule};
 use crate::pkai::{ItemState, PkAIEvent, Slot};
 use crate::state::{Status, Terrain, Weather};
 
-use super::{pk_mon, pk_side, pk_status, poke_round_4096, BattleEngine};
+use super::{
+    eff_ability_str, eff_item_str, pk_mon, pk_side, pk_status, poke_round_4096, BattleCore,
+};
 
-impl BattleEngine {
-    pub(super) fn run_residual_phase(&mut self) {
+impl<const TRACKERS: usize> BattleCore<TRACKERS> {
+    pub(super) fn run_residual_phase(&mut self, dex: &Dex) {
         // Showdown `battle.js:2354`: `residual` refreshes cached speeds before `fieldEvent('Residual')`.
         self.update_cached_speeds();
         // Exact Showdown `battle.js:338`: `fieldEvent('Residual')` collects & `speedSort`s ALL
         // default-order (`order=undefined`) residual volatile handlers (`protect`/`endure`, `stall`,
         // `gem`, `flinch`, `chillyreception`) BEFORE any residual damage can faint a Pokémon!
-        let mut res_volatiles: Vec<(i32, u8, usize)> = Vec::new();
-        for side in 0..2 {
-            let spe = self.cached_speed[side];
-            if let Some(mon) = self.state.sides[side].active_mon(0) {
-                if !mon.fainted {
-                    if mon.protected || mon.enduring {
-                        res_volatiles.push((spe, 0, side)); // protect/endure duration=1
-                    }
-                    if mon.stall_turns > 0 {
-                        res_volatiles.push((spe, 1, side)); // stall duration=2
-                    }
-                    if mon.gem_volatile {
-                        res_volatiles.push((spe, 2, side)); // gem duration=1
-                    }
-                    if mon.flinched {
-                        res_volatiles.push((spe, 3, side)); // flinch duration=1
-                    }
-                    if mon.chilly_reception_vol {
-                        res_volatiles.push((spe, 4, side)); // chillyreception duration=1
-                    }
-                    if mon.locked_move_turns > 0 {
-                        res_volatiles.push((spe, 5, side)); // lockedmove onResidual (order=undefined)
-                    }
-                    if mon.must_recharge {
-                        res_volatiles.push((spe, 6, side)); // mustrecharge duration=2 (order=undefined)
-                    }
-                    if mon.two_turn_turns > 0 {
-                        res_volatiles.push((spe, 7, side)); // twoturnmove duration=2 (stays through turn 2 residual!)
-                    }
-                    if mon.semi_invuln != crate::state::SemiInvuln::None {
-                        res_volatiles.push((spe, 8, side)); // fly/bounce/dig/dive/phantomforce duration=2
-                    }
-                    if mon.focus_punch_state > 0 {
-                        res_volatiles.push((spe, 9, side)); // focuspunch duration=1
-                    }
-                    if mon.beak_blast_charging {
-                        res_volatiles.push((spe, 10, side)); // beakblast duration=1 (if not removed in onAfterMove)
-                    }
-                    if mon.counter_kind > 0 {
-                        res_volatiles.push((spe, 11, side)); // counter/mirrorcoat duration=1
-                    }
-                    if mon.ally_switch_turns > 0 {
-                        res_volatiles.push((spe, 12, side)); // allyswitch duration=2 (order=undefined)
-                    }
-                    if mon.lock_on_turns > 0 {
-                        res_volatiles.push((spe, 13, side)); // lockon duration=2 (order=undefined)
-                    }
-                }
+        // All handlers on a given side have the same speed. Visit the faster
+        // side first, leaving ties in original side order before shuffling.
+        // Only locked moves need the resulting order. Every other handler
+        // still occupies a position so the RNG stream is unchanged.
+        let speed = self.cached_speed;
+        let order = if speed[0] >= speed[1] { [0, 1] } else { [1, 0] };
+        let mut handlers = [None; 28];
+        let mut len = 0;
+        for side in order {
+            let Some(m) = self.state.sides[side].active_mon(0).filter(|m| !m.fainted) else {
+                continue;
+            };
+            let start = len;
+            len += usize::from(m.protected || m.enduring)
+                + usize::from(m.stall_turns > 0)
+                + usize::from(m.gem_volatile)
+                + usize::from(m.flinched)
+                + usize::from(m.chilly_reception_vol);
+            if m.locked_move_turns > 0 {
+                handlers[len] = Some(side as u8);
+                len += 1;
+            }
+            len += usize::from(m.must_recharge)
+                + usize::from(m.two_turn_turns > 0)
+                + usize::from(m.semi_invuln != crate::state::SemiInvuln::None)
+                + usize::from(m.focus_punch_state > 0)
+                + usize::from(m.beak_blast_charging)
+                + usize::from(m.counter_kind > 0)
+                + usize::from(m.ally_switch_turns > 0)
+                + usize::from(m.lock_on_turns > 0);
+            if speed[0] != speed[1] && len > start + 1 {
+                self.rng.shuffle(&mut handlers, start, len);
             }
         }
-        if res_volatiles.len() > 1 {
-            res_volatiles.sort_by_key(|b| std::cmp::Reverse(b.0));
-            let mut i = 0;
-            while i < res_volatiles.len() {
-                let mut j = i + 1;
-                while j < res_volatiles.len() && res_volatiles[j].0 == res_volatiles[i].0 {
-                    j += 1;
-                }
-                if j - i > 1 {
-                    self.rng.shuffle(&mut res_volatiles, i, j);
-                }
-                i = j;
-            }
+        if speed[0] == speed[1] && len > 1 {
+            self.rng.shuffle(&mut handlers, 0, len);
         }
         for side_state in &mut self.state.sides {
             if let Some(mon) = side_state.active_mon_mut(0) {
@@ -91,7 +67,7 @@ impl BattleEngine {
             }
             if self.state.field.weather_turns == 0 {
                 self.state.field.weather = Weather::None;
-                self.emit_public(PkAIEvent::Weather {
+                self.emit_public(|_| PkAIEvent::Weather {
                     weather: crate::pkai::Weather::None,
                     source: "expire".to_string(),
                     duration: None,
@@ -111,35 +87,40 @@ impl BattleEngine {
                     && self.state.sides[1]
                         .active_mon(0)
                         .is_some_and(|p| !p.fainted);
-                let ordered_w: Vec<usize> = if both_alive {
+                let mut ordered_w_buf = [0usize; 2];
+                let ordered_w_len: usize = if both_alive {
                     let s0 = self.cached_speed[0];
                     let s1 = self.cached_speed[1];
                     if s0 > s1 {
-                        vec![0, 1]
+                        ordered_w_buf = [0, 1];
                     } else if s1 > s0 {
-                        vec![1, 0]
+                        ordered_w_buf = [1, 0];
                     } else {
-                        let mut arr = [0usize, 1];
-                        self.rng.shuffle(&mut arr, 0, 2);
-                        arr.to_vec()
+                        ordered_w_buf = [0, 1];
+                        self.rng.shuffle(&mut ordered_w_buf, 0, 2);
                     }
+                    2
                 } else {
-                    (0..2)
-                        .filter(|&s| {
-                            self.state.sides[s]
-                                .active_mon(0)
-                                .is_some_and(|p| !p.fainted)
-                        })
-                        .collect()
+                    let mut k = 0;
+                    for s in 0..2 {
+                        if self.state.sides[s]
+                            .active_mon(0)
+                            .is_some_and(|p| !p.fainted)
+                        {
+                            ordered_w_buf[k] = s;
+                            k += 1;
+                        }
+                    }
+                    k
                 };
                 let eff_w = self.effective_weather();
-                for side in ordered_w {
+                for &side in &ordered_w_buf[..ordered_w_len] {
                     if let Some(mon) = self.state.sides[side].active_mon(0) {
                         if mon.fainted {
                             continue;
                         }
                         let mon_id = mon.mon_id;
-                        let ab = mon.ability_id(&self.dex).to_string();
+                        let ab = mon.ability_id(dex);
                         let max_hp = mon.max_hp;
                         match eff_w {
                             Weather::Sand => {
@@ -152,7 +133,7 @@ impl BattleEngine {
                                             | crate::state::SemiInvuln::Underwater
                                     )
                                     || matches!(
-                                        ab.as_str(),
+                                        ab,
                                         "magicguard"
                                             | "sandrush"
                                             | "sandforce"
@@ -170,37 +151,37 @@ impl BattleEngine {
                                 }
                             }
                             Weather::Sun => {
-                                if matches!(ab.as_str(), "solarpower" | "dryskin") {
-                                    self.emit_public(PkAIEvent::RevealAbility {
+                                if matches!(ab, "solarpower" | "dryskin") {
+                                    self.emit_public(|_| PkAIEvent::RevealAbility {
                                         side: pk_side(side),
                                         slot: Slot::A,
                                         mon_id: pk_mon(mon_id),
-                                        ability: ab.clone(),
+                                        ability: ab.to_string(),
                                     });
                                     self.apply_direct_damage(
                                         side,
                                         (max_hp / 8).max(1),
-                                        &ab,
+                                        ab,
                                         false,
                                         0,
                                     );
                                 }
                             }
                             Weather::Rain => {
-                                if matches!(ab.as_str(), "raindish" | "dryskin") {
+                                if matches!(ab, "raindish" | "dryskin") {
                                     let needs = {
                                         let m = &self.state.sides[side].pokemon[mon_id as usize];
                                         m.hp < m.max_hp && m.heal_block_turns == 0
                                     };
                                     if needs {
-                                        self.emit_public(PkAIEvent::RevealAbility {
+                                        self.emit_public(|_| PkAIEvent::RevealAbility {
                                             side: pk_side(side),
                                             slot: Slot::A,
                                             mon_id: pk_mon(mon_id),
-                                            ability: ab.clone(),
+                                            ability: ab.to_string(),
                                         });
                                         let d = if ab == "dryskin" { 8 } else { 16 };
-                                        self.heal_mon(side, (max_hp / d).max(1), &ab);
+                                        self.heal_mon(side, (max_hp / d).max(1), ab);
                                     }
                                 }
                             }
@@ -211,7 +192,7 @@ impl BattleEngine {
                                         m.hp < m.max_hp && m.heal_block_turns == 0
                                     };
                                     if needs {
-                                        self.emit_public(PkAIEvent::RevealAbility {
+                                        self.emit_public(|_| PkAIEvent::RevealAbility {
                                             side: pk_side(side),
                                             slot: Slot::A,
                                             mon_id: pk_mon(mon_id),
@@ -238,32 +219,32 @@ impl BattleEngine {
         {
             let f0 = self.state.sides[0].future_sight_turns > 0;
             let f1 = self.state.sides[1].future_sight_turns > 0;
-            let fs_order: Vec<usize> = match (f0, f1) {
+            let (fs_buf, fs_len): ([usize; 2], usize) = match (f0, f1) {
                 (true, true) => {
                     let s0 = self.cached_speed[0];
                     let s1 = self.cached_speed[1];
                     if s0 > s1 {
-                        vec![0, 1]
+                        ([0, 1], 2)
                     } else if s1 > s0 {
-                        vec![1, 0]
+                        ([1, 0], 2)
                     } else {
                         let mut arr = [0usize, 1];
                         self.rng.shuffle(&mut arr, 0, 2);
-                        arr.to_vec()
+                        (arr, 2)
                     }
                 }
-                (true, false) => vec![0],
-                (false, true) => vec![1],
-                (false, false) => Vec::new(),
+                (true, false) => ([0, 0], 1),
+                (false, true) => ([1, 0], 1),
+                (false, false) => ([0, 0], 0),
             };
-            for target_side in fs_order {
+            for &target_side in &fs_buf[..fs_len] {
                 if self.state.sides[target_side].future_sight_turns > 0 {
                     self.state.sides[target_side].future_sight_turns -= 1;
                     if self.state.sides[target_side].future_sight_turns == 0 {
                         let src_side =
                             self.state.sides[target_side].future_sight_source_side as usize;
                         let src_mon = self.state.sides[target_side].future_sight_source_mon;
-                        self.emit_public(PkAIEvent::SlotCondition {
+                        self.emit_public(|_| PkAIEvent::SlotCondition {
                             side: pk_side(target_side),
                             slot: Slot::A,
                             condition: "futuremove".to_string(),
@@ -287,7 +268,7 @@ impl BattleEngine {
                 if self.state.sides[side].wish_turns == 0 {
                     let whp = self.state.sides[side].wish_hp;
                     self.state.sides[side].wish_hp = 0;
-                    self.emit_public(PkAIEvent::SlotCondition {
+                    self.emit_public(|_| PkAIEvent::SlotCondition {
                         side: pk_side(side),
                         slot: Slot::A,
                         condition: "wish".to_string(),
@@ -303,16 +284,23 @@ impl BattleEngine {
         // 2.6 Grassy Terrain heal (onResidualOrder: 5 subOrder: 2 — `fieldEvent('Residual')`
         // registers handlers for BOTH occupied active slots before skipping ungrounded/fainted/semi-invuln!)
         if self.state.field.terrain == Terrain::Grassy {
-            let ordered_gt: Vec<usize> = if self.state.sides[0].active[0].is_some()
+            let mut gt_buf = [0usize; 2];
+            let gt_len: usize = if self.state.sides[0].active[0].is_some()
                 && self.state.sides[1].active[0].is_some()
             {
-                self.speed_ordered_sides().to_vec()
+                gt_buf = self.speed_ordered_sides();
+                2
             } else {
-                (0..2)
-                    .filter(|&s| self.state.sides[s].active[0].is_some())
-                    .collect()
+                let mut k = 0;
+                for s in 0..2 {
+                    if self.state.sides[s].active[0].is_some() {
+                        gt_buf[k] = s;
+                        k += 1;
+                    }
+                }
+                k
             };
-            for side in ordered_gt {
+            for &side in &gt_buf[..gt_len] {
                 if let Some(mon) = self.state.sides[side].active_mon(0) {
                     if !mon.fainted
                         && self.is_grounded(mon)
@@ -336,20 +324,21 @@ impl BattleEngine {
             self.state.sides[1].active_mon(0).map_or(0, |m| m.hp),
         ];
         // Pre-compute shared-bucket speed order (Showdown only tie-shuffles when BOTH sides share an `(order, subOrder)`!)
-        let mut res_sides = Vec::with_capacity(2);
+        let mut res_sides_buf = [0usize; 2];
+        let mut res_sides_len = 0usize;
         let mut res_buckets = [0u32; 2];
         for (side, bucket_slot) in res_buckets.iter_mut().enumerate() {
             if let Some(mon) = self.state.sides[side].active_mon(0) {
                 if mon.fainted {
                     continue;
                 }
-                let item = self.eff_item_id(mon);
-                let ab = self.eff_ability_id(mon);
+                let item = self.eff_item_rule(mon);
+                let ab = self.eff_ability_rule(mon);
                 let mut mask = 0u32;
-                if matches!(item, "leftovers" | "blacksludge") {
+                if matches!(item, ItemRule::Leftovers | ItemRule::BlackSludge) {
                     mask |= 1 << 0; // order 5 sub 4
                 }
-                if matches!(ab, "shedskin" | "hydration") {
+                if matches!(ab, AbilityRule::ShedSkin | AbilityRule::Hydration) {
                     mask |= 1 << 1; // order 5 sub 5
                 }
                 if mon.leech_seed {
@@ -391,10 +380,10 @@ impl BattleEngine {
                 if mon.perish_turns > 0 {
                     mask |= 1 << 14; // order 24
                 }
-                if matches!(item, "flameorb" | "toxicorb") {
+                if matches!(item, ItemRule::FlameOrb | ItemRule::ToxicOrb) {
                     mask |= 1 << 15; // order 28 sub 3
                 }
-                if matches!(ab, "speedboost" | "slowstart") {
+                if matches!(ab, AbilityRule::SpeedBoost | AbilityRule::SlowStart) {
                     mask |= 1 << 16; // order 28 sub 2
                 }
                 if mon.aqua_ring {
@@ -417,37 +406,47 @@ impl BattleEngine {
                 }
                 *bucket_slot = mask;
                 if mask != 0 {
-                    res_sides.push(side);
+                    res_sides_buf[res_sides_len] = side;
+                    res_sides_len += 1;
                 }
             }
         }
-        let ordered_res: Vec<usize> =
-            if res_sides.len() == 2 && (res_buckets[0] & res_buckets[1]) != 0 {
-                self.speed_ordered_sides().to_vec()
-            } else if res_sides.len() == 2 {
-                if self.cached_speed[0] >= self.cached_speed[1] {
-                    vec![0, 1]
-                } else {
-                    vec![1, 0]
-                }
+        let ordered_len = res_sides_len;
+        if ordered_len == 2 {
+            if (res_buckets[0] & res_buckets[1]) != 0 {
+                res_sides_buf = self.speed_ordered_sides();
+            } else if self.cached_speed[0] >= self.cached_speed[1] {
+                res_sides_buf = [0, 1];
             } else {
-                res_sides
-            };
+                res_sides_buf = [1, 0];
+            }
+        }
+        // Bucket identity controls tie RNG above. Group only for dispatch.
+        const HEAL_OR_CURE: u32 = (1 << 0) | (1 << 1) | (1 << 17) | (1 << 18);
+        const LEECH_SEED: u32 = 1 << 2;
+        const POISON: u32 = 1 << 3;
+        const BURN: u32 = 1 << 4;
+        const INDIRECT_DAMAGE: u32 = (1 << 5) | (1 << 6) | (1 << 7);
+        const LATE: u32 = !(HEAL_OR_CURE | LEECH_SEED | POISON | BURN | INDIRECT_DAMAGE);
+        let ordered_res = &res_sides_buf[..ordered_len];
 
         // Pass 1 (Orders 5-7): Shed Skin/Hydration, Leftovers/Black Sludge, Aqua Ring, Ingrain
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & HEAL_OR_CURE == 0 {
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let item = self
-                .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let item = eff_item_str(
+                dex,
+                self.state.field.magic_room,
+                &self.state.sides[side].pokemon[mon_id as usize],
+            );
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let mg = ab == "magicguard";
 
@@ -461,13 +460,13 @@ impl BattleEngine {
                 m.status = Status::None;
                 m.status_turns = 0;
                 m.toxic_counter = 0;
-                self.emit_public(PkAIEvent::RevealAbility {
+                self.emit_public(|_| PkAIEvent::RevealAbility {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
                     ability: "shedskin".to_string(),
                 });
-                self.emit_public(PkAIEvent::CureStatus {
+                self.emit_public(|_| PkAIEvent::CureStatus {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -483,13 +482,13 @@ impl BattleEngine {
                 m.status = Status::None;
                 m.status_turns = 0;
                 m.toxic_counter = 0;
-                self.emit_public(PkAIEvent::RevealAbility {
+                self.emit_public(|_| PkAIEvent::RevealAbility {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
                     ability: "hydration".to_string(),
                 });
-                self.emit_public(PkAIEvent::CureStatus {
+                self.emit_public(|_| PkAIEvent::CureStatus {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -505,7 +504,7 @@ impl BattleEngine {
                     !m.fainted && m.hp < m.max_hp && m.heal_block_turns == 0
                 };
                 if needs_heal {
-                    self.emit_public(PkAIEvent::RevealItem {
+                    self.emit_public(|_| PkAIEvent::RevealItem {
                         side: pk_side(side),
                         slot: Slot::A,
                         mon_id: pk_mon(mon_id),
@@ -521,7 +520,7 @@ impl BattleEngine {
                         !m.fainted && m.hp < m.max_hp && m.heal_block_turns == 0
                     };
                     if needs_heal {
-                        self.emit_public(PkAIEvent::RevealItem {
+                        self.emit_public(|_| PkAIEvent::RevealItem {
                             side: pk_side(side),
                             slot: Slot::A,
                             mon_id: pk_mon(mon_id),
@@ -531,7 +530,7 @@ impl BattleEngine {
                         self.heal_mon(side, (max_hp / 16).max(1), "blacksludge");
                     }
                 } else if !mg {
-                    self.emit_public(PkAIEvent::RevealItem {
+                    self.emit_public(|_| PkAIEvent::RevealItem {
                         side: pk_side(side),
                         slot: Slot::A,
                         mon_id: pk_mon(mon_id),
@@ -565,16 +564,17 @@ impl BattleEngine {
         }
 
         // Pass 2 (Order 8): Leech Seed (runs BEFORE Poison/Toxic/Burn!)
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & LEECH_SEED == 0 {
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let opp_alive = self.state.sides[1 - side]
                 .active_mon(0)
@@ -587,7 +587,7 @@ impl BattleEngine {
                 if d > 0 {
                     let heal = if self.state.sides[1 - side]
                         .active_mon(0)
-                        .is_some_and(|p| self.eff_item_id(p) == "bigroot")
+                        .is_some_and(|p| self.eff_item_rule(p) == ItemRule::BigRoot)
                     {
                         poke_round_4096(d as u32, 5324).max(1) as u16
                     } else {
@@ -596,7 +596,7 @@ impl BattleEngine {
                     if ab == "liquidooze" {
                         let opp_mg = self.state.sides[1 - side]
                             .active_mon(0)
-                            .is_some_and(|p| self.eff_ability_id(p) == "magicguard");
+                            .is_some_and(|p| self.eff_ability_rule(p) == AbilityRule::MagicGuard);
                         if !opp_mg {
                             self.apply_direct_damage(1 - side, heal, "liquidooze", false, 0);
                         }
@@ -611,16 +611,17 @@ impl BattleEngine {
         }
 
         // Pass 3 (Order 9): Poison / Toxic (runs BEFORE Burn!)
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & POISON == 0 {
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             if ab == "magicguard" {
                 continue;
             }
@@ -658,16 +659,17 @@ impl BattleEngine {
         }
 
         // Pass 4 (Order 10): Burn
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & BURN == 0 {
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             if ab != "magicguard"
                 && self.state.sides[side].pokemon[mon_id as usize].status == Status::Brn
@@ -685,16 +687,17 @@ impl BattleEngine {
         }
 
         // Pass 5 (Orders 12-13): Curse, Salt Cure, Partially Trapped
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & INDIRECT_DAMAGE == 0 {
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             let max_hp = self.state.sides[side].pokemon[mon_id as usize].max_hp;
             let mg = ab == "magicguard";
 
@@ -729,7 +732,7 @@ impl BattleEngine {
                     (m.partially_trapped_turns, m.partially_trapped_band)
                 };
                 if rem == 0 {
-                    self.emit_public(PkAIEvent::Volatile {
+                    self.emit_public(|_| PkAIEvent::Volatile {
                         side: pk_side(side),
                         slot: Slot::A,
                         mon_id: pk_mon(mon_id),
@@ -757,19 +760,23 @@ impl BattleEngine {
 
         // Pass 6 (Orders 14-28): Octolock, Syrup Bomb, Magnet Rise, Orbs, Speed Boost/Slow Start,
         // Taunt/Encore/Disable/ThroatChop/HealBlock/Yawn/Perish, and Emergency Exit
-        for &side in &ordered_res {
+        for &side in ordered_res {
+            if res_buckets[side] & LATE == 0 {
+                self.check_emergency_exit(side, orig_hp[side]);
+                continue;
+            }
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let item = self
-                .eff_item_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let item = eff_item_str(
+                dex,
+                self.state.field.magic_room,
+                &self.state.sides[side].pokemon[mon_id as usize],
+            );
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             let orig_hp_res = orig_hp[side];
 
             // Octolock (order 14: -1 Def, -1 SpD while foe active)
@@ -811,7 +818,7 @@ impl BattleEngine {
             // Flame Orb / Toxic Orb activation (Reg M-D newly legal items)
             if item == "flameorb" {
                 if self.try_inflict_status(side, Status::Brn, "flameorb") {
-                    self.emit_public(PkAIEvent::RevealItem {
+                    self.emit_public(|_| PkAIEvent::RevealItem {
                         side: pk_side(side),
                         slot: Slot::A,
                         mon_id: pk_mon(mon_id),
@@ -820,7 +827,7 @@ impl BattleEngine {
                     });
                 }
             } else if item == "toxicorb" && self.try_inflict_status(side, Status::Tox, "toxicorb") {
-                self.emit_public(PkAIEvent::RevealItem {
+                self.emit_public(|_| PkAIEvent::RevealItem {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -833,7 +840,7 @@ impl BattleEngine {
             if ab == "speedboost"
                 && self.state.sides[side].pokemon[mon_id as usize].active_turns > 0
             {
-                self.emit_public(PkAIEvent::RevealAbility {
+                self.emit_public(|_| PkAIEvent::RevealAbility {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -873,7 +880,7 @@ impl BattleEngine {
                     let zero_pp = m.encore_move_idx.is_some_and(|em| {
                         m.moves_slice()
                             .iter()
-                            .find(|ms| ms.move_idx == em)
+                            .find(|ms| ms.index() == em)
                             .is_none_or(|ms| ms.pp == 0)
                     });
                     if m.encore_turns == 0 || zero_pp {
@@ -925,7 +932,7 @@ impl BattleEngine {
                 )
             };
             if taunt_end {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -937,7 +944,7 @@ impl BattleEngine {
                 });
             }
             if encore_end {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -949,7 +956,7 @@ impl BattleEngine {
                 });
             }
             if disable_end {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -961,7 +968,7 @@ impl BattleEngine {
                 });
             }
             if tc_end {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -973,7 +980,7 @@ impl BattleEngine {
                 });
             }
             if hb_end {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -985,7 +992,7 @@ impl BattleEngine {
                 });
             }
             if trigger_yawn {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -998,7 +1005,7 @@ impl BattleEngine {
                 self.try_inflict_status(side, Status::Slp, "yawn");
             }
             if let Some(pt) = perish_tick {
-                self.emit_public(PkAIEvent::Volatile {
+                self.emit_public(|_| PkAIEvent::Volatile {
                     side: pk_side(side),
                     slot: Slot::A,
                     mon_id: pk_mon(mon_id),
@@ -1040,7 +1047,7 @@ impl BattleEngine {
             if sd.reflect > 0 {
                 sd.reflect -= 1;
                 if sd.reflect == 0 {
-                    self.emit_public(PkAIEvent::SideCondition {
+                    self.emit_public(|_| PkAIEvent::SideCondition {
                         side: pk_side(side),
                         condition: "reflect".to_string(),
                         layers: 0,
@@ -1051,7 +1058,7 @@ impl BattleEngine {
             if self.state.sides[side].light_screen > 0 {
                 self.state.sides[side].light_screen -= 1;
                 if self.state.sides[side].light_screen == 0 {
-                    self.emit_public(PkAIEvent::SideCondition {
+                    self.emit_public(|_| PkAIEvent::SideCondition {
                         side: pk_side(side),
                         condition: "lightscreen".to_string(),
                         layers: 0,
@@ -1062,7 +1069,7 @@ impl BattleEngine {
             if self.state.sides[side].aurora_veil > 0 {
                 self.state.sides[side].aurora_veil -= 1;
                 if self.state.sides[side].aurora_veil == 0 {
-                    self.emit_public(PkAIEvent::SideCondition {
+                    self.emit_public(|_| PkAIEvent::SideCondition {
                         side: pk_side(side),
                         condition: "auroraveil".to_string(),
                         layers: 0,
@@ -1073,7 +1080,7 @@ impl BattleEngine {
             if self.state.sides[side].tailwind > 0 {
                 self.state.sides[side].tailwind -= 1;
                 if self.state.sides[side].tailwind == 0 {
-                    self.emit_public(PkAIEvent::SideCondition {
+                    self.emit_public(|_| PkAIEvent::SideCondition {
                         side: pk_side(side),
                         condition: "tailwind".to_string(),
                         layers: 0,
@@ -1084,7 +1091,7 @@ impl BattleEngine {
             if self.state.sides[side].safeguard > 0 {
                 self.state.sides[side].safeguard -= 1;
                 if self.state.sides[side].safeguard == 0 {
-                    self.emit_public(PkAIEvent::SideCondition {
+                    self.emit_public(|_| PkAIEvent::SideCondition {
                         side: pk_side(side),
                         condition: "safeguard".to_string(),
                         layers: 0,
@@ -1096,7 +1103,7 @@ impl BattleEngine {
         if self.state.field.trick_room > 0 {
             self.state.field.trick_room -= 1;
             if self.state.field.trick_room == 0 {
-                self.emit_public(PkAIEvent::FieldEffect {
+                self.emit_public(|_| PkAIEvent::FieldEffect {
                     effect: "trickroom".to_string(),
                     active: false,
                     duration: None,
@@ -1106,7 +1113,7 @@ impl BattleEngine {
         if self.state.field.gravity > 0 {
             self.state.field.gravity -= 1;
             if self.state.field.gravity == 0 {
-                self.emit_public(PkAIEvent::FieldEffect {
+                self.emit_public(|_| PkAIEvent::FieldEffect {
                     effect: "gravity".to_string(),
                     active: false,
                     duration: None,
@@ -1119,7 +1126,7 @@ impl BattleEngine {
             self.state.field.terrain_turns = self.state.field.terrain_turns.saturating_sub(1);
             if self.state.field.terrain_turns == 0 {
                 self.state.field.terrain = Terrain::None;
-                self.emit_public(PkAIEvent::Terrain {
+                self.emit_public(|_| PkAIEvent::Terrain {
                     terrain: crate::pkai::Terrain::None,
                     source: "expire".to_string(),
                     duration: None,
@@ -1137,7 +1144,7 @@ impl BattleEngine {
         if self.state.field.magic_room > 0 {
             self.state.field.magic_room -= 1;
             if self.state.field.magic_room == 0 {
-                self.emit_public(PkAIEvent::FieldEffect {
+                self.emit_public(|_| PkAIEvent::FieldEffect {
                     effect: "magicroom".to_string(),
                     active: false,
                     duration: None,
@@ -1147,7 +1154,7 @@ impl BattleEngine {
         if self.state.field.wonder_room > 0 {
             self.state.field.wonder_room -= 1;
             if self.state.field.wonder_room == 0 {
-                self.emit_public(PkAIEvent::FieldEffect {
+                self.emit_public(|_| PkAIEvent::FieldEffect {
                     effect: "wonderroom".to_string(),
                     active: false,
                     duration: None,
@@ -1157,7 +1164,7 @@ impl BattleEngine {
         if self.state.field.fairy_lock > 0 {
             self.state.field.fairy_lock -= 1;
             if self.state.field.fairy_lock == 0 {
-                self.emit_public(PkAIEvent::FieldEffect {
+                self.emit_public(|_| PkAIEvent::FieldEffect {
                     effect: "fairylock".to_string(),
                     active: false,
                     duration: None,
@@ -1166,51 +1173,42 @@ impl BattleEngine {
         }
 
         // Order 28 SubOrder 2: Moody, Harvest, Cud Chew, Pickup (only speed-sort when BOTH sides have a handler!)
-        let ord28_candidates: Vec<usize> = (0..2)
-            .filter(|&s| {
-                self.state.sides[s].active_mon(0).is_some_and(|m| {
-                    !m.fainted
-                        && matches!(
-                            self.eff_ability_id(m),
-                            "moody" | "harvest" | "cudchew" | "pickup"
-                        )
-                })
-            })
-            .collect();
-        let ord28 = if ord28_candidates.len() == 2 {
-            self.speed_ordered_sides().to_vec()
-        } else {
-            ord28_candidates
-        };
-        for side in ord28 {
+        let mut ord28_buf = [0usize; 2];
+        let mut ord28_len = 0usize;
+        for s in 0..2 {
+            if self.state.sides[s].active_mon(0).is_some_and(|m| {
+                !m.fainted
+                    && matches!(
+                        eff_ability_str(dex, m),
+                        "moody" | "harvest" | "cudchew" | "pickup"
+                    )
+            }) {
+                ord28_buf[ord28_len] = s;
+                ord28_len += 1;
+            }
+        }
+        if ord28_len == 2 {
+            ord28_buf = self.speed_ordered_sides();
+        }
+        for &side in &ord28_buf[..ord28_len] {
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
-            match ab.as_str() {
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
+            match ab {
                 "moody" => {
                     let boosts = self.state.sides[side].pokemon[mon_id as usize].boosts;
-                    let plus_pool: Vec<usize> = (0..5).filter(|&i| boosts[i] < 6).collect();
-                    let plus_stat = if !plus_pool.is_empty() {
-                        Some(self.rng.sample(&plus_pool))
-                    } else {
-                        None
-                    };
-                    let minus_pool: Vec<usize> = (0..5)
-                        .filter(|&i| boosts[i] > -6 && Some(i) != plus_stat)
-                        .collect();
-                    let minus_stat = if !minus_pool.is_empty() {
-                        Some(self.rng.sample(&minus_pool))
-                    } else {
-                        None
-                    };
+                    let plus_stat = self
+                        .rng
+                        .sample_candidates((0..5).filter(|&i| boosts[i] < 6));
+                    let minus_stat = self.rng.sample_candidates(
+                        (0..5).filter(|&i| boosts[i] > -6 && Some(i) != plus_stat),
+                    );
                     if plus_stat.is_some() || minus_stat.is_some() {
-                        self.emit_public(PkAIEvent::RevealAbility {
+                        self.emit_public(|_| PkAIEvent::RevealAbility {
                             side: pk_side(side),
                             slot: Slot::A,
                             mon_id: pk_mon(mon_id),
@@ -1244,13 +1242,13 @@ impl BattleEngine {
                                 m.item_consumed = false;
                                 m.last_item_idx = None;
                             }
-                            self.emit_public(PkAIEvent::RevealAbility {
+                            self.emit_public(|_| PkAIEvent::RevealAbility {
                                 side: pk_side(side),
                                 slot: Slot::A,
                                 mon_id: pk_mon(mon_id),
                                 ability: "harvest".to_string(),
                             });
-                            self.emit_public(PkAIEvent::RevealItem {
+                            self.emit_public(|_| PkAIEvent::RevealItem {
                                 side: pk_side(side),
                                 slot: Slot::A,
                                 mon_id: pk_mon(mon_id),
@@ -1280,7 +1278,7 @@ impl BattleEngine {
                         }
                     };
                     if let Some(bidx) = eat_now {
-                        self.emit_public(PkAIEvent::RevealAbility {
+                        self.emit_public(|_| PkAIEvent::RevealAbility {
                             side: pk_side(side),
                             slot: Slot::A,
                             mon_id: pk_mon(mon_id),
@@ -1313,13 +1311,13 @@ impl BattleEngine {
                                 m.item_idx = Some(it_idx);
                                 m.item_consumed = false;
                             }
-                            self.emit_public(PkAIEvent::RevealAbility {
+                            self.emit_public(|_| PkAIEvent::RevealAbility {
                                 side: pk_side(side),
                                 slot: Slot::A,
                                 mon_id: pk_mon(mon_id),
                                 ability: "pickup".to_string(),
                             });
-                            self.emit_public(PkAIEvent::RevealItem {
+                            self.emit_public(|_| PkAIEvent::RevealItem {
                                 side: pk_side(side),
                                 slot: Slot::A,
                                 mon_id: pk_mon(mon_id),
@@ -1335,28 +1333,27 @@ impl BattleEngine {
         }
 
         // Order 29: Shields Down & Hunger Switch (only speed-sort when BOTH sides have a handler!)
-        let ord29_candidates: Vec<usize> = (0..2)
-            .filter(|&s| {
-                self.state.sides[s].active_mon(0).is_some_and(|m| {
-                    !m.fainted && matches!(self.eff_ability_id(m), "shieldsdown" | "hungerswitch")
-                })
-            })
-            .collect();
-        let ord29 = if ord29_candidates.len() == 2 {
-            self.speed_ordered_sides().to_vec()
-        } else {
-            ord29_candidates
-        };
-        for side in ord29 {
+        let mut ord29_buf = [0usize; 2];
+        let mut ord29_len = 0usize;
+        for s in 0..2 {
+            if self.state.sides[s].active_mon(0).is_some_and(|m| {
+                !m.fainted && matches!(eff_ability_str(dex, m), "shieldsdown" | "hungerswitch")
+            }) {
+                ord29_buf[ord29_len] = s;
+                ord29_len += 1;
+            }
+        }
+        if ord29_len == 2 {
+            ord29_buf = self.speed_ordered_sides();
+        }
+        for &side in &ord29_buf[..ord29_len] {
             let Some(mon_id) = self.state.sides[side].active[0] else {
                 continue;
             };
             if self.state.sides[side].pokemon[mon_id as usize].fainted {
                 continue;
             }
-            let ab = self
-                .eff_ability_id(&self.state.sides[side].pokemon[mon_id as usize])
-                .to_string();
+            let ab = eff_ability_str(dex, &self.state.sides[side].pokemon[mon_id as usize]);
             if ab == "shieldsdown" {
                 self.check_shields_down(side);
             } else if ab == "hungerswitch" {
@@ -1377,11 +1374,8 @@ impl BattleEngine {
         // - If `!moved_this_turn` (`cant` prevented move, so `duration` was 1 -> 0): `onEnd` runs
         //   (and `onResidual` is skipped), triggering fatigue confusion iff `trueDuration <= 1` (`locked_move_turns == 1`).
         // - If `moved_this_turn` (`duration` was 2 -> 1): `onResidual` runs and deletes `lockedmove` if `status == Slp`.
-        let locked_sides: Vec<usize> = res_volatiles
-            .iter()
-            .filter_map(|&(_, kind, s)| if kind == 5 { Some(s) } else { None })
-            .collect();
-        for side in locked_sides {
+        for &locked_side in handlers[..len].iter().flatten() {
+            let side = usize::from(locked_side);
             if let Some(mon_id) = self.state.sides[side].active[0] {
                 let trigger_fatigue = {
                     let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -1406,14 +1400,14 @@ impl BattleEngine {
                         let misty_blocked =
                             self.state.field.terrain == Terrain::Misty && self.is_grounded(m);
                         !m.fainted
-                            && self.eff_ability_id(m) != "owntempo"
+                            && self.eff_ability_rule(m) != AbilityRule::OwnTempo
                             && !misty_blocked
                             && m.confusion_turns == 0
                     };
                     if confuse_ok {
                         self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
                             self.rng.random_range(2, 6) as u8;
-                        self.emit_public(PkAIEvent::Volatile {
+                        self.emit_public(|_| PkAIEvent::Volatile {
                             side: pk_side(side),
                             slot: Slot::A,
                             mon_id: pk_mon(mon_id),

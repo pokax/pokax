@@ -33,6 +33,60 @@ pub struct RulesetConfig {
     pub max_turns: u16,
 }
 
+/// Precompiled battle-ready Pokémon template (zero HashMap lookups or stat computation at reset time).
+#[derive(Clone, Copy, Debug)]
+pub struct CompiledMonTemplate {
+    pub species_idx: usize,
+    pub types: [crate::dex::TypeId; 2],
+    pub has_second_type: bool,
+    pub level: u8,
+    /// `None` when gender must be sampled via `rng.random(2)` at battle start (exact Showdown parity).
+    pub fixed_gender: Option<Gender>,
+    pub sp: [u8; 6],
+    pub ivs: [u8; 6],
+    pub nature_id: &'static str,
+    pub nature: NatureData,
+    pub stats: [u16; 6],
+    pub ability_idx: Option<usize>,
+    pub item_idx: Option<usize>,
+    pub moves: [MoveSlot; 4],
+    pub num_moves: u8,
+}
+
+impl CompiledMonTemplate {
+    #[inline]
+    pub fn instantiate(&self, mon_id: u8, rng: &mut Rng) -> PokemonState {
+        let gender = match self.fixed_gender {
+            Some(g) => g,
+            None => {
+                // Exact Showdown sim/pokemon.ts: `this.battle.sample(['M', 'F'])`
+                if rng.random(2) == 0 {
+                    Gender::Male
+                } else {
+                    Gender::Female
+                }
+            }
+        };
+        PokemonState::from_init(PokemonInit {
+            mon_id,
+            species_idx: self.species_idx,
+            types: self.types,
+            has_second_type: self.has_second_type,
+            level: self.level,
+            gender,
+            sp: self.sp,
+            ivs: self.ivs,
+            nature_id: self.nature_id,
+            nature: self.nature,
+            stats: self.stats,
+            ability_idx: self.ability_idx,
+            item_idx: self.item_idx,
+            moves: self.moves,
+            num_moves: self.num_moves,
+        })
+    }
+}
+
 impl RulesetConfig {
     /// Official Pokémon Champions Ranked Singles (6-choose-3, Lv.50, Reg M-D, CTS).
     pub fn champions_singles_reg_md(open_team_sheets: bool) -> Self {
@@ -134,15 +188,12 @@ impl RulesetConfig {
         compute_max_pp(m, self.pp_ruleset)
     }
 
-    /// Build a battle-ready `PokemonState` from a `TeamSet`, applying level cap, stat system,
-    /// PP ruleset, and Showdown-exact gender sampling.
-    pub fn build_pokemon(
+    /// Precompile a `TeamSet` once so `VecEngine` resets never touch HashMaps or recompute stats.
+    pub fn compile_team_set(
         &self,
-        mon_id: u8,
         set: &TeamSet,
         dex: &Dex,
-        rng: &mut Rng,
-    ) -> Result<PokemonState, String> {
+    ) -> Result<CompiledMonTemplate, String> {
         let species_idx = dex.species_idx(&set.species).ok_or_else(|| {
             format!(
                 "unknown species '{}' in format {}",
@@ -165,7 +216,8 @@ impl RulesetConfig {
                 .ok_or_else(|| format!("unknown move '{m_id}' in format {}", dex.format_id))?;
             let max_pp = self.compute_max_pp(&dex.moves[m_idx]);
             moves[num_moves as usize] = MoveSlot {
-                move_idx: m_idx,
+                move_idx: u16::try_from(m_idx)
+                    .map_err(|_| format!("move index out of range for {m_id}"))?,
                 pp: max_pp,
                 max_pp,
                 disabled: false,
@@ -176,26 +228,20 @@ impl RulesetConfig {
             return Err(format!("species '{}' has no moves", set.species));
         }
 
-        let gender = if !set.gender.is_empty() {
-            Gender::parse(&set.gender).unwrap_or(Gender::Genderless)
+        let fixed_gender = if !set.gender.is_empty() {
+            Some(Gender::parse(&set.gender).unwrap_or(Gender::Genderless))
         } else if !sp_data.gender.is_empty() {
-            Gender::parse(&sp_data.gender).unwrap_or(Gender::Genderless)
+            Some(Gender::parse(&sp_data.gender).unwrap_or(Gender::Genderless))
         } else {
-            // Exact Showdown sim/pokemon.ts: `this.battle.sample(['M', 'F'])`
-            if rng.random(2) == 0 {
-                Gender::Male
-            } else {
-                Gender::Female
-            }
+            None
         };
 
-        Ok(PokemonState::from_init(PokemonInit {
-            mon_id,
+        Ok(CompiledMonTemplate {
             species_idx,
             types: sp_data.types,
             has_second_type: sp_data.has_second_type,
             level,
-            gender,
+            fixed_gender,
             sp: set.evs,
             ivs: set.ivs,
             nature_id: canonical_nature_id(&set.nature),
@@ -205,7 +251,19 @@ impl RulesetConfig {
             item_idx: dex.item_idx(&set.item),
             moves,
             num_moves,
-        }))
+        })
+    }
+
+    /// Build a battle-ready `PokemonState` from a `TeamSet`, applying level cap, stat system,
+    /// PP ruleset, and Showdown-exact gender sampling.
+    pub fn build_pokemon(
+        &self,
+        mon_id: u8,
+        set: &TeamSet,
+        dex: &Dex,
+        rng: &mut Rng,
+    ) -> Result<PokemonState, String> {
+        Ok(self.compile_team_set(set, dex)?.instantiate(mon_id, rng))
     }
 
     /// Check Mega Evolution legality for a Pokémon under this ruleset's gimmick policy.

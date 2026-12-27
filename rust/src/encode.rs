@@ -13,12 +13,14 @@
 //! - `event_ids`: newest-first `(64, 4)` `i32` `[event_type, rel_side, mon_slot, move_id]`
 //! - `event_feats`: newest-first `(64, 8)` `f32` `[event_turn/50, turn_age/10, hp_frac, hp_delta, status/6, effectiveness/2, flag_a, flag_b]`
 
-use crate::dex::{Dex, MoveCategory};
+use crate::dex::Dex;
 use crate::engine::BattleEngine;
-use crate::physics::{compute_move_physics, visible_speed_bounds, MOVE_PHYSICS_DIM};
+use crate::physics::{compute_move_physics_with_opp, visible_speed_bounds, MOVE_PHYSICS_DIM};
 use crate::pkai::{BATTLE_ACTION_DIM, PREVIEW_ACTION_DIM};
 use crate::state::{Status, Terrain, Weather};
-use crate::tracker::{TrackedMon, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM};
+use crate::tracker::{
+    TrackedMon, TrackedMove, TrackedSide, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM,
+};
 
 pub const OBS_SCHEMA_VERSION: u32 = 2;
 
@@ -66,16 +68,19 @@ pub struct FlatObsMut<'a> {
     pub battle_mask: &'a mut [u8],
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn encode_mon(
+fn encode_mon_into(
     mon: &TrackedMon,
     dex: &Dex,
     current_turn: u16,
     tailwind: bool,
     weather: Weather,
     terrain: Terrain,
-) -> ([f32; MON_FEAT_DIM], [i32; MON_ID_DIM]) {
-    let mut f = [0.0f32; MON_FEAT_DIM];
+    f: &mut [f32],
+    ids: &mut [i32],
+) {
+    f.fill(0.0);
     let sp_id = mon
         .species_idx
         .map(|i| dex.species[i].idx as i32)
@@ -96,6 +101,10 @@ fn encode_mon(
     } else {
         0
     };
+    ids[0] = sp_id;
+    ids[1] = ab_id;
+    ids[2] = it_id;
+    ids[3] = last_mv_id;
 
     f[0] = if mon.species_idx.is_some() { 1.0 } else { 0.0 }; // slot valid
     f[1] = if mon.is_active { 1.0 } else { 0.0 };
@@ -161,12 +170,10 @@ fn encode_mon(
         f[50] = (mon.active_move_actions as f32 / 4.0).min(1.0);
         f[51] = (mon.consecutive_same_move as f32 / 4.0).min(1.0);
     }
-
-    (f, [sp_id, ab_id, it_id, last_mv_id])
 }
 
 #[inline]
-fn encode_global(tracker: &Tracker) -> [f32; GLOBAL_DIM] {
+fn encode_global_with_opp(tracker: &Tracker, opp_side: &TrackedSide) -> [f32; GLOBAL_DIM] {
     let mut global = [0.0f32; GLOBAL_DIM];
     global[0] = (tracker.turn as f32 / 50.0).min(4.0);
     global[1 + (tracker.phase as usize).min(3)] = 1.0; // phase one-hot [1..=4]
@@ -194,7 +201,7 @@ fn encode_global(tracker: &Tracker) -> [f32; GLOBAL_DIM] {
     global[18] = tracker.trick_room as f32 / 5.0;
     global[19] = tracker.gravity as f32 / 5.0;
 
-    for (s, sd) in tracker.sides.iter().enumerate() {
+    for (s, sd) in [&tracker.sides[0], opp_side].into_iter().enumerate() {
         let base = 20 + s * 12;
         global[base] = if sd.mega_used { 1.0 } else { 0.0 };
         global[base + 1] = if sd.stealth_rock { 1.0 } else { 0.0 };
@@ -213,91 +220,135 @@ fn encode_global(tracker: &Tracker) -> [f32; GLOBAL_DIM] {
 }
 
 #[inline]
-fn encode_move_slot(tm: &crate::tracker::TrackedMove, dex: &Dex) -> ([f32; MOVE_FEAT_DIM], i32) {
+fn encode_move_slot_into(tm: &TrackedMove, dex: &Dex, dst: &mut [f32]) -> i32 {
     let Some(midx) = tm.move_idx else {
-        return ([0.0f32; MOVE_FEAT_DIM], 0);
+        dst.fill(0.0);
+        return 0;
     };
     let md = &dex.moves[midx];
-    let mut mv_f = [0.0f32; MOVE_FEAT_DIM];
-    mv_f[0] = 1.0; // known
-    mv_f[1] = if tm.max_pp > 0 {
+    dst.copy_from_slice(&md.encoded_feat);
+    dst[1] = if tm.max_pp > 0 {
         tm.pp as f32 / tm.max_pp as f32
     } else {
         0.0
     };
-    mv_f[2] = (md.base_power as f32 / 150.0).min(2.0);
-    mv_f[3] = if md.accuracy == 0 {
-        1.0
-    } else {
-        md.accuracy as f32 / 100.0
-    };
-    mv_f[4] = md.priority as f32 / 5.0;
-    mv_f[5] = if md.category == MoveCategory::Physical {
-        1.0
-    } else {
-        0.0
-    };
-    mv_f[6] = if md.category == MoveCategory::Special {
-        1.0
-    } else {
-        0.0
-    };
-    mv_f[7] = if md.category == MoveCategory::Status {
-        1.0
-    } else {
-        0.0
-    };
-    mv_f[8] = md.move_type as u8 as f32 / 18.0;
-    mv_f[9] = if md.self_switch { 1.0 } else { 0.0 };
-    mv_f[10] = if md.contact { 1.0 } else { 0.0 };
-    mv_f[11] = if md.protectable { 1.0 } else { 0.0 };
-    (mv_f, md.idx as i32)
+    md.idx as i32
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn encode_side_into(
+    side: &TrackedSide,
+    side_idx: usize,
+    dex: &Dex,
+    turn: u16,
+    weather: Weather,
+    terrain: Terrain,
+    mon_entities: &mut [f32],
+    mon_ids: &mut [i32],
+    move_entities: &mut [f32],
+    move_ids: &mut [i32],
+) {
+    let tw = side.tailwind > 0;
+    for (m, mon) in side.mons.iter().enumerate() {
+        let mon_slot = side_idx * 6 + m;
+        let ent_base = mon_slot * MON_FEAT_DIM;
+        let id_base = mon_slot * MON_ID_DIM;
+        encode_mon_into(
+            mon,
+            dex,
+            turn,
+            tw,
+            weather,
+            terrain,
+            &mut mon_entities[ent_base..ent_base + MON_FEAT_DIM],
+            &mut mon_ids[id_base..id_base + MON_ID_DIM],
+        );
+
+        for (k, tm) in mon.moves.iter().enumerate() {
+            let m_slot = mon_slot * 4 + k;
+            let mv_base = m_slot * MOVE_FEAT_DIM;
+            move_ids[m_slot] = encode_move_slot_into(
+                tm,
+                dex,
+                &mut move_entities[mv_base..mv_base + MOVE_FEAT_DIM],
+            );
+        }
+    }
+}
+
+#[inline]
+fn encode_events_into(tracker: &Tracker, event_ids: &mut [i32], event_feats: &mut [f32]) {
+    let n = tracker.event_len.min(EVENT_HISTORY_LEN);
+    let head = tracker.event_head;
+    let cur_turn = tracker.turn;
+    for k in 0..n {
+        let slot = (head + k) & (EVENT_HISTORY_LEN - 1);
+        let ids = tracker.event_ids[slot];
+        let mut feats = tracker.event_feats[slot];
+        feats[1] = if ids[0] > 0 {
+            (cur_turn.saturating_sub(tracker.event_turns[slot]) as f32 / 10.0).min(1.0)
+        } else {
+            0.0
+        };
+        let id_base = k * EVENT_ID_DIM;
+        event_ids[id_base..id_base + EVENT_ID_DIM].copy_from_slice(&ids);
+        let ft_base = k * EVENT_FEAT_DIM;
+        event_feats[ft_base..ft_base + EVENT_FEAT_DIM].copy_from_slice(&feats);
+    }
+    if n < EVENT_HISTORY_LEN {
+        event_ids[n * EVENT_ID_DIM..].fill(0);
+        event_feats[n * EVENT_FEAT_DIM..].fill(0.0);
+    }
 }
 
 /// Write a tracker's encoded observation directly into flat output slices (zero intermediate copies).
 pub fn encode_tracker_into(tracker: &Tracker, dex: &Dex, out: FlatObsMut<'_>) -> bool {
-    out.global.copy_from_slice(&encode_global(tracker));
+    encode_tracker_with_opp_into(tracker, None, dex, out)
+}
 
-    for (s, side) in tracker.sides.iter().enumerate() {
-        let tw = side.tailwind > 0;
-        for (m, mon) in side.mons.iter().enumerate() {
-            let mon_slot = s * 6 + m;
-            let (mf, ids) =
-                encode_mon(mon, dex, tracker.turn, tw, tracker.weather, tracker.terrain);
-            let ent_base = mon_slot * MON_FEAT_DIM;
-            out.pokemon_entities[ent_base..ent_base + MON_FEAT_DIM].copy_from_slice(&mf);
-            let id_base = mon_slot * MON_ID_DIM;
-            out.pokemon_ids[id_base..id_base + MON_ID_DIM].copy_from_slice(&ids);
+fn encode_tracker_with_opp_into(
+    tracker: &Tracker,
+    opp_override: Option<&TrackedSide>,
+    dex: &Dex,
+    out: FlatObsMut<'_>,
+) -> bool {
+    let opp_side = opp_override.unwrap_or(&tracker.sides[1]);
+    out.global
+        .copy_from_slice(&encode_global_with_opp(tracker, opp_side));
 
-            for (k, tm) in mon.moves.iter().enumerate() {
-                let (mv_f, mv_id) = encode_move_slot(tm, dex);
-                let m_slot = mon_slot * 4 + k;
-                let mv_base = m_slot * MOVE_FEAT_DIM;
-                out.move_entities[mv_base..mv_base + MOVE_FEAT_DIM].copy_from_slice(&mv_f);
-                out.move_ids[m_slot] = mv_id;
-            }
-        }
-    }
+    encode_side_into(
+        &tracker.sides[0],
+        0,
+        dex,
+        tracker.turn,
+        tracker.weather,
+        tracker.terrain,
+        out.pokemon_entities,
+        out.pokemon_ids,
+        out.move_entities,
+        out.move_ids,
+    );
+    encode_side_into(
+        opp_side,
+        1,
+        dex,
+        tracker.turn,
+        tracker.weather,
+        tracker.terrain,
+        out.pokemon_entities,
+        out.pokemon_ids,
+        out.move_entities,
+        out.move_ids,
+    );
 
-    let phys = compute_move_physics(tracker, dex);
+    let phys = compute_move_physics_with_opp(tracker, opp_side, dex);
     for (k, p) in phys.iter().enumerate() {
         let base = k * MOVE_PHYSICS_DIM;
         out.move_physics[base..base + MOVE_PHYSICS_DIM].copy_from_slice(p);
     }
 
-    for k in 0..EVENT_HISTORY_LEN {
-        let ids = tracker.event_ids[k];
-        let mut feats = tracker.event_feats[k];
-        feats[1] = if ids[0] > 0 {
-            (tracker.turn.saturating_sub(tracker.event_turns[k]) as f32 / 10.0).min(1.0)
-        } else {
-            0.0
-        };
-        let id_base = k * EVENT_ID_DIM;
-        out.event_ids[id_base..id_base + EVENT_ID_DIM].copy_from_slice(&ids);
-        let ft_base = k * EVENT_FEAT_DIM;
-        out.event_feats[ft_base..ft_base + EVENT_FEAT_DIM].copy_from_slice(&feats);
-    }
+    encode_events_into(tracker, out.event_ids, out.event_feats);
 
     for (dst, &v) in out.preview_mask.iter_mut().zip(tracker.preview_mask.iter()) {
         *dst = u8::from(v);
@@ -310,36 +361,58 @@ pub fn encode_tracker_into(tracker: &Tracker, dex: &Dex, out: FlatObsMut<'_>) ->
 
 /// Encode from a player's `Tracker` (strictly visible information only).
 pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
-    let global = encode_global(tracker);
+    encode_tracker_with_opp(tracker, None, dex)
+}
+
+fn encode_tracker_with_opp(
+    tracker: &Tracker,
+    opp_override: Option<&TrackedSide>,
+    dex: &Dex,
+) -> EncodedObs {
+    let opp_side = opp_override.unwrap_or(&tracker.sides[1]);
+    let global = encode_global_with_opp(tracker, opp_side);
     let mut pokemon_entities = [[[0.0f32; MON_FEAT_DIM]; 6]; 2];
     let mut pokemon_ids = [[[0i32; MON_ID_DIM]; 6]; 2];
     let mut move_entities = [[[[0.0f32; MOVE_FEAT_DIM]; 4]; 6]; 2];
     let mut move_ids = [[[0i32; 4]; 6]; 2];
 
-    for (s, side) in tracker.sides.iter().enumerate() {
+    for (s, side) in [&tracker.sides[0], opp_side].into_iter().enumerate() {
         let tw = side.tailwind > 0;
         for (m, mon) in side.mons.iter().enumerate() {
-            let (mf, ids) =
-                encode_mon(mon, dex, tracker.turn, tw, tracker.weather, tracker.terrain);
-            pokemon_entities[s][m] = mf;
-            pokemon_ids[s][m] = ids;
+            encode_mon_into(
+                mon,
+                dex,
+                tracker.turn,
+                tw,
+                tracker.weather,
+                tracker.terrain,
+                &mut pokemon_entities[s][m],
+                &mut pokemon_ids[s][m],
+            );
 
             for (k, tm) in mon.moves.iter().enumerate() {
-                let (mv_f, mv_id) = encode_move_slot(tm, dex);
-                move_entities[s][m][k] = mv_f;
-                move_ids[s][m][k] = mv_id;
+                move_ids[s][m][k] = encode_move_slot_into(tm, dex, &mut move_entities[s][m][k]);
             }
         }
     }
 
-    let move_physics = compute_move_physics(tracker, dex);
-    let mut event_feats = tracker.event_feats;
-    for (k, feat) in event_feats.iter_mut().enumerate() {
-        feat[1] = if tracker.event_ids[k][0] > 0 {
-            (tracker.turn.saturating_sub(tracker.event_turns[k]) as f32 / 10.0).min(1.0)
+    let move_physics = compute_move_physics_with_opp(tracker, opp_side, dex);
+    let mut event_ids = [[0i32; EVENT_ID_DIM]; EVENT_HISTORY_LEN];
+    let mut event_feats = [[0.0f32; EVENT_FEAT_DIM]; EVENT_HISTORY_LEN];
+    let n = tracker.event_len.min(EVENT_HISTORY_LEN);
+    let head = tracker.event_head;
+    let cur_turn = tracker.turn;
+    for k in 0..n {
+        let slot = (head + k) & (EVENT_HISTORY_LEN - 1);
+        let ids = tracker.event_ids[slot];
+        let mut feat = tracker.event_feats[slot];
+        feat[1] = if ids[0] > 0 {
+            (cur_turn.saturating_sub(tracker.event_turns[slot]) as f32 / 10.0).min(1.0)
         } else {
             0.0
         };
+        event_ids[k] = ids;
+        event_feats[k] = feat;
     }
 
     EncodedObs {
@@ -349,7 +422,7 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
         move_entities,
         move_ids,
         move_physics,
-        event_ids: tracker.event_ids,
+        event_ids,
         event_feats,
         preview_mask: tracker.preview_mask,
         battle_mask: tracker.battle_mask,
@@ -358,27 +431,29 @@ pub fn encode_tracker(tracker: &Tracker, dex: &Dex) -> EncodedObs {
     }
 }
 
-fn build_privileged_tracker(engine: &BattleEngine, side: usize) -> Tracker {
-    let mut priv_tracker = engine.trackers[side].clone();
+/// Build the privileged opponent `TrackedSide` strictly on the stack (zero heap allocation,
+/// avoiding cloning the full `Tracker` including `slot_requests` and event ring buffers).
+fn build_privileged_opp_side(engine: &BattleEngine, side: usize) -> TrackedSide {
+    let mut opp_tracked = engine.trackers[side].sides[1];
     let opp = 1 - side;
     let opp_side = &engine.state.sides[opp];
-    priv_tracker.sides[1].mega_used = opp_side.mega_used;
-    priv_tracker.sides[1].stealth_rock = opp_side.stealth_rock;
-    priv_tracker.sides[1].spikes = opp_side.spikes;
-    priv_tracker.sides[1].toxic_spikes = opp_side.toxic_spikes;
-    priv_tracker.sides[1].sticky_web = opp_side.sticky_web;
-    priv_tracker.sides[1].reflect = opp_side.reflect;
-    priv_tracker.sides[1].light_screen = opp_side.light_screen;
-    priv_tracker.sides[1].aurora_veil = opp_side.aurora_veil;
-    priv_tracker.sides[1].tailwind = opp_side.tailwind;
-    priv_tracker.sides[1].safeguard = opp_side.safeguard;
-    priv_tracker.sides[1].wish_turns = opp_side.wish_turns;
-    priv_tracker.sides[1].healing_wish = opp_side.healing_wish;
-    priv_tracker.sides[1].active_mon_id = opp_side.active[0];
-    priv_tracker.sides[1].active_mon_ids[0] = opp_side.active[0];
+    opp_tracked.mega_used = opp_side.mega_used;
+    opp_tracked.stealth_rock = opp_side.stealth_rock;
+    opp_tracked.spikes = opp_side.spikes;
+    opp_tracked.toxic_spikes = opp_side.toxic_spikes;
+    opp_tracked.sticky_web = opp_side.sticky_web;
+    opp_tracked.reflect = opp_side.reflect;
+    opp_tracked.light_screen = opp_side.light_screen;
+    opp_tracked.aurora_veil = opp_side.aurora_veil;
+    opp_tracked.tailwind = opp_side.tailwind;
+    opp_tracked.safeguard = opp_side.safeguard;
+    opp_tracked.wish_turns = opp_side.wish_turns;
+    opp_tracked.healing_wish = opp_side.healing_wish;
+    opp_tracked.active_mon_id = opp_side.active[0];
+    opp_tracked.active_mon_ids[0] = opp_side.active[0];
 
     for (i, p) in opp_side.pokemon.iter().take(6).enumerate() {
-        let tm = &mut priv_tracker.sides[1].mons[i];
+        let tm = &mut opp_tracked.mons[i];
         tm.species_idx = Some(p.species_idx);
         tm.hp_num = p.hp;
         tm.hp_den = p.max_hp;
@@ -416,24 +491,94 @@ fn build_privileged_tracker(engine: &BattleEngine, side: usize) -> Tracker {
         tm.types_override = Some(p.types);
         tm.types_override_has_second = p.has_second_type;
         for (k, ms) in p.moves_slice().iter().enumerate() {
-            tm.moves[k].move_idx = Some(ms.move_idx);
+            tm.moves[k].move_idx = Some(ms.index());
             tm.moves[k].pp = ms.pp;
             tm.moves[k].max_pp = ms.max_pp;
             tm.moves[k].revealed = true;
         }
     }
-    priv_tracker
+    opp_tracked
 }
 
 /// Write privileged omniscient observation directly into flat output slices.
 pub fn encode_privileged_into(engine: &BattleEngine, side: usize, out: FlatObsMut<'_>) -> bool {
-    let priv_tracker = build_privileged_tracker(engine, side);
-    encode_tracker_into(&priv_tracker, &engine.dex, out)
+    let opp_side = build_privileged_opp_side(engine, side);
+    encode_tracker_with_opp_into(&engine.trackers[side], Some(&opp_side), &engine.dex, out)
+}
+
+/// Encode BOTH CTS and privileged observations for viewer `side` in one pass, reusing all
+/// CTS-identical tensors (`sides[0]`, event history, and action masks) via `copy_from_slice`.
+pub fn encode_cts_and_priv_into(
+    engine: &BattleEngine,
+    side: usize,
+    cts_out: FlatObsMut<'_>,
+    priv_out: FlatObsMut<'_>,
+) -> bool {
+    let tracker = &engine.trackers[side];
+    let dex = &engine.dex;
+
+    let needs = encode_tracker_with_opp_into(
+        tracker,
+        None,
+        dex,
+        FlatObsMut {
+            global: cts_out.global,
+            pokemon_entities: cts_out.pokemon_entities,
+            pokemon_ids: cts_out.pokemon_ids,
+            move_entities: cts_out.move_entities,
+            move_ids: cts_out.move_ids,
+            move_physics: cts_out.move_physics,
+            event_ids: cts_out.event_ids,
+            event_feats: cts_out.event_feats,
+            preview_mask: cts_out.preview_mask,
+            battle_mask: cts_out.battle_mask,
+        },
+    );
+
+    // Copy CTS-identical regions directly into `priv_out`
+    let mon_e_half = 6 * MON_FEAT_DIM;
+    let mon_i_half = 6 * MON_ID_DIM;
+    let mov_e_half = 6 * 4 * MOVE_FEAT_DIM;
+    let mov_i_half = 6 * 4;
+    priv_out.pokemon_entities[..mon_e_half]
+        .copy_from_slice(&cts_out.pokemon_entities[..mon_e_half]);
+    priv_out.pokemon_ids[..mon_i_half].copy_from_slice(&cts_out.pokemon_ids[..mon_i_half]);
+    priv_out.move_entities[..mov_e_half].copy_from_slice(&cts_out.move_entities[..mov_e_half]);
+    priv_out.move_ids[..mov_i_half].copy_from_slice(&cts_out.move_ids[..mov_i_half]);
+    priv_out.event_ids.copy_from_slice(cts_out.event_ids);
+    priv_out.event_feats.copy_from_slice(cts_out.event_feats);
+    priv_out.preview_mask.copy_from_slice(cts_out.preview_mask);
+    priv_out.battle_mask.copy_from_slice(cts_out.battle_mask);
+
+    // Encode only privileged opponent-dependent fields (`global`, `sides[1]`, `move_physics`)
+    let opp_side = build_privileged_opp_side(engine, side);
+    priv_out
+        .global
+        .copy_from_slice(&encode_global_with_opp(tracker, &opp_side));
+    encode_side_into(
+        &opp_side,
+        1,
+        dex,
+        tracker.turn,
+        tracker.weather,
+        tracker.terrain,
+        priv_out.pokemon_entities,
+        priv_out.pokemon_ids,
+        priv_out.move_entities,
+        priv_out.move_ids,
+    );
+    let phys = compute_move_physics_with_opp(tracker, &opp_side, dex);
+    for (k, p) in phys.iter().enumerate() {
+        let base = k * MOVE_PHYSICS_DIM;
+        priv_out.move_physics[base..base + MOVE_PHYSICS_DIM].copy_from_slice(p);
+    }
+
+    needs
 }
 
 /// Encode privileged omniscient state from viewer `side`'s perspective (for centralized critics
 /// and CTS BeliefNet supervision — NEVER pass to a policy facing real opponents).
 pub fn encode_privileged(engine: &BattleEngine, side: usize) -> EncodedObs {
-    let priv_tracker = build_privileged_tracker(engine, side);
-    encode_tracker(&priv_tracker, &engine.dex)
+    let opp_side = build_privileged_opp_side(engine, side);
+    encode_tracker_with_opp(&engine.trackers[side], Some(&opp_side), &engine.dex)
 }

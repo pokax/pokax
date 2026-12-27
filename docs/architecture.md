@@ -23,6 +23,17 @@
 
 ---
 
+### Battle execution and complete-game rollouts
+
+- `Dex::from_json` compiles canonical IDs into the dispatch enums in `rust/src/dispatch.rs` and builds tables for move restrictions and Mega Stone candidates. Enum discriminants stay internal. Event payloads use canonical strings and observation tensors retain the dex indices. Treat the loaded dex as immutable. Reload it after changing rule data so the tables stay synchronized.
+- `ActiveMove` borrows the immutable move data and holds the fields a battle can override. When adding an override, route all consumers through that field, including damage and secondary effects. A delayed Future Sight hit can still supply a separate attacker snapshot.
+- `BattleEngine::legal_battle_bits` uses one bit per singles action in codec order. Both the array API and the random policy use this representation. Uniform selection consumes one policy draw per side even for a forced no-op. Preview still uses the 120-entry mask.
+- `VecEngine::simulate_random` shares the compiled team pool and gives each Rayon task its own reusable battle engine. Game IDs determine independent battle and team sampling streams. After the two team draws, the team stream supplies policy draws. Workers only merge counts at the end of their chunks.
+- `BattleEngine` is the two-tracker specialization of `BattleCore`. `OutcomeEngine` has zero tracker slots. Public events are built lazily so event closures must never advance RNG, update state or consume an item. Keep those mutations outside the closure.
+- A `MoveSlot` stores a checked `u16` dex index. Use `slot.index()` for indexing. A singles side holds the Transform backup for its active Pokémon. Switch-out, fainting and reset clear the backup. Multiple simultaneous transformed Pokémon would require one backup per active slot.
+- Residual dispatch groups the existing per-side handler bits into passes. The original bits still control shared speed ties. Earlier passes can cure status, so dispatched handlers recheck their conditions. Even skipped late passes must run Emergency Exit.
+- `OutcomeOnly` skips event delivery and tracker updates. Use `Headless` for policies that need private observations and `Full` for replay logs. The [throughput benchmark](../README.md#complete-battle-throughput) measures random play through termination.
+
 ## 2. Dedicated Team Preview Neural Network: Technical Assessment & Design
 
 **Can 6-choose-3 Team Preview use a separate specialized neural network?**

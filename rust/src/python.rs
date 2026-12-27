@@ -491,7 +491,7 @@ impl PyBattleEngine {
                                 "spd": p.boosts[3], "spe": p.boosts[4], "accuracy": p.boosts[5], "evasion": p.boosts[6],
                             },
                             "moves": p.moves_slice().iter().map(|m| serde_json::json!({
-                                "id": self.inner.dex.moves[m.move_idx].id,
+                                "id": self.inner.dex.moves[m.index()].id,
                                 "pp": m.pp,
                                 "maxpp": m.max_pp,
                             })).collect::<Vec<_>>(),
@@ -748,6 +748,199 @@ struct RawBatchObsPtrs {
     terminated: RawTypedPtr<u8>,
 }
 
+fn extract_batch_obs_pinned(
+    out: &Bound<'_, PyDict>,
+    b: usize,
+    label: &str,
+) -> PyResult<[PinnedOutBuf; 14]> {
+    let p_global = extract_writable_out_buf(out, "global", ExpectedDtype::F32, b * 2 * GLOBAL_DIM)?;
+    let p_mon_e = extract_writable_out_buf(
+        out,
+        "pokemon_entities",
+        ExpectedDtype::F32,
+        b * 2 * MON_ENTITIES_FLAT,
+    )?;
+    let p_mon_i =
+        extract_writable_out_buf(out, "pokemon_ids", ExpectedDtype::I32, b * 2 * MON_IDS_FLAT)?;
+    let p_mov_e = extract_writable_out_buf(
+        out,
+        "move_entities",
+        ExpectedDtype::F32,
+        b * 2 * MOVE_ENTITIES_FLAT,
+    )?;
+    let p_mov_i =
+        extract_writable_out_buf(out, "move_ids", ExpectedDtype::I32, b * 2 * MOVE_IDS_FLAT)?;
+    let p_phys = extract_writable_out_buf(
+        out,
+        "move_physics",
+        ExpectedDtype::F32,
+        b * 2 * MOVE_PHYSICS_FLAT,
+    )?;
+    let p_ev_ids =
+        extract_writable_out_buf(out, "event_ids", ExpectedDtype::I32, b * 2 * EVENT_IDS_FLAT)?;
+    let p_ev_feats = extract_writable_out_buf(
+        out,
+        "event_feats",
+        ExpectedDtype::F32,
+        b * 2 * EVENT_FEATS_FLAT,
+    )?;
+    let p_pmask = extract_writable_out_buf(
+        out,
+        "preview_mask",
+        ExpectedDtype::U8OrBool,
+        b * 2 * PREVIEW_ACTION_DIM,
+    )?;
+    let p_bmask = extract_writable_out_buf(
+        out,
+        "battle_mask",
+        ExpectedDtype::U8OrBool,
+        b * 2 * BATTLE_ACTION_DIM,
+    )?;
+    let p_phase = extract_writable_out_buf(out, "phase", ExpectedDtype::I32, b)?;
+    let p_needs = extract_writable_out_buf(out, "needs_action", ExpectedDtype::U8OrBool, b * 2)?;
+    let p_rew = extract_writable_out_buf(out, "rewards", ExpectedDtype::F32, b * 2)?;
+    let p_term = extract_writable_out_buf(out, "terminated", ExpectedDtype::U8OrBool, b)?;
+    let _ = label;
+    Ok([
+        p_global, p_mon_e, p_mon_i, p_mov_e, p_mov_i, p_phys, p_ev_ids, p_ev_feats, p_pmask,
+        p_bmask, p_phase, p_needs, p_rew, p_term,
+    ])
+}
+
+fn check_disjoint_pinned(pinned: &[PinnedOutBuf], label: &str) -> bool {
+    for i in 0..pinned.len() {
+        if pinned[i].byte_len == 0 {
+            continue;
+        }
+        let s_i = pinned[i].ptr as usize;
+        let e_i = s_i.saturating_add(pinned[i].byte_len);
+        for pj in &pinned[(i + 1)..] {
+            if pj.byte_len == 0 {
+                continue;
+            }
+            let s_j = pj.ptr as usize;
+            let e_j = s_j.saturating_add(pj.byte_len);
+            if s_i.max(s_j) < e_i.min(e_j) {
+                let _ = label;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn check_disjoint_pair(a: &[PinnedOutBuf; 14], b: &[PinnedOutBuf; 14]) -> bool {
+    let mut ranges: [(usize, usize); 28] = [(0, 0); 28];
+    for (i, p) in a.iter().chain(b.iter()).enumerate() {
+        let s = if p.byte_len == 0 { 0 } else { p.ptr as usize };
+        ranges[i] = (s, s.saturating_add(p.byte_len));
+    }
+    for i in 0..28 {
+        if ranges[i].0 == ranges[i].1 {
+            continue;
+        }
+        for rj in &ranges[(i + 1)..] {
+            if rj.0 == rj.1 {
+                continue;
+            }
+            if ranges[i].0.max(rj.0) < ranges[i].1.min(rj.1) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl RawBatchObsPtrs {
+    fn from_pinned(pinned: &[PinnedOutBuf; 14]) -> Self {
+        Self {
+            global: RawTypedPtr::from_pinned(&pinned[0]),
+            pokemon_entities: RawTypedPtr::from_pinned(&pinned[1]),
+            pokemon_ids: RawTypedPtr::from_pinned(&pinned[2]),
+            move_entities: RawTypedPtr::from_pinned(&pinned[3]),
+            move_ids: RawTypedPtr::from_pinned(&pinned[4]),
+            move_physics: RawTypedPtr::from_pinned(&pinned[5]),
+            event_ids: RawTypedPtr::from_pinned(&pinned[6]),
+            event_feats: RawTypedPtr::from_pinned(&pinned[7]),
+            preview_mask: RawTypedPtr::from_pinned(&pinned[8]),
+            battle_mask: RawTypedPtr::from_pinned(&pinned[9]),
+            phase: RawTypedPtr::from_pinned(&pinned[10]),
+            needs_action: RawTypedPtr::from_pinned(&pinned[11]),
+            rewards: RawTypedPtr::from_pinned(&pinned[12]),
+            terminated: RawTypedPtr::from_pinned(&pinned[13]),
+        }
+    }
+
+    unsafe fn into_slices<'a>(self) -> BatchObsSlicesMut<'a> {
+        // SAFETY: Caller guarantees exclusive non-overlapping ownership, alignment, and live backing buffers.
+        unsafe {
+            BatchObsSlicesMut {
+                global: self.global.into_mut_slice(),
+                pokemon_entities: self.pokemon_entities.into_mut_slice(),
+                pokemon_ids: self.pokemon_ids.into_mut_slice(),
+                move_entities: self.move_entities.into_mut_slice(),
+                move_ids: self.move_ids.into_mut_slice(),
+                move_physics: self.move_physics.into_mut_slice(),
+                event_ids: self.event_ids.into_mut_slice(),
+                event_feats: self.event_feats.into_mut_slice(),
+                preview_mask: self.preview_mask.into_mut_slice(),
+                battle_mask: self.battle_mask.into_mut_slice(),
+                phase: self.phase.into_mut_slice(),
+                needs_action: self.needs_action.into_mut_slice(),
+                rewards: self.rewards.into_mut_slice(),
+                terminated: self.terminated.into_mut_slice(),
+            }
+        }
+    }
+}
+
+fn fill_action_scratch(
+    py: Python<'_>,
+    actions: &Bound<'_, PyAny>,
+    n: usize,
+    scratch: &mut Vec<[usize; 2]>,
+    label: &str,
+) -> PyResult<()> {
+    let buf = PyUntypedBuffer::get(actions)?;
+    if !buf.is_c_contiguous() {
+        buf.release(py);
+        return Err(PyValueError::new_err(format!(
+            "{label}: actions buffer must be C-contiguous"
+        )));
+    }
+    if let Err(e) = validate_buffer_dtype(&buf, "actions", ExpectedDtype::I64) {
+        buf.release(py);
+        return Err(e);
+    }
+    if buf.item_count() != n * 2 {
+        let got = buf.item_count();
+        buf.release(py);
+        return Err(PyValueError::new_err(format!(
+            "{label}: expected {} int64 elements for ({}, 2) actions, got {}",
+            n * 2,
+            n,
+            got
+        )));
+    }
+    scratch.resize(n, [0, 0]);
+    if n > 0 {
+        // SAFETY: Validated non-null, 8-byte aligned, C-contiguous `i64` buffer of length `n * 2`.
+        let slice = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<i64>(), n * 2) };
+        for (slot, pair) in scratch.iter_mut().zip(slice.chunks_exact(2)) {
+            let (a0, a1) = (pair[0], pair[1]);
+            if a0 < 0 || a1 < 0 {
+                buf.release(py);
+                return Err(PyValueError::new_err(format!(
+                    "negative action index ({a0}, {a1})"
+                )));
+            }
+            *slot = [a0 as usize, a1 as usize];
+        }
+    }
+    buf.release(py);
+    Ok(())
+}
+
 #[pyclass(name = "VecEngine", module = "pokax._core")]
 pub struct PyVecEngine {
     inner: VecEngine,
@@ -792,47 +985,39 @@ impl PyVecEngine {
         self.inner.engines.len()
     }
 
+    #[pyo3(signature = (games, seed=0, first_game_id=0))]
+    fn simulate_random(
+        &self,
+        py: Python<'_>,
+        games: u64,
+        seed: u64,
+        first_game_id: u64,
+    ) -> PyResult<Py<PyDict>> {
+        let stats = py
+            .detach(|| {
+                self.inner.simulate_random(
+                    games,
+                    seed,
+                    first_game_id,
+                    crate::engine::EmitMode::OutcomeOnly,
+                )
+            })
+            .map_err(PyValueError::new_err)?;
+        let out = PyDict::new(py);
+        out.set_item("games", games)?;
+        out.set_item("p1_wins", stats.p1_wins)?;
+        out.set_item("p2_wins", stats.p2_wins)?;
+        out.set_item("draws", stats.draws)?;
+        out.set_item("turns", stats.turns)?;
+        out.set_item("steps", stats.steps)?;
+        Ok(out.unbind())
+    }
+
     /// Zero-copy step: reads any C-contiguous native-endian `int64` buffer of `B * 2` elements
     /// (e.g. a NumPy `(B, 2)` int64 array) directly via the Python buffer protocol.
     fn step_array(&mut self, py: Python<'_>, actions: &Bound<'_, PyAny>) -> PyResult<()> {
         let n = self.inner.engines.len();
-        let buf = PyUntypedBuffer::get(actions)?;
-        if !buf.is_c_contiguous() {
-            buf.release(py);
-            return Err(PyValueError::new_err(
-                "step_array: actions buffer must be C-contiguous",
-            ));
-        }
-        if let Err(e) = validate_buffer_dtype(&buf, "actions", ExpectedDtype::I64) {
-            buf.release(py);
-            return Err(e);
-        }
-        if buf.item_count() != n * 2 {
-            let got = buf.item_count();
-            buf.release(py);
-            return Err(PyValueError::new_err(format!(
-                "step_array: expected {} int64 elements for ({}, 2) actions, got {}",
-                n * 2,
-                n,
-                got
-            )));
-        }
-        self.action_scratch.resize(n, [0, 0]);
-        if n > 0 {
-            // SAFETY: Validated non-null, 8-byte aligned, C-contiguous `i64` buffer of length `n * 2`.
-            let slice = unsafe { std::slice::from_raw_parts(buf.buf_ptr().cast::<i64>(), n * 2) };
-            for (slot, pair) in self.action_scratch.iter_mut().zip(slice.chunks_exact(2)) {
-                let (a0, a1) = (pair[0], pair[1]);
-                if a0 < 0 || a1 < 0 {
-                    buf.release(py);
-                    return Err(PyValueError::new_err(format!(
-                        "negative action index ({a0}, {a1})"
-                    )));
-                }
-                *slot = [a0 as usize, a1 as usize];
-            }
-        }
-        buf.release(py);
+        fill_action_scratch(py, actions, n, &mut self.action_scratch, "step_array")?;
         let inner = &mut self.inner;
         let actions_ref = &self.action_scratch;
         let last_rewards = &mut self.last_rewards;
@@ -851,126 +1036,22 @@ impl PyVecEngine {
         privileged: bool,
     ) -> PyResult<()> {
         let b = self.inner.engines.len();
-        let p_global =
-            extract_writable_out_buf(out, "global", ExpectedDtype::F32, b * 2 * GLOBAL_DIM)?;
-        let p_mon_e = extract_writable_out_buf(
-            out,
-            "pokemon_entities",
-            ExpectedDtype::F32,
-            b * 2 * MON_ENTITIES_FLAT,
-        )?;
-        let p_mon_i =
-            extract_writable_out_buf(out, "pokemon_ids", ExpectedDtype::I32, b * 2 * MON_IDS_FLAT)?;
-        let p_mov_e = extract_writable_out_buf(
-            out,
-            "move_entities",
-            ExpectedDtype::F32,
-            b * 2 * MOVE_ENTITIES_FLAT,
-        )?;
-        let p_mov_i =
-            extract_writable_out_buf(out, "move_ids", ExpectedDtype::I32, b * 2 * MOVE_IDS_FLAT)?;
-        let p_phys = extract_writable_out_buf(
-            out,
-            "move_physics",
-            ExpectedDtype::F32,
-            b * 2 * MOVE_PHYSICS_FLAT,
-        )?;
-        let p_ev_ids =
-            extract_writable_out_buf(out, "event_ids", ExpectedDtype::I32, b * 2 * EVENT_IDS_FLAT)?;
-        let p_ev_feats = extract_writable_out_buf(
-            out,
-            "event_feats",
-            ExpectedDtype::F32,
-            b * 2 * EVENT_FEATS_FLAT,
-        )?;
-        let p_pmask = extract_writable_out_buf(
-            out,
-            "preview_mask",
-            ExpectedDtype::U8OrBool,
-            b * 2 * PREVIEW_ACTION_DIM,
-        )?;
-        let p_bmask = extract_writable_out_buf(
-            out,
-            "battle_mask",
-            ExpectedDtype::U8OrBool,
-            b * 2 * BATTLE_ACTION_DIM,
-        )?;
-        let p_phase = extract_writable_out_buf(out, "phase", ExpectedDtype::I32, b)?;
-        let p_needs =
-            extract_writable_out_buf(out, "needs_action", ExpectedDtype::U8OrBool, b * 2)?;
-        let p_rew = extract_writable_out_buf(out, "rewards", ExpectedDtype::F32, b * 2)?;
-        let p_term = extract_writable_out_buf(out, "terminated", ExpectedDtype::U8OrBool, b)?;
-
-        let pinned = [
-            p_global, p_mon_e, p_mon_i, p_mov_e, p_mov_i, p_phys, p_ev_ids, p_ev_feats, p_pmask,
-            p_bmask, p_phase, p_needs, p_rew, p_term,
-        ];
-
-        // Verify all 14 output buffer memory ranges are pairwise disjoint for strict `&mut` soundness.
-        for i in 0..pinned.len() {
-            if pinned[i].byte_len == 0 {
-                continue;
+        let pinned = extract_batch_obs_pinned(out, b, "observe_batch_into")?;
+        if !check_disjoint_pinned(&pinned, "observe_batch_into") {
+            for p in pinned {
+                p.buf.release(py);
             }
-            let s_i = pinned[i].ptr as usize;
-            let e_i = s_i.saturating_add(pinned[i].byte_len);
-            for j in (i + 1)..pinned.len() {
-                if pinned[j].byte_len == 0 {
-                    continue;
-                }
-                let s_j = pinned[j].ptr as usize;
-                let e_j = s_j.saturating_add(pinned[j].byte_len);
-                if s_i.max(s_j) < e_i.min(e_j) {
-                    for p in pinned {
-                        p.buf.release(py);
-                    }
-                    return Err(PyValueError::new_err(
-                        "observe_batch_into: output buffers must not overlap in memory",
-                    ));
-                }
-            }
+            return Err(PyValueError::new_err(
+                "observe_batch_into: output buffers must not overlap in memory",
+            ));
         }
-
-        let ptrs = RawBatchObsPtrs {
-            global: RawTypedPtr::from_pinned(&pinned[0]),
-            pokemon_entities: RawTypedPtr::from_pinned(&pinned[1]),
-            pokemon_ids: RawTypedPtr::from_pinned(&pinned[2]),
-            move_entities: RawTypedPtr::from_pinned(&pinned[3]),
-            move_ids: RawTypedPtr::from_pinned(&pinned[4]),
-            move_physics: RawTypedPtr::from_pinned(&pinned[5]),
-            event_ids: RawTypedPtr::from_pinned(&pinned[6]),
-            event_feats: RawTypedPtr::from_pinned(&pinned[7]),
-            preview_mask: RawTypedPtr::from_pinned(&pinned[8]),
-            battle_mask: RawTypedPtr::from_pinned(&pinned[9]),
-            phase: RawTypedPtr::from_pinned(&pinned[10]),
-            needs_action: RawTypedPtr::from_pinned(&pinned[11]),
-            rewards: RawTypedPtr::from_pinned(&pinned[12]),
-            terminated: RawTypedPtr::from_pinned(&pinned[13]),
-        };
-
+        let ptrs = RawBatchObsPtrs::from_pinned(&pinned);
         let inner = &self.inner;
         let last_rewards = &self.last_rewards;
         let last_terminated = &self.last_terminated;
         let res = py.detach(move || {
-            // SAFETY: All 14 buffers are pinned by `pinned`, pairwise disjoint, writable,
-            // C-contiguous, properly aligned, and exact length for `b` environments.
-            let slices = unsafe {
-                BatchObsSlicesMut {
-                    global: ptrs.global.into_mut_slice(),
-                    pokemon_entities: ptrs.pokemon_entities.into_mut_slice(),
-                    pokemon_ids: ptrs.pokemon_ids.into_mut_slice(),
-                    move_entities: ptrs.move_entities.into_mut_slice(),
-                    move_ids: ptrs.move_ids.into_mut_slice(),
-                    move_physics: ptrs.move_physics.into_mut_slice(),
-                    event_ids: ptrs.event_ids.into_mut_slice(),
-                    event_feats: ptrs.event_feats.into_mut_slice(),
-                    preview_mask: ptrs.preview_mask.into_mut_slice(),
-                    battle_mask: ptrs.battle_mask.into_mut_slice(),
-                    phase: ptrs.phase.into_mut_slice(),
-                    needs_action: ptrs.needs_action.into_mut_slice(),
-                    rewards: ptrs.rewards.into_mut_slice(),
-                    terminated: ptrs.terminated.into_mut_slice(),
-                }
-            };
+            // SAFETY: All 14 buffers are pinned, pairwise disjoint, writable, C-contiguous, and aligned.
+            let slices = unsafe { ptrs.into_slices() };
             inner.observe_batch_slices(
                 privileged,
                 Some(last_rewards),
@@ -978,8 +1059,126 @@ impl PyVecEngine {
                 slices,
             )
         });
-
         for p in pinned {
+            p.buf.release(py);
+        }
+        res.map_err(PyValueError::new_err)
+    }
+
+    /// Zero-copy dual encoder: writes BOTH CTS and privileged observation dicts in one Rayon pass.
+    fn observe_both_into(
+        &self,
+        py: Python<'_>,
+        cts_out: &Bound<'_, PyDict>,
+        priv_out: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        let b = self.inner.engines.len();
+        let cts_pin = extract_batch_obs_pinned(cts_out, b, "observe_both_into(cts)")?;
+        let priv_pin = match extract_batch_obs_pinned(priv_out, b, "observe_both_into(priv)") {
+            Ok(p) => p,
+            Err(e) => {
+                for p in cts_pin {
+                    p.buf.release(py);
+                }
+                return Err(e);
+            }
+        };
+        if !check_disjoint_pair(&cts_pin, &priv_pin) {
+            for p in cts_pin {
+                p.buf.release(py);
+            }
+            for p in priv_pin {
+                p.buf.release(py);
+            }
+            return Err(PyValueError::new_err(
+                "observe_both_into: output buffers must not overlap in memory",
+            ));
+        }
+        let cts_ptrs = RawBatchObsPtrs::from_pinned(&cts_pin);
+        let priv_ptrs = RawBatchObsPtrs::from_pinned(&priv_pin);
+        let inner = &self.inner;
+        let last_rewards = &self.last_rewards;
+        let last_terminated = &self.last_terminated;
+        let res = py.detach(move || {
+            // SAFETY: All 28 buffers are pinned, pairwise disjoint, writable, C-contiguous, and aligned.
+            let cts_slices = unsafe { cts_ptrs.into_slices() };
+            let priv_slices = unsafe { priv_ptrs.into_slices() };
+            inner.observe_both_slices(
+                Some(last_rewards),
+                Some(last_terminated),
+                cts_slices,
+                priv_slices,
+            )
+        });
+        for p in cts_pin {
+            p.buf.release(py);
+        }
+        for p in priv_pin {
+            p.buf.release(py);
+        }
+        res.map_err(PyValueError::new_err)
+    }
+
+    /// Fused zero-copy step + auto-reset + dual CTS/privileged observation encoder in one Rayon pass.
+    fn step_and_observe_both_into(
+        &mut self,
+        py: Python<'_>,
+        actions: &Bound<'_, PyAny>,
+        cts_out: &Bound<'_, PyDict>,
+        priv_out: &Bound<'_, PyDict>,
+    ) -> PyResult<()> {
+        let b = self.inner.engines.len();
+        fill_action_scratch(
+            py,
+            actions,
+            b,
+            &mut self.action_scratch,
+            "step_and_observe_both_into",
+        )?;
+        let cts_pin = extract_batch_obs_pinned(cts_out, b, "step_and_observe_both_into(cts)")?;
+        let priv_pin =
+            match extract_batch_obs_pinned(priv_out, b, "step_and_observe_both_into(priv)") {
+                Ok(p) => p,
+                Err(e) => {
+                    for p in cts_pin {
+                        p.buf.release(py);
+                    }
+                    return Err(e);
+                }
+            };
+        if !check_disjoint_pair(&cts_pin, &priv_pin) {
+            for p in cts_pin {
+                p.buf.release(py);
+            }
+            for p in priv_pin {
+                p.buf.release(py);
+            }
+            return Err(PyValueError::new_err(
+                "step_and_observe_both_into: output buffers must not overlap in memory",
+            ));
+        }
+        let cts_ptrs = RawBatchObsPtrs::from_pinned(&cts_pin);
+        let priv_ptrs = RawBatchObsPtrs::from_pinned(&priv_pin);
+        let inner = &mut self.inner;
+        let actions_ref = &self.action_scratch;
+        let last_rewards = &mut self.last_rewards;
+        let last_terminated = &mut self.last_terminated;
+        let res = py.detach(move || {
+            // SAFETY: All 28 buffers are pinned, pairwise disjoint, writable, C-contiguous, and aligned.
+            let cts_slices = unsafe { cts_ptrs.into_slices() };
+            let priv_slices = unsafe { priv_ptrs.into_slices() };
+            inner.step_and_observe_both_slices(
+                actions_ref,
+                last_rewards,
+                last_terminated,
+                cts_slices,
+                priv_slices,
+            )
+        });
+        for p in cts_pin {
+            p.buf.release(py);
+        }
+        for p in priv_pin {
             p.buf.release(py);
         }
         res.map_err(PyValueError::new_err)

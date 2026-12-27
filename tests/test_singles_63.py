@@ -205,6 +205,24 @@ def test_vec_env_rayon_and_jax_jit_interop() -> None:
     assert obs["global"].shape == (16, 2, 44)
 
 
+def test_random_rollouts_are_reproducible_and_isolated() -> None:
+    vec = pokax.make(
+        "champions_singles_regmd", num_envs=4, team_pool=[TEAM_PARITY_1, TEAM_PARITY_2], seed=17
+    )
+    before = {name: arr.copy() for name, arr in vec.observe().items()}
+    whole = vec.simulate_random(257, seed=7)
+    left = vec.simulate_random(101, seed=7)
+    right = vec.simulate_random(156, seed=7, first_game_id=101)
+    assert whole == {key: left[key] + right[key] for key in whole}
+    assert whole["p1_wins"] + whole["p2_wins"] + whole["draws"] == whole["games"] == 257
+    assert whole["steps"] > whole["turns"] > 0
+    assert vec.simulate_random(0) == dict.fromkeys(whole, 0)
+    with pytest.raises(ValueError, match="game ID overflow"):
+        vec.simulate_random(2, first_game_id=2**64 - 1)
+    for name, arr in vec.observe().items():
+        np.testing.assert_array_equal(arr, before[name])
+
+
 def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
     vec_a = pokax.make(
         "champions_singles_regmd",
@@ -291,6 +309,43 @@ def test_vec_env_zero_copy_observe_into_and_aliasing_safety() -> None:
     bad_dtype["global"] = bad_dtype["global"].astype(np.float64)
     with pytest.raises(ValueError):
         vec_a.observe_into(bad_dtype)
+
+    # 5. Fused dual CTS+privileged encoding must match separate step_into + observe_into bit-for-bit
+    #    across 60 steps (including auto-resets), and reject cross-dict buffer aliasing.
+    vec_sep = pokax.make(
+        "champions_singles_regmd", num_envs=8, team_pool=[TEAM_PARITY_1, TEAM_PARITY_2], seed=999
+    )
+    vec_fused = pokax.make(
+        "champions_singles_regmd", num_envs=8, team_pool=[TEAM_PARITY_1, TEAM_PARITY_2], seed=999
+    )
+    cts_s, priv_s = vec_sep.alloc_obs_buffers(), vec_sep.alloc_obs_buffers()
+    cts_f, priv_f = vec_fused.alloc_obs_buffers(), vec_fused.alloc_obs_buffers()
+    vec_sep.observe_into(cts_s, privileged=False)
+    vec_sep.observe_into(priv_s, privileged=True)
+    vec_fused.observe_both_into(cts_f, priv_f)
+    for k in cts_s:
+        np.testing.assert_array_equal(cts_f[k], cts_s[k], err_msg=f"init cts key={k}")
+        np.testing.assert_array_equal(priv_f[k], priv_s[k], err_msg=f"init priv key={k}")
+
+    for step_i in range(60):
+        p_act = np.argmax(cts_s["preview_mask"], axis=-1)
+        b_act = np.argmax(cts_s["battle_mask"], axis=-1)
+        acts = np.ascontiguousarray(
+            np.where(cts_s["phase"][:, None] == 0, p_act, b_act), dtype=np.int64
+        )
+        vec_sep.step_into(acts, cts_s, privileged=False)
+        vec_sep.observe_into(priv_s, privileged=True)
+        vec_fused.step_and_observe_both_into(acts, cts_f, priv_f)
+        for k in cts_s:
+            np.testing.assert_array_equal(cts_f[k], cts_s[k], err_msg=f"step={step_i} cts key={k}")
+            np.testing.assert_array_equal(priv_f[k], priv_s[k], err_msg=f"step={step_i} priv key={k}")
+
+    bad_cross = dict(priv_f)
+    bad_cross["global"] = cts_f["global"]
+    with pytest.raises(ValueError):
+        vec_fused.observe_both_into(cts_f, bad_cross)
+    with pytest.raises(ValueError):
+        vec_fused.step_and_observe_both_into(acts, cts_f, bad_cross)
 
 
 def test_team_preview_zero_sum_nash_and_qre_solvers() -> None:

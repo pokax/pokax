@@ -1,17 +1,19 @@
 //! Turn sequencing, phase resolution, speed/priority sorting, and event-loop updates.
 
-use crate::dex::{MoveCategory, MoveData, TypeId};
+use crate::dex::{Dex, MoveCategory, MoveData, TypeId};
+use crate::dispatch::{AbilityRule, ItemRule, MoveRule};
 use crate::pkai::{EndReason, GimmickChoice, ItemState, Phase, PkAIAction, PkAIEvent, Slot};
 use crate::state::{PokemonState, ProtectKind, Status, Terrain, Weather};
 
-use super::{apply_boost, modify_frac, pk_mon, pk_side, BattleEngine, QueuedAction, QueuedKind};
+use super::{apply_boost, modify_frac, pk_mon, pk_side, BattleCore, QueuedAction, QueuedKind};
 
-impl BattleEngine {
+impl<const TRACKERS: usize> BattleCore<TRACKERS> {
     pub(super) fn resolve_team_preview(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
         let bring = self.config.shape.bring_size as usize;
+        let mut orders = [[0u8; 3]; 2];
         for (side, action) in actions.iter().enumerate() {
-            let order: Vec<u8> = match action {
-                PkAIAction::TeamSelect { order } => order.iter().map(|m| m.as_u8()).collect(),
+            let order = match action {
+                PkAIAction::TeamSelect { order } => order,
                 other => {
                     return Err(format!(
                         "expected TeamSelect for side {side}, got {other:?}"
@@ -24,9 +26,22 @@ impl BattleEngine {
                     order.len()
                 ));
             }
+            for (k, m) in order.iter().enumerate() {
+                orders[side][k] = m.as_u8();
+            }
+        }
+        self.resolve_team_preview_orders(orders)
+    }
+
+    pub(super) fn resolve_team_preview_orders(
+        &mut self,
+        orders: [[u8; 3]; 2],
+    ) -> Result<(), String> {
+        let bring = self.config.shape.bring_size as usize;
+        for (side, order) in orders.iter().enumerate() {
             let team_len = self.state.sides[side].pokemon.len();
             let mut seen = [false; 6];
-            for &mid in &order {
+            for &mid in &order[..bring] {
                 if (mid as usize) >= team_len || seen[mid as usize] {
                     return Err(format!(
                         "invalid or duplicate mon_id {mid} in side {side} order"
@@ -38,8 +53,11 @@ impl BattleEngine {
                 p.brought = false;
                 p.is_active = false;
             }
-            self.state.sides[side].party_order = order.clone();
-            for &mid in &order {
+            self.state.sides[side].party_order.clear();
+            self.state.sides[side]
+                .party_order
+                .extend_from_slice(&order[..bring]);
+            for &mid in &order[..bring] {
                 self.state.sides[side].pokemon[mid as usize].brought = true;
             }
         }
@@ -87,12 +105,16 @@ impl BattleEngine {
 
         self.state.field.turn = 1;
         self.state.phase = Phase::Turn;
-        self.emit_public(PkAIEvent::Turn { turn: 1 });
+        self.emit_public(|_| PkAIEvent::Turn { turn: 1 });
         self.emit_requests();
         Ok(())
     }
 
-    pub(super) fn resolve_force_switch(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+    pub(super) fn resolve_force_switch(
+        &mut self,
+        dex: &Dex,
+        actions: [PkAIAction; 2],
+    ) -> Result<(), String> {
         let both_forcing =
             self.state.sides[0].pending_force_switch && self.state.sides[1].pending_force_switch;
         if both_forcing {
@@ -104,7 +126,8 @@ impl BattleEngine {
             }
         }
         self.queue_has_more = self.mid_turn_pivot;
-        let mut switched_sides = Vec::new();
+        let mut switched_buf = [0usize; 2];
+        let mut switched_len = 0usize;
         for (side, action) in actions.iter().enumerate() {
             if !self.state.sides[side].pending_force_switch {
                 continue;
@@ -140,7 +163,7 @@ impl BattleEngine {
                     m.hp = (m.max_hp / 2).max(1);
                     (m.hp, m.max_hp)
                 };
-                self.emit_public(PkAIEvent::Revive {
+                self.emit_public(|_| PkAIEvent::Revive {
                     side: pk_side(side),
                     mon_id: pk_mon(to_mon),
                     hp_num: hp,
@@ -149,10 +172,7 @@ impl BattleEngine {
                 self.each_event_update();
                 continue;
             }
-            let valid = self.state.sides[side]
-                .bench_alive_mon_ids()
-                .contains(&to_mon);
-            if !valid {
+            if !self.state.sides[side].is_bench_alive(to_mon) {
                 return Err(format!(
                     "mon_id {to_mon} is not a legal switch target for side {side}"
                 ));
@@ -167,8 +187,10 @@ impl BattleEngine {
                 "switch"
             };
             self.switch_in_mon(side, to_mon, reason, false);
-            switched_sides.push(side);
+            switched_buf[switched_len] = side;
+            switched_len += 1;
         }
+        let switched_sides = &switched_buf[..switched_len];
 
         if !switched_sides.is_empty() {
             if switched_sides.len() == 2 && self.cached_speed[0] == self.cached_speed[1] {
@@ -177,14 +199,14 @@ impl BattleEngine {
             }
             // End of last `instaswitch` action (`battle.js:2399`): `Trace` on newly-switched mons runs in `runSwitch` below!
             let mut skip_trace = [false; 2];
-            for &s in &switched_sides {
+            for &s in switched_sides {
                 skip_trace[s] = true;
             }
             self.each_event_update_skip_trace(skip_trace);
             // `BattleActions.runSwitch` (`speedSort(getAllActive(true))` + `fieldEvent('SwitchIn')`:
             // Healing Wish -> Entry Hazards -> Switch-in Abilities!)
-            self.trigger_simultaneous_switch_in_abilities(&switched_sides);
-            for &s in &switched_sides {
+            self.trigger_simultaneous_switch_in_abilities(switched_sides);
+            for &s in switched_sides {
                 self.check_switch_in_items(s);
             }
             self.flush_reactive_herbs();
@@ -216,7 +238,7 @@ impl BattleEngine {
                 }
                 self.sort_queue(&mut rem);
             }
-            return self.execute_action_queue(rem);
+            return self.execute_action_queue(dex, rem);
         }
 
         // Check if entry hazards caused a faint
@@ -229,7 +251,11 @@ impl BattleEngine {
         Ok(())
     }
 
-    pub(super) fn resolve_turn(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+    pub(super) fn resolve_turn(
+        &mut self,
+        dex: &Dex,
+        actions: [PkAIAction; 2],
+    ) -> Result<(), String> {
         // Reset per-turn flags
         self.pending_instruct_side = None;
         self.round_used_this_turn = false;
@@ -261,7 +287,10 @@ impl BattleEngine {
 
         // Build ActionQueue (`commitChoices` refreshes cached speeds first)
         self.update_cached_speeds();
-        let mut queue: Vec<QueuedAction> = Vec::with_capacity(4);
+        // Outside a pivot the pending queue is empty. Reuse its allocation across turns.
+        let mut queue = std::mem::take(&mut self.pending_queue);
+        debug_assert!(queue.is_empty());
+        queue.reserve(4);
         for (side, action) in actions.iter().enumerate() {
             let speed = self.cached_speed[side];
             match action {
@@ -303,47 +332,7 @@ impl BattleEngine {
                         }
                     }
                     let prio = self.move_priority(side, Some(move_slot));
-                    let mut frac_prio = 0i8;
-                    // Exact Showdown battle-queue.ts:249: Quick Claw / Quick Draw / Stall `onFractionalPriority`
-                    // Quick Draw runs on non-Status moves (30%), Quick Claw runs on all moves (20%), Stall returns -0.1
-                    let (ab_id, item_id, is_status_mv) = self.state.sides[side]
-                        .active_mon(0)
-                        .map(|p| {
-                            let is_st = p.moves_slice().get(move_slot as usize).is_some_and(|ms| {
-                                self.dex.moves[ms.move_idx].category == MoveCategory::Status
-                            });
-                            (
-                                self.eff_ability_id(p).to_string(),
-                                self.eff_item_id(p).to_string(),
-                                is_st,
-                            )
-                        })
-                        .unwrap_or_default();
-                    if ab_id == "quickdraw" && !is_status_mv && self.rng.chance(3, 10) {
-                        frac_prio = 1;
-                        if let Some(mid) = self.state.sides[side].active[0] {
-                            self.emit_public(PkAIEvent::RevealAbility {
-                                side: pk_side(side),
-                                slot: Slot::A,
-                                mon_id: pk_mon(mid),
-                                ability: "quickdraw".to_string(),
-                            });
-                        }
-                    } else if ab_id == "stall" {
-                        frac_prio = -1;
-                    }
-                    if frac_prio <= 0 && item_id == "quickclaw" && self.rng.chance(1, 5) {
-                        frac_prio = 1;
-                        if let Some(mid) = self.state.sides[side].active[0] {
-                            self.emit_public(PkAIEvent::RevealItem {
-                                side: pk_side(side),
-                                slot: Slot::A,
-                                mon_id: pk_mon(mid),
-                                item: "quickclaw".to_string(),
-                                state: ItemState::Held,
-                            });
-                        }
-                    }
+                    let frac_prio = self.fractional_priority(side, Some(move_slot));
                     let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
                     let chosen_mv_idx: Option<usize> =
                         self.state.sides[side].active_mon(0).and_then(|p| {
@@ -352,18 +341,15 @@ impl BattleEngine {
                             } else if p.must_recharge {
                                 None
                             } else {
-                                p.moves_slice()
-                                    .get(move_slot as usize)
-                                    .map(|ms| ms.move_idx)
+                                p.moves_slice().get(move_slot as usize).map(|ms| ms.index())
                             }
                         });
                     self.queued_move_idx[side] = chosen_mv_idx;
-                    let chosen_mv_id: Option<&str> =
-                        chosen_mv_idx.map(|i| self.dex.moves[i].id.as_str());
+                    let chosen_mv_id = chosen_mv_idx.map(|i| self.dex.moves[i].rule);
                     // Showdown `battle-queue.js`: `beforeTurnCallback` (`order=5`: Counter / Mirror Coat)
                     // and `priorityChargeCallback` (`order=107`: Focus Punch / Beak Blast / Chilly Reception).
                     match chosen_mv_id {
-                        Some("counter") => {
+                        Some(MoveRule::Counter) => {
                             queue.push(QueuedAction {
                                 side,
                                 order: 5,
@@ -376,7 +362,7 @@ impl BattleEngine {
                                 },
                             });
                         }
-                        Some("mirrorcoat") => {
+                        Some(MoveRule::MirrorCoat) => {
                             queue.push(QueuedAction {
                                 side,
                                 order: 5,
@@ -389,7 +375,7 @@ impl BattleEngine {
                                 },
                             });
                         }
-                        Some("focuspunch") => {
+                        Some(MoveRule::FocusPunch) => {
                             queue.push(QueuedAction {
                                 side,
                                 order: 107,
@@ -402,7 +388,7 @@ impl BattleEngine {
                                 },
                             });
                         }
-                        Some("beakblast") => {
+                        Some(MoveRule::BeakBlast) => {
                             queue.push(QueuedAction {
                                 side,
                                 order: 107,
@@ -415,7 +401,7 @@ impl BattleEngine {
                                 },
                             });
                         }
-                        Some("chillyreception") => {
+                        Some(MoveRule::ChillyReception) => {
                             queue.push(QueuedAction {
                                 side,
                                 order: 107,
@@ -445,41 +431,7 @@ impl BattleEngine {
                 }
                 PkAIAction::Struggle { .. } => {
                     let queued_mid = self.state.sides[side].active[0].unwrap_or(0);
-                    let mut frac_prio = 0i8;
-                    let (ab_id, item_id) = self.state.sides[side]
-                        .active_mon(0)
-                        .map(|p| {
-                            (
-                                self.eff_ability_id(p).to_string(),
-                                self.eff_item_id(p).to_string(),
-                            )
-                        })
-                        .unwrap_or_default();
-                    if ab_id == "quickdraw" && self.rng.chance(3, 10) {
-                        frac_prio = 1;
-                        if let Some(mid) = self.state.sides[side].active[0] {
-                            self.emit_public(PkAIEvent::RevealAbility {
-                                side: pk_side(side),
-                                slot: Slot::A,
-                                mon_id: pk_mon(mid),
-                                ability: "quickdraw".to_string(),
-                            });
-                        }
-                    } else if ab_id == "stall" {
-                        frac_prio = -1;
-                    }
-                    if frac_prio <= 0 && item_id == "quickclaw" && self.rng.chance(1, 5) {
-                        frac_prio = 1;
-                        if let Some(mid) = self.state.sides[side].active[0] {
-                            self.emit_public(PkAIEvent::RevealItem {
-                                side: pk_side(side),
-                                slot: Slot::A,
-                                mon_id: pk_mon(mid),
-                                item: "quickclaw".to_string(),
-                                state: ItemState::Held,
-                            });
-                        }
-                    }
+                    let frac_prio = self.fractional_priority(side, None);
                     queue.push(QueuedAction {
                         side,
                         order: 200,
@@ -501,29 +453,51 @@ impl BattleEngine {
         // Exact Showdown `beforeTurn` action (order=100, runs before switches/moves):
         // calls `eachEvent('BeforeTurn')` + end-of-action `eachEvent('Update')`,
         // then `battle.js:2443` re-sorts the queue if the next action is a `move`.
-        self.each_event_update();
-        self.each_event_update();
+        // Between the two sorts only Trace can change speed. Preserve every tie
+        // draw even when there are no updates to the action order.
+        let trace_possible = self.state.sides.iter().any(|side| {
+            side.active_mon(0)
+                .is_some_and(|m| !m.fainted && self.eff_ability_rule(m) == AbilityRule::Trace)
+        });
+        if trace_possible {
+            self.each_event_update();
+            self.each_event_update();
+        } else if self.cached_speed[0] == self.cached_speed[1]
+            && self
+                .state
+                .sides
+                .iter()
+                .all(|side| side.active_mon(0).is_some_and(|m| !m.fainted))
+        {
+            self.rng.random(2);
+            self.rng.random(2);
+        }
         if matches!(
             queue.first().map(|q| &q.kind),
             Some(QueuedKind::Move { .. })
         ) {
-            self.update_cached_speeds();
-            for rem in &mut queue {
-                rem.speed = self.cached_speed[rem.side];
+            if trace_possible {
+                self.update_cached_speeds();
+                for rem in &mut queue {
+                    rem.speed = self.cached_speed[rem.side];
+                }
             }
-            self.sort_queue(&mut queue);
+            if trace_possible || self.cached_speed[0] == self.cached_speed[1] {
+                self.sort_queue(&mut queue);
+            }
         }
-        self.execute_action_queue(queue)
+        self.execute_action_queue(dex, queue)
     }
 
     pub(super) fn execute_action_queue(
         &mut self,
+        dex: &Dex,
         mut queue: Vec<QueuedAction>,
     ) -> Result<(), String> {
         // Execute queue dynamically (re-evaluating speed after Mega / paralysis / Tailwind / Trick Room)
         let mut idx = 0;
         while idx < queue.len() {
-            let item = queue[idx].clone();
+            let item = queue[idx];
             idx += 1;
             // In Showdown, `{ choice: "residual" }` stays at the back of `this.queue` until `run_residual_phase` pops it.
             self.queue_has_more = true;
@@ -676,12 +650,14 @@ impl BattleEngine {
                     if !eff_struggle {
                         if let Some(mon) = self.state.sides[item.side].active_mon(0) {
                             // Champions `encore.onStart`: Mental Herb holders keep their chosen move.
-                            if mon.encore_turns > 0 && self.eff_item_id(mon) != "mentalherb" {
+                            if mon.encore_turns > 0
+                                && self.eff_item_rule(mon) != ItemRule::MentalHerb
+                            {
                                 if let Some(em_idx) = mon.encore_move_idx {
                                     if let Some(eslot) = mon
                                         .moves_slice()
                                         .iter()
-                                        .position(|ms| ms.move_idx == em_idx && ms.pp > 0)
+                                        .position(|ms| ms.index() == em_idx && ms.pp > 0)
                                     {
                                         eff_slot = Some(eslot as u8);
                                     } else {
@@ -712,16 +688,13 @@ impl BattleEngine {
                                         return Some((MoveCategory::Status, 0));
                                     }
                                     let ms = om.moves_slice().get(oslot? as usize)?;
-                                    return Some((
-                                        self.dex.moves[ms.move_idx].category,
-                                        q.priority,
-                                    ));
+                                    return Some((self.dex.moves[ms.index()].category, q.priority));
                                 }
                             }
                             None
                         });
                     let switch_flags =
-                        self.execute_move(item.side, eff_slot, eff_struggle, opp_pending_move);
+                        self.execute_move(dex, item.side, eff_slot, eff_struggle, opp_pending_move);
                     // Ensure Self-Destruct / Explosion fainted user has boosts/status cleared after move completes
                     if let Some(m) = self.state.sides[item.side].active_mon_mut(0) {
                         if m.fainted {
@@ -732,7 +705,8 @@ impl BattleEngine {
                     }
                     self.flush_reactive_herbs();
                     if self.check_winner().is_some() {
-                        self.pending_queue.clear();
+                        queue.clear();
+                        self.pending_queue = queue;
                         self.mid_turn_pivot = false;
                         self.finish_battle("ko");
                         self.emit_requests();
@@ -747,7 +721,7 @@ impl BattleEngine {
                                     if let Some(slot_i) = tmon
                                         .moves_slice()
                                         .iter()
-                                        .position(|ms| ms.move_idx == lidx && ms.pp > 0)
+                                        .position(|ms| ms.index() == lidx && ms.pp > 0)
                                     {
                                         queue.insert(
                                             idx,
@@ -778,7 +752,7 @@ impl BattleEngine {
                             .is_some_and(|m| std::mem::take(&mut m.emergency_exit_pending));
                         if (flag || ee)
                             && (self.state.sides[p_side].revival_blessing_pending
-                                || !self.state.sides[p_side].bench_alive_mon_ids().is_empty())
+                                || self.state.sides[p_side].has_bench_alive())
                         {
                             self.state.sides[p_side].pending_force_switch = true;
                             any_mid_switch = true;
@@ -797,11 +771,9 @@ impl BattleEngine {
                         if !skip_pursuit {
                             self.each_event_update();
                         }
-                        self.pending_queue = queue[idx..]
-                            .iter()
-                            .filter(|q| !self.state.sides[q.side].pending_force_switch)
-                            .cloned()
-                            .collect();
+                        queue.drain(..idx);
+                        queue.retain(|q| !self.state.sides[q.side].pending_force_switch);
+                        self.pending_queue = queue;
                         self.mid_turn_pivot = true;
                         self.state.phase = Phase::ForceSwitch;
                         self.emit_requests();
@@ -834,7 +806,8 @@ impl BattleEngine {
             }
 
             if self.check_winner().is_some() {
-                self.pending_queue.clear();
+                queue.clear();
+                self.pending_queue = queue;
                 self.mid_turn_pivot = false;
                 self.finish_battle("ko");
                 self.emit_requests();
@@ -842,13 +815,15 @@ impl BattleEngine {
             }
         }
 
+        queue.clear();
+        self.pending_queue = queue;
         // Residual phase
         let res_hp_before = [
             self.state.sides[0].active_mon(0).map_or(0, |m| m.hp),
             self.state.sides[1].active_mon(0).map_or(0, |m| m.hp),
         ];
         self.queue_has_more = false;
-        self.run_residual_phase();
+        self.run_residual_phase(dex);
         // Exact Showdown `battle.js:2401`: run `EmergencyExit` for any active mon damaged during residual!
         for (s, &orig_hp) in res_hp_before.iter().enumerate() {
             self.check_emergency_exit(s, orig_hp);
@@ -931,16 +906,19 @@ impl BattleEngine {
         }
         self.state.field.turn += 1;
         self.state.phase = Phase::Turn;
-        self.emit_public(PkAIEvent::Turn {
-            turn: self.state.field.turn,
+        self.emit_public(|engine| PkAIEvent::Turn {
+            turn: engine.state.field.turn,
         });
         self.emit_requests();
     }
 
     pub(super) fn check_winner(&self) -> Option<u8> {
-        let a0 = self.state.sides[0].alive_brought_count();
-        let a1 = self.state.sides[1].alive_brought_count();
-        match (a0 == 0, a1 == 0) {
+        let eliminated = |side: usize| {
+            let team = &self.state.sides[side];
+            !team.active_mon(0).is_some_and(|m| m.brought && !m.fainted)
+                && !team.pokemon.iter().any(|m| m.brought && !m.fainted)
+        };
+        match (eliminated(0), eliminated(1)) {
             (true, true) => {
                 if let Some(last_fnt) = self.state.last_fainted_side {
                     Some(last_fnt)
@@ -990,7 +968,7 @@ impl BattleEngine {
         None
     }
 
-    pub(super) fn finish_battle(&mut self, reason: &str) {
+    pub(super) fn finish_battle(&mut self, reason: &'static str) {
         let w = if reason == "turn_limit" {
             self.check_winner()
                 .filter(|&x| x < 2)
@@ -999,11 +977,11 @@ impl BattleEngine {
             self.check_winner().filter(|&x| x < 2)
         };
         self.state.winner = w;
-        self.state.end_reason = Some(reason.to_string());
+        self.state.end_reason = Some(reason);
         self.state.phase = Phase::Terminal;
-        self.emit_public(PkAIEvent::EndBattle {
+        self.emit_public(|engine| PkAIEvent::EndBattle {
             winner: w.map(|s| pk_side(s as usize)),
-            turns: self.state.field.turn,
+            turns: engine.state.field.turn,
             reason: EndReason::parse(reason),
         });
     }
@@ -1019,7 +997,7 @@ impl BattleEngine {
                 .active_mon_mut(0)
                 .is_some_and(|m| std::mem::take(&mut m.emergency_exit_pending));
             let active_dead = side_state.active_mon(0).is_none_or(|p| p.fainted);
-            if (active_dead || ee) && !side_state.bench_alive_mon_ids().is_empty() {
+            if (active_dead || ee) && side_state.has_bench_alive() {
                 side_state.pending_force_switch = true;
                 need_switch = true;
             }
@@ -1036,13 +1014,23 @@ impl BattleEngine {
         if items.len() <= 1 {
             return;
         }
-        items.sort_by(|a, b| {
+        let compare = |a: &QueuedAction, b: &QueuedAction| {
             a.order
                 .cmp(&b.order)
                 .then_with(|| b.priority.cmp(&a.priority))
                 .then_with(|| b.fractional_priority.cmp(&a.fractional_priority))
                 .then_with(|| b.speed.cmp(&a.speed))
-        });
+        };
+        // Most singles queues have exactly two actions. Keep the tie shuffle draw.
+        if items.len() == 2 {
+            match compare(&items[0], &items[1]) {
+                std::cmp::Ordering::Greater => items.swap(0, 1),
+                std::cmp::Ordering::Equal => self.rng.shuffle(items, 0, 2),
+                std::cmp::Ordering::Less => {}
+            }
+            return;
+        }
+        items.sort_by(compare);
         let mut i = 0;
         while i < items.len() {
             let mut j = i + 1;
@@ -1062,9 +1050,17 @@ impl BattleEngine {
     }
 
     pub(super) fn effective_weather(&self) -> Weather {
+        if self.state.field.weather == Weather::None {
+            return Weather::None;
+        }
         for s in 0..2 {
             if let Some(m) = self.state.sides[s].active_mon(0) {
-                if !m.fainted && matches!(self.eff_ability_id(m), "cloudnine" | "airlock") {
+                if !m.fainted
+                    && matches!(
+                        self.eff_ability_rule(m),
+                        AbilityRule::CloudNine | AbilityRule::AirLock
+                    )
+                {
                     return Weather::None;
                 }
             }
@@ -1077,11 +1073,11 @@ impl BattleEngine {
         let mut w = self.effective_weather();
         if let Some(m) = self.state.sides[side].active_mon(0) {
             if !m.fainted {
-                if self.eff_ability_id(m) == "megasol" {
+                if self.eff_ability_rule(m) == AbilityRule::MegaSol {
                     return Weather::Sun;
                 }
                 if matches!(w, Weather::Sun | Weather::Rain)
-                    && self.eff_item_id(m) == "utilityumbrella"
+                    && self.eff_item_rule(m) == ItemRule::UtilityUmbrella
                 {
                     w = Weather::None;
                 }
@@ -1095,33 +1091,42 @@ impl BattleEngine {
             return 0;
         };
         let mut spe = apply_boost(mon.stats[5] as u32, mon.boosts[4]);
-        let ab = self.eff_ability_id(mon);
-        let item = self.eff_item_id(mon);
-        let weather = self.effective_weather();
+        let ab = self.eff_ability_rule(mon);
+        let item = self.eff_item_rule(mon);
 
         // Weather, terrain, status, Unburden, Slow Start speed abilities
         match ab {
-            "swiftswim" if weather == Weather::Rain => spe = modify_frac(spe, 2, 1),
-            "chlorophyll" if weather == Weather::Sun => spe = modify_frac(spe, 2, 1),
-            "sandrush" if weather == Weather::Sand => spe = modify_frac(spe, 2, 1),
-            "slushrush" if weather == Weather::Snow => spe = modify_frac(spe, 2, 1),
-            "surgesurfer" if self.state.field.terrain == Terrain::Electric => {
+            AbilityRule::SwiftSwim if self.effective_weather() == Weather::Rain => {
                 spe = modify_frac(spe, 2, 1)
             }
-            "unburden" if mon.unburden && item.is_empty() => spe = modify_frac(spe, 2, 1),
-            "quickfeet" if mon.status != Status::None => spe = modify_frac(spe, 3, 2),
-            "slowstart" if mon.slow_start_turns > 0 => spe = modify_frac(spe, 1, 2),
+            AbilityRule::Chlorophyll if self.effective_weather() == Weather::Sun => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            AbilityRule::SandRush if self.effective_weather() == Weather::Sand => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            AbilityRule::SlushRush if self.effective_weather() == Weather::Snow => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            AbilityRule::SurgeSurfer if self.state.field.terrain == Terrain::Electric => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            AbilityRule::Unburden if mon.unburden && item == ItemRule::Absent => {
+                spe = modify_frac(spe, 2, 1)
+            }
+            AbilityRule::QuickFeet if mon.status != Status::None => spe = modify_frac(spe, 3, 2),
+            AbilityRule::SlowStart if mon.slow_start_turns > 0 => spe = modify_frac(spe, 1, 2),
             _ => {}
         }
-        if item == "choicescarf" {
+        if item == ItemRule::ChoiceScarf {
             spe = modify_frac(spe, 3, 2);
-        } else if item == "ironball" {
+        } else if item == ItemRule::IronBall {
             spe = modify_frac(spe, 1, 2);
         }
         if self.state.sides[side].tailwind > 0 {
             spe = modify_frac(spe, 2, 1);
         }
-        if mon.status == Status::Par && ab != "quickfeet" {
+        if mon.status == Status::Par && ab != AbilityRule::QuickFeet {
             spe = modify_frac(spe, 1, 2);
         }
         spe.min(10_000)
@@ -1134,6 +1139,44 @@ impl BattleEngine {
             -raw
         } else {
             raw
+        }
+    }
+
+    /// Quick Draw rolls before Quick Claw and only for attacking moves (including Struggle).
+    fn fractional_priority(&mut self, side: usize, slot: Option<u8>) -> i8 {
+        let Some(mon) = self.state.sides[side].active_mon(0) else {
+            return 0;
+        };
+        let ability = self.eff_ability_rule(mon);
+        let mon_id = pk_mon(mon.mon_id);
+        if ability == AbilityRule::QuickDraw
+            && !slot
+                .and_then(|i| mon.moves_slice().get(i as usize))
+                .is_some_and(|ms| self.dex.moves[ms.index()].category == MoveCategory::Status)
+            && self.rng.chance(3, 10)
+        {
+            self.emit_public(|_| PkAIEvent::RevealAbility {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id,
+                ability: "quickdraw".to_string(),
+            });
+            return 1;
+        }
+        if self.eff_item_rule(mon) == ItemRule::QuickClaw && self.rng.chance(1, 5) {
+            self.emit_public(|_| PkAIEvent::RevealItem {
+                side: pk_side(side),
+                slot: Slot::A,
+                mon_id,
+                item: "quickclaw".to_string(),
+                state: ItemState::Held,
+            });
+            return 1;
+        }
+        if ability == AbilityRule::Stall {
+            -1
+        } else {
+            0
         }
     }
 
@@ -1151,18 +1194,18 @@ impl BattleEngine {
             let Some(ms) = mon.moves_slice().get(slot as usize) else {
                 return 0;
             };
-            ms.move_idx
+            ms.index()
         };
         let mv = &self.dex.moves[mv_idx];
         let mut prio = mv.priority as i16;
-        let ab = self.eff_ability_id(mon);
-        if ab == "prankster" && mv.category == MoveCategory::Status {
+        let ab = self.eff_ability_rule(mon);
+        if ab == AbilityRule::Prankster && mv.category == MoveCategory::Status {
             prio += 1;
         }
-        if ab == "galewings" && mv.move_type == TypeId::Flying && mon.hp == mon.max_hp {
+        if ab == AbilityRule::GaleWings && mv.move_type == TypeId::Flying && mon.hp == mon.max_hp {
             prio += 1;
         }
-        if mv.id == "grassyglide"
+        if mv.rule == MoveRule::GrassyGlide
             && self.state.field.terrain == Terrain::Grassy
             && self.is_grounded(mon)
         {
@@ -1176,7 +1219,7 @@ impl BattleEngine {
             || mon.ingrain
             || mon.smack_down
             || mon.roost_grounded
-            || self.eff_item_id(mon) == "ironball"
+            || self.eff_item_rule(mon) == ItemRule::IronBall
         {
             return true;
         }
@@ -1185,13 +1228,18 @@ impl BattleEngine {
         }
         // Showdown `Pokemon.isGrounded`: `hasAbility` & `ignoringItem` check `isActive` (so benched
         // Future Sight casters with Levitate / Air Balloon count as grounded for Psychic Terrain!).
-        if mon.is_active && matches!(self.eff_ability_id(mon), "levitate" | "eelevate") {
+        if mon.is_active
+            && matches!(
+                self.eff_ability_rule(mon),
+                AbilityRule::Levitate | AbilityRule::Eelevate
+            )
+        {
             return false;
         }
         if mon.magnet_rise_turns > 0 {
             return false;
         }
-        if mon.is_active && self.eff_item_id(mon) == "airballoon" {
+        if mon.is_active && self.eff_item_rule(mon) == ItemRule::AirBalloon {
             return false;
         }
         true
@@ -1215,13 +1263,13 @@ impl BattleEngine {
     }
 
     pub(super) fn each_event_update_skip_trace(&mut self, skip_trace: [bool; 2]) {
-        let alive0 = self.state.sides[0]
-            .active_mon(0)
-            .is_some_and(|p| !p.fainted);
-        let alive1 = self.state.sides[1]
-            .active_mon(0)
-            .is_some_and(|p| !p.fainted);
-        if alive0 && alive1 && self.cached_speed[0] == self.cached_speed[1] {
+        if self.cached_speed[0] == self.cached_speed[1]
+            && self
+                .state
+                .sides
+                .iter()
+                .all(|side| side.active_mon(0).is_some_and(|m| !m.fainted))
+        {
             let _ = self.rng.random(2);
         }
         // Trace (`onUpdate`): fires whenever a Trace mon is on field facing a newly traceable foe!
@@ -1231,7 +1279,7 @@ impl BattleEngine {
             }
             if self.state.sides[s]
                 .active_mon(0)
-                .is_some_and(|p| !p.fainted && self.eff_ability_id(p) == "trace")
+                .is_some_and(|p| !p.fainted && self.eff_ability_rule(p) == AbilityRule::Trace)
             {
                 self.try_trace_ability(s);
             }
@@ -1270,7 +1318,7 @@ impl BattleEngine {
         if confuse_ok {
             self.state.sides[side].pokemon[mon_id as usize].confusion_turns =
                 self.rng.random_range(2, 6) as u8;
-            self.emit_public(PkAIEvent::Volatile {
+            self.emit_public(|_| PkAIEvent::Volatile {
                 side: pk_side(side),
                 slot: Slot::A,
                 mon_id: pk_mon(mon_id),
@@ -1293,17 +1341,15 @@ impl BattleEngine {
             return;
         }
         // Matches Showdown `getRandomSwitchable`: alive bench mons in current `party_order` slice [1..]
-        let candidates: Vec<u8> = self.state.sides[side]
+        let candidates = self.state.sides[side]
             .party_order
             .iter()
             .skip(1)
             .copied()
-            .filter(|&mid| !self.state.sides[side].pokemon[mid as usize].fainted)
-            .collect();
-        if candidates.is_empty() {
+            .filter(|&mid| !self.state.sides[side].pokemon[mid as usize].fainted);
+        let Some(chosen) = self.rng.sample_candidates(candidates) else {
             return;
-        }
-        let chosen = self.rng.sample(&candidates);
+        };
         self.trigger_switch_out_abilities(side);
         self.switch_in_mon(side, chosen, "drag", false);
         self.each_event_update_pre_faint(); // `runSwitch` speedSort

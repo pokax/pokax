@@ -275,6 +275,19 @@ impl Rng {
         items[self.random(items.len() as u32) as usize]
     }
 
+    /// Sample a short, replayable candidate list in iteration order without
+    /// allocating. Empty lists consume no random draw.
+    pub(crate) fn sample_candidates<T>(
+        &mut self,
+        mut candidates: impl Iterator<Item = T> + Clone,
+    ) -> Option<T> {
+        let count = candidates.clone().count();
+        if count == 0 {
+            return None;
+        }
+        candidates.nth(self.random(count as u32) as usize)
+    }
+
     /// Fisher-Yates shuffle of `items[start..end]` matching Showdown `PRNG.shuffle`.
     pub fn shuffle<T>(&mut self, items: &mut [T], mut start: usize, end: usize) {
         while start + 1 < end {

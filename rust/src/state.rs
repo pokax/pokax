@@ -167,10 +167,17 @@ pub fn canonical_nature_id(name: &str) -> &'static str {
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct MoveSlot {
-    pub move_idx: usize,
+    pub move_idx: u16,
     pub pp: u8,
     pub max_pp: u8,
     pub disabled: bool,
+}
+
+impl MoveSlot {
+    #[inline]
+    pub fn index(&self) -> usize {
+        usize::from(self.move_idx)
+    }
 }
 
 /// Pure, zero-allocation battle Pokémon entity state (decoupled from ruleset formulas).
@@ -284,12 +291,6 @@ pub struct PokemonState {
     pub attracted: bool,
     pub gastro_acid: bool,
     pub transformed: bool,
-    pub pre_transform_species_idx: usize,
-    pub pre_transform_types: [TypeId; 2],
-    pub pre_transform_has_second_type: bool,
-    pub pre_transform_stats: [u16; 6],
-    pub pre_transform_moves: [MoveSlot; 4],
-    pub pre_transform_num_moves: u8,
     pub illusion_mon_id: Option<u8>,
     pub hero_transformed: bool,
     pub hero_message_displayed: bool,
@@ -451,12 +452,6 @@ impl PokemonState {
             attracted: false,
             gastro_acid: false,
             transformed: false,
-            pre_transform_species_idx: init.species_idx,
-            pre_transform_types: init.types,
-            pre_transform_has_second_type: init.has_second_type,
-            pre_transform_stats: init.stats,
-            pre_transform_moves: init.moves,
-            pre_transform_num_moves: init.num_moves,
             illusion_mon_id: None,
             hero_transformed: false,
             hero_message_displayed: false,
@@ -538,7 +533,7 @@ impl PokemonState {
         }
     }
 
-    pub fn clear_volatiles_on_switch_out(&mut self) {
+    fn clear_volatiles_on_switch_out(&mut self) {
         self.ability_idx = self.base_ability_idx;
         self.boosts = [0; 7];
         self.protect_counter = 0;
@@ -639,15 +634,6 @@ impl PokemonState {
         self.counter_kind = 0;
         self.counter_damage = 0;
         self.last_damaged_this_turn = 0;
-        if self.transformed {
-            self.transformed = false;
-            self.species_idx = self.pre_transform_species_idx;
-            self.types = self.pre_transform_types;
-            self.has_second_type = self.pre_transform_has_second_type;
-            self.stats = self.pre_transform_stats;
-            self.moves = self.pre_transform_moves;
-            self.num_moves = self.pre_transform_num_moves;
-        }
         self.is_active = false;
     }
 
@@ -671,7 +657,7 @@ impl PokemonState {
             pm.moves = Some(
                 self.moves_slice()
                     .iter()
-                    .map(|ms| dex.moves[ms.move_idx].id.clone())
+                    .map(|ms| dex.moves[ms.index()].id.clone())
                     .collect(),
             );
             pm.move_max_pp = Some(self.moves_slice().iter().map(|ms| ms.max_pp).collect());
@@ -680,8 +666,22 @@ impl PokemonState {
     }
 }
 
+/// Singles has one active per side. Transform ends before the replacement
+/// enters, so no benched Pokémon needs its own backup of four moves.
+#[derive(Clone, Debug)]
+pub(crate) struct TransformSnapshot {
+    mon_id: u8,
+    species_idx: usize,
+    types: [TypeId; 2],
+    has_second_type: bool,
+    stats: [u16; 6],
+    moves: [MoveSlot; 4],
+    num_moves: u8,
+}
+
 #[derive(Clone, Debug)]
 pub struct SideState {
+    pub(crate) transform_snapshot: Option<TransformSnapshot>,
     pub pokemon: Vec<PokemonState>,
     /// Live Showdown party order of brought `mon_id`s (index 0 = active in Singles).
     pub party_order: Vec<u8>,
@@ -713,8 +713,48 @@ pub struct SideState {
 }
 
 impl SideState {
+    pub(crate) fn start_transform(&mut self, mon_id: u8) {
+        let mon = &mut self.pokemon[mon_id as usize];
+        debug_assert!(!mon.transformed && self.transform_snapshot.is_none());
+        self.transform_snapshot = Some(TransformSnapshot {
+            mon_id,
+            species_idx: mon.species_idx,
+            types: mon.types,
+            has_second_type: mon.has_second_type,
+            stats: mon.stats,
+            moves: mon.moves,
+            num_moves: mon.num_moves,
+        });
+        mon.transformed = true;
+    }
+
+    pub(crate) fn revert_transform(&mut self, mon_id: u8) {
+        let mon = &mut self.pokemon[mon_id as usize];
+        if !mon.transformed {
+            return;
+        }
+        let old = self
+            .transform_snapshot
+            .take()
+            .expect("missing Transform snapshot");
+        assert_eq!(old.mon_id, mon_id);
+        mon.transformed = false;
+        mon.species_idx = old.species_idx;
+        mon.types = old.types;
+        mon.has_second_type = old.has_second_type;
+        mon.stats = old.stats;
+        mon.moves = old.moves;
+        mon.num_moves = old.num_moves;
+    }
+
+    pub fn clear_volatiles_on_switch_out(&mut self, mon_id: u8) {
+        self.pokemon[mon_id as usize].clear_volatiles_on_switch_out();
+        self.revert_transform(mon_id);
+    }
+
     pub fn new(pokemon: Vec<PokemonState>, active_slots: usize) -> Self {
         Self {
+            transform_snapshot: None,
             pokemon,
             party_order: Vec::with_capacity(6),
             active: vec![None; active_slots],
@@ -764,6 +804,20 @@ impl SideState {
             .count()
     }
 
+    #[inline]
+    pub fn has_bench_alive(&self) -> bool {
+        self.pokemon
+            .iter()
+            .any(|p| p.brought && !p.fainted && !p.is_active)
+    }
+
+    #[inline]
+    pub fn is_bench_alive(&self, mon_id: u8) -> bool {
+        self.pokemon
+            .get(mon_id as usize)
+            .is_some_and(|p| p.brought && !p.fainted && !p.is_active)
+    }
+
     pub fn bench_alive_mon_ids(&self) -> Vec<u8> {
         self.pokemon
             .iter()
@@ -795,7 +849,7 @@ pub struct BattleState {
     pub sides: [SideState; 2],
     pub field: FieldState,
     pub winner: Option<u8>,
-    pub end_reason: Option<String>,
+    pub end_reason: Option<&'static str>,
     /// Tracks the last side whose Pokémon fainted (Gen 9 / Champions double-KO rule:
     /// when both sides reach 0 alive, the side that fainted LAST wins!).
     pub last_fainted_side: Option<u8>,

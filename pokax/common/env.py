@@ -200,6 +200,14 @@ class PokeVecEnv(VecEnv):
     def num_envs(self) -> int:
         return int(self._vec.num_envs)
 
+    def simulate_random(self, games: int, *, seed: int = 0, first_game_id: int = 0) -> Dict[str, int]:
+        """Run complete games with uniform legal actions, leaving live environments unchanged.
+
+        Samples teams from this environment's pool. The independent seed and game ID
+        determine each game. Returns aggregate wins, draws, turns and environment steps.
+        """
+        return self._vec.simulate_random(games, seed, first_game_id)
+
     def alloc_obs_buffers(self) -> Dict[str, np.ndarray]:
         """Allocate a reusable dict of contiguous NumPy buffers for `observe_into`/`step_into`."""
         return self.observation.alloc_batch_obs_buffers(self.num_envs)
@@ -222,6 +230,13 @@ class PokeVecEnv(VecEnv):
         self._vec.observe_batch_into(out, privileged=privileged)
         return out
 
+    def observe_both_into(
+        self, cts_out: Dict[str, np.ndarray], priv_out: Dict[str, np.ndarray]
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+        """Write BOTH CTS and privileged batched observations in a single Rayon pass."""
+        self._vec.observe_both_into(cts_out, priv_out)
+        return cts_out, priv_out
+
     def step_into(
         self,
         actions: np.ndarray,
@@ -233,6 +248,19 @@ class PokeVecEnv(VecEnv):
         self._step_actions(actions)
         self._vec.observe_batch_into(out, privileged=privileged)
         return out
+
+    def step_and_observe_both_into(
+        self,
+        actions: np.ndarray,
+        cts_out: Dict[str, np.ndarray],
+        priv_out: Dict[str, np.ndarray],
+    ) -> Tuple[Dict[str, np.ndarray], Dict[str, np.ndarray]]:
+        """Fused single-pass step + auto-reset + dual CTS/privileged observation encode."""
+        arr = np.ascontiguousarray(actions, dtype=np.int64)
+        if arr.shape != (self.num_envs, 2):
+            raise ValueError(f"Expected actions shape ({self.num_envs}, 2), got {arr.shape}")
+        self._vec.step_and_observe_both_into(arr, cts_out, priv_out)
+        return cts_out, priv_out
 
     def step(
         self,

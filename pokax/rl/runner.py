@@ -78,15 +78,13 @@ class _EnvSlot:
         )
         self.cur_cts = self.vec.alloc_obs_buffers()
         self.cur_priv = self.vec.alloc_obs_buffers()
-        self.vec.observe_into(self.cur_cts, privileged=False)
-        self.vec.observe_into(self.cur_priv, privileged=True)
+        self.vec.observe_both_into(self.cur_cts, self.cur_priv)
         self.carry = init_carry((self.size, 2), net_cfg)
         self.pending_carry: Optional[jnp.ndarray] = None
 
     def step_and_observe(self, actions_i64: np.ndarray) -> None:
-        """GIL-released Rust Rayon step + dual CTS/privileged zero-copy observation."""
-        self.vec.step_into(actions_i64, self.cur_cts, privileged=False)
-        self.vec.observe_into(self.cur_priv, privileged=True)
+        """GIL-released fused Rust Rayon step + dual CTS/privileged zero-copy observation."""
+        self.vec.step_and_observe_both_into(actions_i64, self.cur_cts, self.cur_priv)
 
 
 class DoubleBufferedVecRunner:

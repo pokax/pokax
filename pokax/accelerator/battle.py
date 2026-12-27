@@ -1,0 +1,180 @@
+"""Direct-damage singles on XLA. All per-step operations use 32-bit arrays.
+
+The leading axis is independent games. Teams are shared across the batch.
+Only prepare_seeds and compile_matchup run on the host. Done lanes freeze.
+"""
+
+from typing import NamedTuple
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from pokax.common.constants import Phase
+from pokax.singles_63.constants import PREVIEW_ORDERS
+
+from .matchup import Matchup
+
+
+class State(NamedTuple):
+    hp: jax.Array
+    pp: jax.Array
+    party: jax.Array
+    battle_rng: jax.Array
+    policy_rng: jax.Array
+    turn: jax.Array
+    phase: jax.Array
+    winner: jax.Array  # 0 or 1, -1 for unfinished or draw
+    steps: jax.Array
+    invalid: jax.Array  # illegal choice or unsupported Struggle
+
+
+def prepare_seeds(first: int, count: int) -> np.ndarray:
+    """Expand sequential Rust from_u64 seeds into [games, battle/policy, 4, lo/hi]."""
+    if first < 0 or count < 1 or first + count > 2**64:
+        raise ValueError("expected a nonempty unsigned 64-bit seed range")
+    seeds = np.arange(count, dtype=np.uint64) + np.uint64(first)
+    x = np.stack((seeds, seeds ^ np.uint64(0xD1B54A32D192ED03)), axis=1)
+    words = []
+    for _ in range(4):
+        x += np.uint64(0x9E3779B97F4A7C15)
+        z = (x ^ (x >> 30)) * np.uint64(0xBF58476D1CE4E5B9)
+        z = (z ^ (z >> 27)) * np.uint64(0x94D049BB133111EB)
+        z ^= z >> 31
+        words.append(np.stack((z, z >> 32), axis=-1).astype(np.uint32))
+    return np.stack(words, axis=2)
+
+
+def _draw(state, enabled=True):
+    """Xoshiro256++ high word, identical to rust/src/rng.rs including carries."""
+    a, b, c, d = state
+    lo, hi = a + d
+    hi += (lo < a[0]).astype(jnp.uint32)
+    rotated_lo = (lo << 23) | (hi >> 9)
+    rotated_hi = (hi << 23) | (lo >> 9)
+    result = rotated_hi + a[1] + ((rotated_lo + a[0]) < a[0]).astype(jnp.uint32)
+    t = jnp.stack((b[0] << 17, (b[1] << 17) | (b[0] >> 15)))
+    c ^= a
+    d ^= b
+    next_state = jnp.stack((a ^ d, b ^ c, c ^ t, (d[::-1] << 13) | (d >> 19)))
+    return jnp.where(enabled, next_state, state), result
+
+
+def _scale(word, n):
+    # High half of word * n. n <= 120, so both intermediate products fit.
+    n = jnp.asarray(n, jnp.uint32)
+    return ((((word >> 16) * n) + (((word & 65535) * n) >> 16)) >> 16).astype(jnp.int32)
+
+
+def _initial(match, seed):
+    policy, a = _draw(seed[1])
+    policy, b = _draw(policy)
+    preview = _scale(jnp.stack((a, b)), 120)
+    party = jnp.asarray(PREVIEW_ORDERS, jnp.int32)[preview]
+    state = State(match.hp, match.pp, party, seed[0], policy, jnp.int32(1),
+                  jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.bool_(False))
+    return state, preview
+
+
+def _mask(state):
+    side = jnp.arange(2, dtype=jnp.int32)
+    active = state.party[:, 0]
+    live = state.hp[side, active] > 0
+    turn = state.phase == Phase.TURN
+    replace = (state.phase == Phase.FORCE_SWITCH) & ~live
+    moves = (state.pp[side, active] > 0) & turn
+    switch = jnp.any(state.party[:, 1:, None] == jnp.arange(6), axis=1)
+    switch &= (state.hp > 0) & (turn | replace[:, None])
+    return jnp.concatenate((moves, jnp.zeros_like(moves), switch,
+                            (turn & ~moves.any(axis=1))[:, None], (~turn & ~replace)[:, None]), axis=1)
+
+
+def _choose(state):
+    mask = _mask(state)
+    rng, a = _draw(state.policy_rng)
+    rng, b = _draw(rng)
+    rank = _scale(jnp.stack((a, b)), mask.sum(axis=1))
+    actions = (mask.cumsum(axis=1) <= rank[:, None]).sum(axis=1, dtype=jnp.int32)
+    return rng, actions
+
+
+def _hit(match, rng, hp, pp, active, slot, side, moving):
+    foe = 1 - side
+    attacker, defender = active[side], active[foe]
+    ix = (side, attacker, slot[side])
+    use = moving[side] & (hp[side, attacker] > 0)
+    pp = pp.at[ix].add(-use.astype(jnp.int32))
+    mult = match.effectiveness[(*ix, defender)]
+    acc = match.accuracy[ix]
+    eligible = use & (mult != 0)
+    rng, check = _draw(rng, eligible & (acc != 0))
+    hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
+    rng, crit = _draw(rng, hit)
+    rng, roll = _draw(rng, hit)
+    damage = match.base[(*ix, defender)]
+    damage = jnp.where(_scale(crit, match.crit[ix]) == 0, (3 * damage) // 2, damage)
+    damage = damage * (100 - _scale(roll, 16)) // 100
+    damage = damage * (2 + match.stab[ix]) // 2
+    damage = jnp.where(hit, jnp.maximum(1, damage * mult // 4), 0)
+    hp = hp.at[foe, defender].set(jnp.maximum(0, hp[foe, defender] - damage))
+    return rng, hp, pp
+
+
+def _step(match, state, actions):
+    side = jnp.arange(2, dtype=jnp.int32)
+    mask = _mask(state)
+    valid = (actions >= 0) & (actions < 16) & mask[side, actions.clip(0, 15)]
+    invalid = ~valid.all() | mask[:, 14].any()
+    # Switches precede attacks. Swap party positions while preserving stable mon IDs.
+    old = state.party[:, 0]
+    switching = (actions >= 8) & (actions < 14)
+    active = jnp.where(switching, actions - 8, old)
+    party = jnp.where(state.party == active[:, None], old[:, None], state.party)
+    party = party.at[:, 0].set(active)
+    slot = actions.clip(0, 3)
+    priority = match.priority[side, active, slot]
+    speed = match.speed[side, active]
+    first = ((priority[1] > priority[0]) |
+             ((priority[1] == priority[0]) & (speed[1] > speed[0]))).astype(jnp.int32)
+    rng, hp, pp = _hit(match, state.battle_rng, state.hp, state.pp, active, slot, first, actions < 4)
+    rng, hp, pp = _hit(match, rng, hp, pp, active, slot, 1-first, actions < 4)
+    brought = (side[:, None], party)
+    left = (hp[brought] > 0).sum(axis=1)
+    ko = (left == 0).any()
+    force = (hp[side, active] == 0).any() & ~ko
+    limit = (state.turn >= 200) & ~force
+    done = ko | limit
+    cur = hp[brought].sum(axis=1)
+    maximum = match.hp[brought].sum(axis=1)
+    # The judge compares counts, then exact combined HP ratio, then raw HP.
+    ratio = cur[0] * maximum[1] - cur[1] * maximum[0]
+    diff = jnp.where(left[0] != left[1], left[0] - left[1],
+                     jnp.where(ratio != 0, ratio, cur[0] - cur[1]))
+    winner = jnp.where(done & (diff != 0), (diff < 0).astype(jnp.int32), -1)
+    phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
+    turn = state.turn + (~(force | done)).astype(jnp.int32)
+    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, invalid)
+    return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
+
+
+def _random_step(match, state):
+    rng, actions = _choose(state)
+    state = state._replace(policy_rng=jnp.where(state.phase == Phase.TERMINAL, state.policy_rng, rng))
+    return _step(match, state, actions), actions
+
+
+initial = jax.jit(jax.vmap(_initial, (None, 0)))
+legal_mask = jax.jit(jax.vmap(_mask))
+step = jax.jit(jax.vmap(_step, (None, 0, 0)))
+random_step = jax.jit(jax.vmap(_random_step, (None, 0)))
+
+
+@jax.jit
+def play(match: Matchup, seeds: jax.Array) -> State:
+    """Run every lane on device through terminal. Check invalid before scoring."""
+    state, _ = initial(match, seeds)
+    return jax.lax.while_loop(
+        lambda batch: (batch.phase != Phase.TERMINAL).any(),
+        lambda batch: random_step(match, batch)[0],
+        state,
+    )

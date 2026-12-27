@@ -19,7 +19,8 @@ mod turn;
 
 use std::sync::Arc;
 
-use crate::dex::{Dex, MoveCategory, TeamSet, TypeId};
+use crate::dex::{Dex, TeamSet, TypeId};
+use crate::dispatch::{restrictions, AbilityRule, ItemRule};
 use crate::pkai::{
     codec::singles_63, filter_event_for_viewer, pkai_to_showdown_choice, preview_index_to_order,
     BoostStage, MajorStatus, MonId, Phase, PkAIAction, PkAIEvent, PokeType, Side, Slot,
@@ -39,6 +40,9 @@ pub enum EmitMode {
     Full,
     /// Headless RL mode: directly update player `trackers[0..2]` with zero event buffering or spectator clones.
     Headless,
+    /// Simulate mechanics only. Trackers and observations are stale in this mode.
+    /// Set before reset and keep fixed for the whole battle. Use legal_*_mask for decisions.
+    OutcomeOnly,
 }
 
 #[inline]
@@ -161,8 +165,13 @@ pub(super) fn apply_boost(stat: u32, stage: i8) -> u32 {
     }
 }
 
+/// The regular engine supports both full logs and incremental player observations.
+pub type BattleEngine = BattleCore<2>;
+/// Small state-only engine for independent rollouts. No player tracker storage.
+pub type OutcomeEngine = BattleCore<0>;
+
 #[derive(Clone)]
-pub struct BattleEngine {
+pub struct BattleCore<const TRACKERS: usize> {
     pub dex: Arc<Dex>,
     pub config: RulesetConfig,
     pub state: BattleState,
@@ -171,7 +180,7 @@ pub struct BattleEngine {
     /// Per-viewer incremental `PkAIEvent` buffers (`[p1, p2, spectator, omniscient]`).
     pub event_bufs: [Vec<PkAIEvent>; 4],
     /// Built-in player trackers synchronized automatically with `event_bufs[0..2]` (or directly in `Headless`).
-    pub trackers: [Tracker; 2],
+    pub trackers: [Tracker; TRACKERS],
     /// Full omniscient PkAI log for replay archiving (optional, enabled via `record_log`).
     pub record_log: bool,
     pub full_log: Vec<PkAIEvent>,
@@ -192,7 +201,45 @@ pub struct BattleEngine {
     pub(super) queued_move_idx: [Option<usize>; 2],
 }
 
-#[derive(Clone, Debug)]
+/// Effective active ability ID, respecting `Gastro Acid` suppression and `Transform` `notransform` flag.
+#[inline]
+fn effective_ability<'a>(dex: &'a Dex, mon: &PokemonState) -> Option<&'a crate::dex::AbilityData> {
+    let ab = &dex.abilities[mon.ability_idx?];
+    if (mon.transformed && ab.no_transform) || (mon.gastro_acid && !ab.cant_suppress) {
+        return None;
+    }
+    Some(ab)
+}
+
+#[inline]
+pub(super) fn eff_ability_str<'a>(dex: &'a Dex, mon: &PokemonState) -> &'a str {
+    effective_ability(dex, mon).map_or("", |a| a.id.as_str())
+}
+
+#[inline]
+fn effective_item<'a>(
+    dex: &'a Dex,
+    magic_room: u8,
+    mon: &PokemonState,
+) -> Option<&'a crate::dex::ItemData> {
+    if magic_room > 0 {
+        return None;
+    }
+    let item = &dex.items[mon.active_item_idx()?];
+    if !item.ignore_klutz
+        && effective_ability(dex, mon).is_some_and(|a| a.rule == AbilityRule::Klutz)
+    {
+        return None;
+    }
+    Some(item)
+}
+
+#[inline]
+pub(super) fn eff_item_str<'a>(dex: &'a Dex, magic_room: u8, mon: &PokemonState) -> &'a str {
+    effective_item(dex, magic_room, mon).map_or("", |i| i.id.as_str())
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct QueuedAction {
     pub(super) side: usize,
     pub(super) order: u16,
@@ -202,7 +249,7 @@ pub(super) struct QueuedAction {
     pub(super) kind: QueuedKind,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) enum QueuedKind {
     BeforeTurnMove {
         mon_id: u8,
@@ -228,7 +275,39 @@ pub(super) enum QueuedKind {
     },
 }
 
-impl BattleEngine {
+enum ActionMask<'a> {
+    Preview(&'a [bool; PREVIEW_ACTION_DIM]),
+    Battle(u16),
+}
+
+#[inline]
+fn unpack_actions(bits: u16) -> [bool; BATTLE_ACTION_DIM] {
+    std::array::from_fn(|i| bits & (1 << i) != 0)
+}
+
+/// Select a uniform legal action in codec order with exactly one policy RNG draw.
+#[inline]
+fn sample_action(bits: u16, rng: &mut Rng) -> usize {
+    let rank = rng.random(bits.count_ones());
+    #[cfg(all(target_arch = "x86_64", target_feature = "bmi2"))]
+    {
+        // Deposit a single bit at the rank-th legal position. This build
+        // already requires BMI2, so no per-action CPU detection is needed.
+        // SAFETY: this branch is compiled only with the bmi2 target feature.
+        unsafe { std::arch::x86_64::_pdep_u32(1 << rank, u32::from(bits)) }.trailing_zeros()
+            as usize
+    }
+    #[cfg(not(all(target_arch = "x86_64", target_feature = "bmi2")))]
+    {
+        let mut remaining = bits;
+        for _ in 0..rank {
+            remaining &= remaining - 1;
+        }
+        remaining.trailing_zeros() as usize
+    }
+}
+
+impl BattleCore<2> {
     pub fn new_from_teams(
         dex: Arc<Dex>,
         config: RulesetConfig,
@@ -266,6 +345,143 @@ impl BattleEngine {
         rng: Rng,
     ) -> Result<Self, String> {
         Self::new_from_sets_with_mode(dex, config, sets, rng, false, EmitMode::Headless)
+    }
+}
+
+impl<const TRACKERS: usize> BattleCore<TRACKERS> {
+    /// Construct a zero-buffer headless `BattleEngine` directly from precompiled team templates.
+    pub fn new_headless_from_templates(
+        dex: Arc<Dex>,
+        config: RulesetConfig,
+        sets: [&[crate::ruleset::CompiledMonTemplate]; 2],
+        mut rng: Rng,
+    ) -> Result<Self, String> {
+        const {
+            assert!(TRACKERS == 0 || TRACKERS == 2);
+        }
+        let active_slots = config.shape.active_slots as usize;
+        let team_cap = config.shape.team_size as usize;
+        let bring = config.shape.bring_size as usize;
+        let mut sides_vec = Vec::with_capacity(2);
+        for side_sets in sets {
+            let mut mons = Vec::with_capacity(side_sets.len().min(team_cap));
+            for (i, t) in side_sets.iter().take(team_cap).enumerate() {
+                mons.push(t.instantiate(i as u8, &mut rng));
+            }
+            if mons.len() < bring {
+                return Err(format!(
+                    "team has {} pokemon, need at least {bring}",
+                    mons.len()
+                ));
+            }
+            sides_vec.push(SideState::new(mons, active_slots));
+        }
+        let sides: [SideState; 2] = sides_vec.try_into().unwrap();
+        let state = BattleState {
+            phase: Phase::TeamPreview,
+            sides,
+            field: FieldState::default(),
+            winner: None,
+            end_reason: None,
+            last_fainted_side: None,
+        };
+        let mut engine = Self {
+            dex,
+            config,
+            state,
+            rng,
+            emit_mode: if TRACKERS == 0 {
+                EmitMode::OutcomeOnly
+            } else {
+                EmitMode::Headless
+            },
+            event_bufs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            trackers: std::array::from_fn(Tracker::new),
+            record_log: false,
+            full_log: Vec::new(),
+            pending_queue: Vec::new(),
+            mid_turn_pivot: false,
+            queue_has_more: false,
+            pending_instruct_side: None,
+            round_used_this_turn: false,
+            cached_speed: [0, 0],
+            queued_move_idx: [None, None],
+        };
+        if TRACKERS != 0 {
+            engine.emit_initial_events();
+        }
+        Ok(engine)
+    }
+
+    /// Reset a headless `BattleEngine` in-place from precompiled team templates, reusing all
+    /// `Vec` capacities (`pokemon`, `party_order`, `active`, `pending_queue`, `trackers`).
+    pub fn reset_headless_in_place(
+        &mut self,
+        dex: &Dex,
+        sets: [&[crate::ruleset::CompiledMonTemplate]; 2],
+        mut rng: Rng,
+    ) -> Result<(), String> {
+        debug_assert_ne!(self.emit_mode, EmitMode::Full);
+        let active_slots = self.config.shape.active_slots as usize;
+        let team_cap = self.config.shape.team_size as usize;
+        let bring = self.config.shape.bring_size as usize;
+        for (side_i, side_sets) in sets.into_iter().enumerate() {
+            let count = side_sets.len().min(team_cap);
+            if count < bring {
+                return Err(format!("team has {count} pokemon, need at least {bring}"));
+            }
+            let side = &mut self.state.sides[side_i];
+            side.transform_snapshot = None;
+            side.pokemon.clear();
+            for (i, t) in side_sets.iter().take(team_cap).enumerate() {
+                side.pokemon.push(t.instantiate(i as u8, &mut rng));
+            }
+            side.party_order.clear();
+            side.active.clear();
+            side.active.resize(active_slots, None);
+            side.mega_used = false;
+            side.stealth_rock = false;
+            side.spikes = 0;
+            side.toxic_spikes = 0;
+            side.sticky_web = false;
+            side.reflect = 0;
+            side.light_screen = 0;
+            side.aurora_veil = 0;
+            side.tailwind = 0;
+            side.safeguard = 0;
+            side.wish_turns = 0;
+            side.wish_hp = 0;
+            side.healing_wish = false;
+            side.pending_shed_tail_sub = 0;
+            side.total_fainted = 0;
+            side.pending_force_switch = false;
+            side.quick_guard = false;
+            side.wide_guard = false;
+            side.revival_blessing_pending = false;
+            side.pending_baton_pass = false;
+            side.future_sight_turns = 0;
+            side.future_sight_source_side = 0;
+            side.future_sight_source_mon = 0;
+        }
+        self.state.phase = Phase::TeamPreview;
+        self.state.field = FieldState::default();
+        self.state.winner = None;
+        self.state.end_reason = None;
+        self.state.last_fainted_side = None;
+        self.rng = rng;
+        self.pending_queue.clear();
+        self.mid_turn_pivot = false;
+        self.queue_has_more = false;
+        self.pending_instruct_side = None;
+        self.round_used_this_turn = false;
+        self.cached_speed = [0, 0];
+        self.queued_move_idx = [None, None];
+        if TRACKERS != 0 && self.emit_mode == EmitMode::Headless {
+            self.trackers[0].reset_headless();
+            self.trackers[1].reset_headless();
+            self.emit_initial_events_with_dex(dex);
+        }
+        Ok(())
     }
 
     fn new_from_sets_with_mode(
@@ -312,7 +528,7 @@ impl BattleEngine {
             rng,
             emit_mode,
             event_bufs: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
-            trackers: [Tracker::new(0), Tracker::new(1)],
+            trackers: std::array::from_fn(Tracker::new),
             record_log: record_log && emit_mode == EmitMode::Full,
             full_log: Vec::new(),
             pending_queue: Vec::new(),
@@ -329,35 +545,26 @@ impl BattleEngine {
 
     /// Effective active ability ID, respecting `Gastro Acid` suppression and `Transform` `notransform` flag.
     #[inline]
+    pub(super) fn eff_ability_rule(&self, mon: &PokemonState) -> AbilityRule {
+        effective_ability(&self.dex, mon).map_or(AbilityRule::Absent, |a| a.rule)
+    }
+
+    #[inline]
+    pub(super) fn eff_item_rule(&self, mon: &PokemonState) -> ItemRule {
+        effective_item(&self.dex, self.state.field.magic_room, mon)
+            .map_or(ItemRule::Absent, |i| i.rule)
+    }
+
+    #[inline]
     pub(super) fn eff_ability_id(&self, mon: &PokemonState) -> &str {
-        let Some(ab_idx) = mon.ability_idx else {
-            return "";
-        };
-        let ab = &self.dex.abilities[ab_idx];
-        if mon.transformed && ab.no_transform {
-            return "";
-        }
-        if mon.gastro_acid && !ab.cant_suppress {
-            return "";
-        }
-        ab.id.as_str()
+        eff_ability_str(&self.dex, mon)
     }
 
     /// Effective active item ID for item effects, respecting `Klutz` and `Magic Room`
     /// (`ignore_klutz` items like `Ability Shield` remain active under `Klutz`).
     #[inline]
     pub(super) fn eff_item_id(&self, mon: &PokemonState) -> &str {
-        if mon.item_consumed || self.state.field.magic_room > 0 {
-            return "";
-        }
-        let Some(it_idx) = mon.item_idx else {
-            return "";
-        };
-        let item = &self.dex.items[it_idx];
-        if !item.ignore_klutz && self.eff_ability_id(mon) == "klutz" {
-            return "";
-        }
-        item.id.as_str()
+        eff_item_str(&self.dex, self.state.field.magic_room, mon)
     }
 
     /// Consume a Pokémon's held item, recording `last_item_idx` and `used_item_this_turn`
@@ -379,7 +586,22 @@ impl BattleEngine {
         Some(it_idx)
     }
 
+    /// Read the canonical name only when an event consumer needs it.
+    fn reveal_current_ability(&mut self, side: usize, mon_id: u8) {
+        self.emit_public(|engine| PkAIEvent::RevealAbility {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            ability: engine.state.sides[side].pokemon[mon_id as usize]
+                .ability_id(&engine.dex)
+                .to_string(),
+        });
+    }
+
     pub(super) fn emit_to(&mut self, viewer_idx: usize, ev: PkAIEvent) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
         if viewer_idx < 2 {
             self.trackers[viewer_idx].feed(&ev, &self.dex);
         }
@@ -417,7 +639,221 @@ impl BattleEngine {
         }
     }
 
-    pub(super) fn emit_public(&mut self, ev: PkAIEvent) {
+    #[inline]
+    fn remap_mon_for_opp(&self, side: usize, mon_id: u8) -> u8 {
+        if let Some((true_id, fake_id)) = self.active_illusion_pair(side) {
+            if true_id.as_u8() == mon_id {
+                return fake_id.as_u8();
+            }
+        }
+        mon_id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn emit_damage(
+        &mut self,
+        side: usize,
+        mon_id: u8,
+        hp_num: u16,
+        hp_den: u16,
+        source: &str,
+        crit: bool,
+        effectiveness: i8,
+    ) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
+        if self.emit_mode == EmitMode::Headless {
+            let opp = 1 - side;
+            let (q_num, q_den) =
+                crate::pkai::public_hp_fraction(hp_num, hp_den, self.config.hp_rounding());
+            let opp_mid = self.remap_mon_for_opp(side, mon_id);
+            self.trackers[side].feed_damage_fast(side, mon_id, hp_num, hp_den, crit, effectiveness);
+            self.trackers[opp].feed_damage_fast(side, opp_mid, q_num, q_den, crit, effectiveness);
+            return;
+        }
+        self.emit_public(|_| PkAIEvent::Damage {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            hp_num,
+            hp_den,
+            source: source.to_string(),
+            source_ref: None,
+            crit,
+            effectiveness,
+        });
+    }
+
+    #[inline]
+    pub(super) fn emit_heal(
+        &mut self,
+        side: usize,
+        mon_id: u8,
+        hp_num: u16,
+        hp_den: u16,
+        source: &str,
+    ) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
+        if self.emit_mode == EmitMode::Headless {
+            let opp = 1 - side;
+            let (q_num, q_den) =
+                crate::pkai::public_hp_fraction(hp_num, hp_den, self.config.hp_rounding());
+            let opp_mid = self.remap_mon_for_opp(side, mon_id);
+            self.trackers[side].feed_heal_fast(side, mon_id, hp_num, hp_den);
+            self.trackers[opp].feed_heal_fast(side, opp_mid, q_num, q_den);
+            return;
+        }
+        self.emit_public(|_| PkAIEvent::Heal {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            hp_num,
+            hp_den,
+            source: source.to_string(),
+        });
+    }
+
+    #[inline]
+    pub(super) fn emit_status(
+        &mut self,
+        side: usize,
+        mon_id: u8,
+        status: crate::state::Status,
+        source: &str,
+    ) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
+        if self.emit_mode == EmitMode::Headless {
+            let opp = 1 - side;
+            let opp_mid = self.remap_mon_for_opp(side, mon_id);
+            self.trackers[side].feed_status_fast(side, mon_id, status);
+            self.trackers[opp].feed_status_fast(side, opp_mid, status);
+            return;
+        }
+        self.emit_public(|_| PkAIEvent::Status {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            status: pk_status(status.as_str()),
+            source: source.to_string(),
+            duration: None,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn emit_switch(
+        &mut self,
+        side: usize,
+        mon_id: u8,
+        disguised_as: Option<u8>,
+        apparent_sp_idx: usize,
+        hp_num: u16,
+        hp_den: u16,
+        status: crate::state::Status,
+        reason: &str,
+    ) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
+        if self.emit_mode == EmitMode::Headless {
+            let opp = 1 - side;
+            let (q_num, q_den) =
+                crate::pkai::public_hp_fraction(hp_num, hp_den, self.config.hp_rounding());
+            let opp_mid = disguised_as.unwrap_or(mon_id);
+            let dex = &self.dex;
+            self.trackers[side].feed_switch_fast(
+                side,
+                0,
+                mon_id,
+                disguised_as.is_some(),
+                apparent_sp_idx,
+                hp_num,
+                hp_den,
+                status,
+                dex,
+            );
+            self.trackers[opp].feed_switch_fast(
+                side,
+                0,
+                opp_mid,
+                false,
+                apparent_sp_idx,
+                q_num,
+                q_den,
+                status,
+                dex,
+            );
+            return;
+        }
+        self.emit_public(|engine| PkAIEvent::Switch {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            disguised_as: disguised_as.map(pk_mon),
+            species: engine.dex.species[apparent_sp_idx].id.clone(),
+            hp_num,
+            hp_den,
+            status: pk_status_opt(status.as_str()),
+            reason: reason.to_string(),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub(super) fn emit_move(
+        &mut self,
+        side: usize,
+        mon_id: u8,
+        move_idx: usize,
+        target_side: Option<usize>,
+        spread: bool,
+        failed: bool,
+    ) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
+        if self.emit_mode == EmitMode::Headless {
+            let opp = 1 - side;
+            let opp_mid = self.remap_mon_for_opp(side, mon_id);
+            let dex = &self.dex;
+            self.trackers[side].feed_move_fast(side, mon_id, move_idx, spread, failed, dex);
+            self.trackers[opp].feed_move_fast(side, opp_mid, move_idx, spread, failed, dex);
+            return;
+        }
+        let targets = match target_side {
+            Some(ts) => vec![crate::pkai::TargetRef {
+                side: pk_side(ts),
+                slot: Slot::A,
+            }],
+            None => Vec::new(),
+        };
+        self.emit_public(|engine| PkAIEvent::Move {
+            side: pk_side(side),
+            slot: Slot::A,
+            mon_id: pk_mon(mon_id),
+            move_id: engine.dex.moves[move_idx].id.clone(),
+            targets,
+            spread,
+            failed,
+        });
+    }
+
+    /// Event construction can allocate strings or lists. Keep the builder pure:
+    /// outcome rollouts skip it entirely, including argument evaluation.
+    #[inline(always)]
+    pub(super) fn emit_public(&mut self, build: impl FnOnce(&Self) -> PkAIEvent) {
+        if TRACKERS != 0 && self.emit_mode != EmitMode::OutcomeOnly {
+            self.deliver_public(build(self));
+        }
+    }
+
+    fn deliver_public(&mut self, ev: PkAIEvent) {
         let hp_rounding = self.config.hp_rounding();
         let ots = self.config.open_team_sheets;
         let ill0 = self.active_illusion_pair(0);
@@ -481,6 +917,31 @@ impl BattleEngine {
         }
     }
 
+    fn emit_initial_events_with_dex(&mut self, dex: &Dex) {
+        if self.emit_mode == EmitMode::Headless {
+            let spec = self.config.to_spec();
+            let p0 = self.state.sides[0].pokemon.as_slice();
+            let p1 = self.state.sides[1].pokemon.as_slice();
+            self.trackers[0].init_headless_battle(
+                self.config.shape,
+                self.config.open_team_sheets,
+                spec.clone(),
+                [p0, p1],
+                dex,
+            );
+            self.trackers[1].init_headless_battle(
+                self.config.shape,
+                self.config.open_team_sheets,
+                spec,
+                [p0, p1],
+                dex,
+            );
+            self.emit_requests();
+            return;
+        }
+        self.emit_initial_events();
+    }
+
     fn emit_initial_events(&mut self) {
         if self.emit_mode == EmitMode::Headless {
             let spec = self.config.to_spec();
@@ -513,7 +974,7 @@ impl BattleEngine {
             viewer: Viewer::Omniscient,
             seed: self.rng.showdown_seed(),
         };
-        self.emit_public(omniscient_start);
+        self.emit_public(|_| omniscient_start);
 
         let p1_team = self.state.sides[0]
             .pokemon
@@ -525,7 +986,7 @@ impl BattleEngine {
             .iter()
             .map(|p| p.to_preview_mon(&self.dex, true))
             .collect();
-        self.emit_public(PkAIEvent::TeamPreview {
+        self.emit_public(|_| PkAIEvent::TeamPreview {
             teams: [p1_team, p2_team],
         });
         self.emit_requests();
@@ -546,6 +1007,9 @@ impl BattleEngine {
             return mask;
         }
         let n = self.state.sides[side].pokemon.len() as u8;
+        if n >= 6 {
+            return [true; PREVIEW_ACTION_DIM];
+        }
         for (idx, slot) in mask.iter_mut().enumerate() {
             if let Some([a, b, c]) = preview_index_to_order(idx) {
                 if a < n && b < n && c < n {
@@ -557,32 +1021,37 @@ impl BattleEngine {
     }
 
     pub fn legal_battle_mask(&self, side: usize) -> [bool; BATTLE_ACTION_DIM] {
-        let mut mask = [false; BATTLE_ACTION_DIM];
+        unpack_actions(self.legal_battle_bits(side))
+    }
+
+    /// Same bit positions as the public singles action codec.
+    pub fn legal_battle_bits(&self, side: usize) -> u16 {
+        let mut mask = 0u16;
         match self.state.phase {
             Phase::TeamPreview | Phase::Terminal => {
-                mask[ACT_NOOP] = true;
+                mask |= 1 << (ACT_NOOP);
                 return mask;
             }
             Phase::ForceSwitch => {
                 if !self.state.sides[side].pending_force_switch {
-                    mask[ACT_NOOP] = true;
+                    mask |= 1 << (ACT_NOOP);
                     return mask;
                 }
                 if self.state.sides[side].revival_blessing_pending {
                     for p in &self.state.sides[side].pokemon {
                         if p.brought && p.fainted && (p.mon_id as usize) < 6 {
-                            mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                            mask |= 1 << (ACT_SWITCH_BASE + p.mon_id as usize);
                         }
                     }
                 } else {
                     for p in &self.state.sides[side].pokemon {
                         if p.brought && !p.fainted && !p.is_active && (p.mon_id as usize) < 6 {
-                            mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                            mask |= 1 << (ACT_SWITCH_BASE + p.mon_id as usize);
                         }
                     }
                 }
-                if !mask.iter().any(|&x| x) {
-                    mask[ACT_NOOP] = true;
+                if mask == 0 {
+                    mask |= 1 << (ACT_NOOP);
                 }
                 return mask;
             }
@@ -590,12 +1059,12 @@ impl BattleEngine {
         }
 
         let Some(active) = self.state.sides[side].active_mon(0) else {
-            mask[ACT_NOOP] = true;
+            mask |= 1 << (ACT_NOOP);
             return mask;
         };
         // Recharge turn (`Hyper Beam`, `Giga Impact`, etc.): ONLY slot 0 (`move 1` = `recharge`), no switch/Mega!
         if active.must_recharge {
-            mask[ACT_MOVE_BASE] = true;
+            mask |= 1 << (ACT_MOVE_BASE);
             return mask;
         }
         // Locked multi-turn move (`Outrage`, `Thrash`, `Petal Dance`, `Raging Fury`, `Uproar`, two-turn charge):
@@ -603,7 +1072,7 @@ impl BattleEngine {
         if active.locked_move_turns > 0 {
             if let Some(lslot) = active.locked_move_slot {
                 if (lslot as usize) < 4 {
-                    mask[ACT_MOVE_BASE + lslot as usize] = true;
+                    mask |= 1 << (ACT_MOVE_BASE + lslot as usize);
                     return mask;
                 }
             }
@@ -612,9 +1081,9 @@ impl BattleEngine {
             if let Some(uslot) = active
                 .moves_slice()
                 .iter()
-                .position(|ms| self.dex.moves[ms.move_idx].id == "uproar")
+                .position(|ms| self.dex.moves[ms.index()].id == "uproar")
             {
-                mask[ACT_MOVE_BASE + uslot] = true;
+                mask |= 1 << (ACT_MOVE_BASE + uslot);
                 return mask;
             }
         }
@@ -622,12 +1091,12 @@ impl BattleEngine {
             if let Some(tslot) = active
                 .moves_slice()
                 .iter()
-                .position(|ms| ms.move_idx == tt_idx)
+                .position(|ms| ms.index() == tt_idx)
             {
-                mask[ACT_MOVE_BASE + tslot] = true;
+                mask |= 1 << (ACT_MOVE_BASE + tslot);
             } else {
                 // E.g. Copycat called a two-turn charge move not in mon's 4 slots (`getMoves(lockedMove)` -> slot 0)
-                mask[ACT_MOVE_BASE] = true;
+                mask |= 1 << (ACT_MOVE_BASE);
             }
             return mask;
         }
@@ -635,7 +1104,8 @@ impl BattleEngine {
             .config
             .can_mega_evolve(&self.dex, active, self.state.sides[side].mega_used)
             .is_some();
-        let has_av = self.eff_item_id(active) == "assaultvest";
+        let item = self.eff_item_rule(active);
+        let has_av = item == ItemRule::AssaultVest;
         let taunted = active.taunt_turns > 0;
         let gravity = self.state.field.gravity > 0;
         let throat_chopped = active.throat_chop_turns > 0;
@@ -662,10 +1132,25 @@ impl BattleEngine {
             .filter(|om| !om.fainted && om.imprison);
 
         let has_choice_item = matches!(
-            self.eff_item_id(active),
-            "choiceband" | "choicespecs" | "choicescarf"
+            item,
+            ItemRule::ChoiceBand | ItemRule::ChoiceSpecs | ItemRule::ChoiceScarf
         );
-        let mut any_move = false;
+        let mut blocked = 0;
+        if has_av || taunted {
+            blocked |= restrictions::STATUS;
+        }
+        if gravity {
+            blocked |= restrictions::GRAVITY;
+        }
+        if throat_chopped {
+            blocked |= restrictions::SOUND;
+        }
+        if heal_blocked {
+            blocked |= restrictions::HEAL;
+        }
+        if active.active_move_actions > 0 {
+            blocked |= restrictions::OPENING;
+        }
         for (slot, ms) in active.moves_slice().iter().enumerate() {
             if ms.pp == 0 || ms.disabled {
                 continue;
@@ -678,36 +1163,26 @@ impl BattleEngine {
                 }
             }
             if let Some(em) = encore_midx {
-                if ms.move_idx != em {
+                if ms.index() != em {
                     continue;
                 }
             }
-            if disable_midx == Some(ms.move_idx) || torment_midx == Some(ms.move_idx) {
+            if disable_midx == Some(ms.index()) || torment_midx == Some(ms.index()) {
                 continue;
             }
             if let Some(om) = opp_imprison_mon {
-                if om
-                    .moves_slice()
-                    .iter()
-                    .any(|oms| oms.move_idx == ms.move_idx)
-                {
+                if om.moves_slice().iter().any(|oms| oms.index() == ms.index()) {
                     continue;
                 }
             }
-            let md = &self.dex.moves[ms.move_idx];
-            if md.cant_use_twice && active.last_move_idx == Some(ms.move_idx) {
-                continue;
-            }
-            if md.category == MoveCategory::Status && (has_av || taunted) {
-                continue;
-            }
-            if matches!(md.id.as_str(), "firstimpression" | "fakeout")
-                && active.active_move_actions > 0
+            let flags = self.dex.move_restrictions[ms.index()];
+            if flags & blocked != 0
+                || (flags & restrictions::NO_REPEAT != 0
+                    && active.last_move_idx == Some(ms.index()))
             {
                 continue;
             }
-            // Champions `lastresort` `onDisableMove`: disabled unless >= 2 moves and all other moves used
-            if md.id == "lastresort" {
+            if flags & restrictions::LAST_RESORT != 0 {
                 let n = active.num_moves as usize;
                 let all_others_used =
                     n >= 2 && (0..n).all(|j| j == slot || ((active.move_used_mask >> j) & 1) != 0);
@@ -715,30 +1190,19 @@ impl BattleEngine {
                     continue;
                 }
             }
-            if gravity && md.gravity_blocked {
-                continue;
-            }
-            if throat_chopped && md.sound {
-                continue;
-            }
-            if heal_blocked && md.heal_flag {
-                continue;
-            }
-            mask[ACT_MOVE_BASE + slot] = true;
-            any_move = true;
-            if can_mega {
-                mask[ACT_MEGA_MOVE_BASE + slot] = true;
-            }
+            mask |= 1 << (ACT_MOVE_BASE + slot);
         }
-        if !any_move {
-            mask[ACT_STRUGGLE] = true;
+        if mask == 0 {
+            mask |= 1 << ACT_STRUGGLE;
+        } else if can_mega {
+            mask |= mask << (ACT_MEGA_MOVE_BASE - ACT_MOVE_BASE);
         }
 
         // Legal switches (Shed Shell always escapes trapping)
         if !self.is_trapped(side) {
             for p in &self.state.sides[side].pokemon {
                 if p.brought && !p.fainted && !p.is_active && (p.mon_id as usize) < 6 {
-                    mask[ACT_SWITCH_BASE + p.mon_id as usize] = true;
+                    mask |= 1 << (ACT_SWITCH_BASE + p.mon_id as usize);
                 }
             }
         }
@@ -751,8 +1215,8 @@ impl BattleEngine {
             return false;
         };
         if active.fainted
-            || self.eff_item_id(active) == "shedshell"
-            || self.eff_ability_id(active) == "runaway"
+            || self.eff_item_rule(active) == ItemRule::ShedShell
+            || self.eff_ability_rule(active) == AbilityRule::RunAway
             || active.has_type(TypeId::Ghost)
         {
             return false;
@@ -771,8 +1235,8 @@ impl BattleEngine {
         let opp = 1 - side;
         if let Some(opp_mon) = self.state.sides[opp].active_mon(0) {
             if !opp_mon.fainted
-                && self.eff_ability_id(opp_mon) == "shadowtag"
-                && self.eff_ability_id(active) != "shadowtag"
+                && self.eff_ability_rule(opp_mon) == AbilityRule::ShadowTag
+                && self.eff_ability_rule(active) != AbilityRule::ShadowTag
             {
                 return true;
             }
@@ -806,30 +1270,24 @@ impl BattleEngine {
     }
 
     pub(super) fn emit_requests(&mut self) {
+        if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
+            return;
+        }
         if self.state.phase == Phase::Terminal {
             return;
         }
         if self.emit_mode == EmitMode::Headless {
             for side in 0..2 {
                 let pmask = self.legal_preview_mask(side);
-                let bmask = if self.state.phase == Phase::TeamPreview {
-                    [false; BATTLE_ACTION_DIM]
+                let bits = if self.state.phase == Phase::TeamPreview {
+                    0
                 } else {
-                    self.legal_battle_mask(side)
+                    self.legal_battle_bits(side)
                 };
-                let mut legal_move_mask = 0u8;
-                for ms in 0..4 {
-                    if bmask[ACT_MOVE_BASE + ms] {
-                        legal_move_mask |= 1u8 << ms;
-                    }
-                }
-                let mut legal_switch_mask = 0u8;
-                for mid in 0..6 {
-                    if bmask[ACT_SWITCH_BASE + mid] {
-                        legal_switch_mask |= 1u8 << mid;
-                    }
-                }
-                let can_mega = (0..4).any(|ms| bmask[ACT_MEGA_MOVE_BASE + ms]);
+                let bmask = unpack_actions(bits);
+                let legal_move_mask = ((bits >> ACT_MOVE_BASE) & 15) as u8;
+                let legal_switch_mask = ((bits >> ACT_SWITCH_BASE) & 63) as u8;
+                let can_mega = bits & (15 << ACT_MEGA_MOVE_BASE) != 0;
                 let locked_or_recharge = self.state.sides[side].active_mon(0).is_some_and(|p| {
                     p.must_recharge
                         || p.locked_move_turns > 0
@@ -937,7 +1395,7 @@ impl BattleEngine {
                         let mpp: Vec<(String, u8)> = p
                             .moves_slice()
                             .iter()
-                            .map(|ms| (self.dex.moves[ms.move_idx].id.clone(), ms.pp))
+                            .map(|ms| (self.dex.moves[ms.index()].id.clone(), ms.pp))
                             .collect();
                         if !mpp.is_empty() {
                             own_move_pp.push((pk_mon(aid), mpp));
@@ -984,41 +1442,92 @@ impl BattleEngine {
     /// Step with quantized integer actions `[a0, a1]`:
     /// - During `TeamPreview`: `0..120` preview indices.
     /// - During `Turn` / `ForceSwitch`: `0..16` battle action indices.
+    #[inline]
     pub fn step_indices(&mut self, actions: [usize; 2]) -> Result<(), String> {
+        let dex = Arc::clone(&self.dex);
+        self.step_indices_with_dex(&dex, actions)
+    }
+
+    /// Zero-`Arc::clone` variant for `VecEngine` Rayon workers sharing `&Dex`.
+    pub fn step_indices_with_dex(&mut self, dex: &Dex, actions: [usize; 2]) -> Result<(), String> {
+        self.step_packed(dex, |side, _| actions[side])
+    }
+
+    /// Choose both actions using freshly computed legal masks, then validate and step.
+    /// The policy receives both sides in order, including forced no-ops. Pass the engine's dex.
+    pub fn step_with_policy(
+        &mut self,
+        dex: &Dex,
+        mut choose: impl FnMut(usize, &[bool]) -> usize,
+    ) -> Result<(), String> {
+        self.step_packed(dex, |side, mask| match mask {
+            ActionMask::Preview(mask) => choose(side, mask),
+            ActionMask::Battle(bits) => choose(side, &unpack_actions(bits)),
+        })
+    }
+
+    /// Uniform legal rollout with a policy RNG independent of battle mechanics.
+    pub fn step_random(&mut self, dex: &Dex, rng: &mut Rng) -> Result<(), String> {
+        self.step_packed(dex, |_, mask| match mask {
+            ActionMask::Battle(bits) => sample_action(bits, rng),
+            ActionMask::Preview(mask) => {
+                let n = mask.iter().filter(|&&x| x).count();
+                if n == 0 {
+                    return PREVIEW_ACTION_DIM;
+                }
+                let rank = rng.random(n as u32) as usize;
+                if n == PREVIEW_ACTION_DIM {
+                    rank
+                } else {
+                    mask.iter()
+                        .enumerate()
+                        .filter(|(_, x)| **x)
+                        .nth(rank)
+                        .unwrap()
+                        .0
+                }
+            }
+        })
+    }
+
+    fn step_packed(
+        &mut self,
+        dex: &Dex,
+        mut choose: impl FnMut(usize, ActionMask<'_>) -> usize,
+    ) -> Result<(), String> {
         match self.state.phase {
             Phase::Terminal => Ok(()),
             Phase::TeamPreview => {
-                let mut orders: [Vec<MonId>; 2] = [Vec::new(), Vec::new()];
-                for (side, order_slot) in orders.iter_mut().enumerate() {
+                let mut orders = [[0u8; 3]; 2];
+                for (side, order) in orders.iter_mut().enumerate() {
                     let mask = self.legal_preview_mask(side);
-                    if actions[side] >= PREVIEW_ACTION_DIM || !mask[actions[side]] {
-                        return Err(format!(
-                            "illegal preview action {} for side {}",
-                            actions[side], side
-                        ));
+                    let action = choose(side, ActionMask::Preview(&mask));
+                    if action >= PREVIEW_ACTION_DIM || !mask[action] {
+                        return Err(format!("illegal preview action {action} for side {side}"));
                     }
-                    *order_slot = preview_index_to_order(actions[side])
-                        .unwrap()
-                        .into_iter()
-                        .map(pk_mon)
-                        .collect();
+                    *order = preview_index_to_order(action).unwrap();
                 }
-                let [o0, o1] = orders;
-                self.step_actions([
-                    PkAIAction::TeamSelect { order: o0 },
-                    PkAIAction::TeamSelect { order: o1 },
-                ])
+                if TRACKERS == 0 || self.emit_mode != EmitMode::Full {
+                    return self.resolve_team_preview_orders(orders);
+                }
+                self.step_actions_with_dex(
+                    dex,
+                    orders.map(|order| PkAIAction::TeamSelect {
+                        order: order.into_iter().map(pk_mon).collect(),
+                    }),
+                )
             }
             Phase::Turn | Phase::ForceSwitch => {
                 let mut parsed = [PkAIAction::Noop, PkAIAction::Noop];
                 for (side, slot) in parsed.iter_mut().enumerate() {
-                    let mask = self.legal_battle_mask(side);
+                    let mask = self.legal_battle_bits(side);
+                    let action = choose(side, ActionMask::Battle(mask));
                     let act_i = if self.needs_action(side) {
-                        actions[side]
+                        action
                     } else {
                         ACT_NOOP
                     };
-                    if act_i >= BATTLE_ACTION_DIM || !mask[act_i] {
+                    if act_i >= BATTLE_ACTION_DIM || mask & (1 << act_i) == 0 {
                         return Err(format!(
                             "illegal battle action {} for side {} in phase {:?}",
                             act_i, side, self.state.phase
@@ -1026,18 +1535,28 @@ impl BattleEngine {
                     }
                     *slot = singles_63::decode_battle_action(act_i, self.config.gimmick).unwrap();
                 }
-                self.step_actions(parsed)
+                self.step_actions_with_dex(dex, parsed)
             }
         }
     }
 
     /// Step with canonical `PkAIAction` pair `[a0, a1]`.
+    #[inline]
     pub fn step_actions(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
+        let dex = Arc::clone(&self.dex);
+        self.step_actions_with_dex(&dex, actions)
+    }
+
+    pub(super) fn step_actions_with_dex(
+        &mut self,
+        dex: &Dex,
+        actions: [PkAIAction; 2],
+    ) -> Result<(), String> {
         if self.state.phase == Phase::Terminal {
             return Ok(());
         }
         // Record private Choice events strictly for own viewer & omniscient replay (never opponent!)
-        if self.emit_mode == EmitMode::Full {
+        if TRACKERS != 0 && self.emit_mode == EmitMode::Full {
             for (side, action) in actions.iter().enumerate() {
                 if self.needs_action(side) {
                     let ev = PkAIEvent::Choice {
@@ -1052,8 +1571,8 @@ impl BattleEngine {
         match self.state.phase {
             Phase::Terminal => Ok(()),
             Phase::TeamPreview => self.resolve_team_preview(actions),
-            Phase::ForceSwitch => self.resolve_force_switch(actions),
-            Phase::Turn => self.resolve_turn(actions),
+            Phase::ForceSwitch => self.resolve_force_switch(dex, actions),
+            Phase::Turn => self.resolve_turn(dex, actions),
         }
     }
 }
@@ -1062,6 +1581,25 @@ impl BattleEngine {
 mod tests {
     use super::*;
     use crate::encode::encode_tracker;
+
+    #[test]
+    fn packed_actions_preserve_codec_order_and_rng_draws() {
+        let mut rng = Rng::from_u64(42);
+        let mut reference = rng.clone();
+        for bits in 1..=u16::MAX {
+            let mask = unpack_actions(bits);
+            let mut legal = Vec::new();
+            for (index, enabled) in mask.into_iter().enumerate() {
+                assert_eq!(enabled, bits & (1 << index) != 0);
+                if enabled {
+                    legal.push(index);
+                }
+            }
+            let expected = legal[reference.random(legal.len() as u32) as usize];
+            assert_eq!(sample_action(bits, &mut rng), expected);
+        }
+        assert_eq!(rng.next_u32(), reference.next_u32());
+    }
 
     #[test]
     fn headless_mode_matches_full_mode_bit_exact() {
@@ -1089,6 +1627,22 @@ mod tests {
         )
         .unwrap();
 
+        let compile = |sets: &[TeamSet]| {
+            sets.iter()
+                .map(|set| headless.config.compile_team_set(set, &dex).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let (t0, t1) = (compile(&s0), compile(&s1));
+        let mut outcome = OutcomeEngine::new_headless_from_templates(
+            Arc::clone(&dex),
+            headless.config.clone(),
+            [&t0, &t1],
+            Rng::from_u64(12345),
+        )
+        .unwrap();
+        assert_eq!(outcome.emit_mode, EmitMode::OutcomeOnly);
+        assert!(outcome.trackers.is_empty());
+        assert!(std::mem::size_of::<OutcomeEngine>() < std::mem::size_of::<BattleEngine>());
         let mut step = 0usize;
         while full.state.phase != Phase::Terminal && step < 120 {
             for side in 0..2 {
@@ -1157,11 +1711,70 @@ mod tests {
             }
             full.step_indices(acts).unwrap();
             headless.step_indices(acts).unwrap();
+            outcome
+                .step_with_policy(&dex, |side, mask| {
+                    assert!(mask[acts[side]]);
+                    acts[side]
+                })
+                .unwrap();
+            assert_eq!(headless.state.phase, outcome.state.phase);
+            assert_eq!(headless.state.winner, outcome.state.winner);
+            assert_eq!(
+                headless.rng.clone().next_u32(),
+                outcome.rng.clone().next_u32()
+            );
+            assert!(outcome.event_bufs.iter().all(Vec::is_empty));
+            assert_eq!(
+                format!("{:?}", headless.state),
+                format!("{:?}", outcome.state)
+            );
             step += 1;
         }
         assert_eq!(full.state.phase, headless.state.phase);
         assert_eq!(full.state.winner, headless.state.winner);
         assert_eq!(full.rng.showdown_seed(), headless.rng.showdown_seed());
+    }
+
+    #[test]
+    fn transform_snapshot_restores_original_moves_and_clears_on_reset() {
+        let dex = Arc::new(
+            Dex::from_json(include_str!("../../tests/fixtures/mini_regmd_dex.json")).unwrap(),
+        );
+        let cfg = RulesetConfig::champions_singles_reg_md(false);
+        let team = "Charizard @ Charizardite Y\nAbility: Blaze\n- Flamethrower\n\nHeatran @ Leftovers\nAbility: Flash Fire\n- Flash Cannon\n\nScizor @ Choice Band\nAbility: Technician\n- Bullet Punch";
+        let sets = dex.parse_team(team, cfg.level_cap).unwrap();
+        let templates: Vec<_> = sets
+            .iter()
+            .map(|set| cfg.compile_team_set(set, &dex).unwrap())
+            .collect();
+        let teams = [templates.as_slice(); 2];
+        let mut engine =
+            OutcomeEngine::new_headless_from_templates(dex.clone(), cfg, teams, Rng::from_u64(0))
+                .unwrap();
+        for exit in 0..3 {
+            engine
+                .reset_headless_in_place(&dex, teams, Rng::from_u64(0))
+                .unwrap();
+            assert!(engine.state.sides[0].transform_snapshot.is_none());
+            engine.step_indices([0, 0]).unwrap();
+            let original = engine.state.sides[0].pokemon[0];
+            assert!(engine.transform_mon(0, 1, None));
+            engine.state.sides[0].pokemon[0].moves[0].pp = 0;
+            match exit {
+                0 => engine.switch_in_mon(0, 1, "switch", false),
+                1 => {
+                    engine.apply_direct_damage(0, original.hp, "test", false, 0);
+                }
+                _ => engine
+                    .reset_headless_in_place(&dex, teams, Rng::from_u64(0))
+                    .unwrap(),
+            }
+            let team = &engine.state.sides[0];
+            assert!(team.transform_snapshot.is_none());
+            assert!(!team.pokemon[0].transformed);
+            assert_eq!(team.pokemon[0].moves[0].pp, original.moves[0].pp);
+            assert_eq!(team.pokemon[0].species_idx, original.species_idx);
+        }
     }
 
     #[test]
@@ -1243,6 +1856,6 @@ mod tests {
         eng.advance_to_next_turn();
         assert_eq!(eng.state.phase, Phase::Terminal);
         assert_eq!(eng.state.winner, Some(0));
-        assert_eq!(eng.state.end_reason.as_deref(), Some("turn_limit"));
+        assert_eq!(eng.state.end_reason, Some("turn_limit"));
     }
 }

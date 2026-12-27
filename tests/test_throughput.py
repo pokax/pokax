@@ -454,7 +454,7 @@ def test_frame_preserves_ids_float_bits_and_reset_flags():
 def test_device_staging_matches_host_across_rollouts(buffers):
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
-    net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)
+    net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1, ordered_preview=buffers == 2)
     key = jax.random.PRNGKey(42)
     state = init_rnad_state(key, vocab, net, num_envs=5)
     teams = load_team_dir(default_teams_dir("regmd_train"))

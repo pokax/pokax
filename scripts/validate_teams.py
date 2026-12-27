@@ -17,8 +17,6 @@ import pokax  # noqa: E402
 from pokax.common.constants import default_teams_dir  # noqa: E402
 from pokax.common.ps_bridge import ShowdownRefClient, to_ps_id  # noqa: E402
 
-ILLUSION_SPECIES = {"zoroark", "zoroarkhisui"}
-
 
 def _parse_team_sets(text: str) -> List[Tuple[str, str, str, Tuple[str, ...]]]:
     """Extract (species_id, item_id, ability_id, sorted_move_ids) from Showdown export text."""
@@ -62,13 +60,11 @@ def validate_split(
 
     for path in files:
         text = path.read_text(encoding="utf-8").strip()
-        # 1. Check Illusion exclusion
+        # 1. Collect set diversity
         parsed_meta = _parse_team_sets(text)
         if len(parsed_meta) != 6:
             errors.append(f"{path}: expected 6 Pokemon, found {len(parsed_meta)}")
         for sp_id, it_id, ab_id, mv_ids in parsed_meta:
-            if sp_id in ILLUSION_SPECIES:
-                errors.append(f"{path}: contains disallowed Illusion species '{sp_id}'")
             species_sets[sp_id].add((it_id, ab_id, mv_ids))
 
         # 2. Pinned Showdown TeamValidator
@@ -78,7 +74,7 @@ def validate_split(
 
         # 3. Rust engine team parser (strictly Lv.50 Champions)
         try:
-            env.reset(text, text, seed=0)
+            env.reset(text, text, seed=0, official=True)
         except Exception as exc:
             errors.append(f"{path}: Rust engine failed to parse team: {exc}")
 

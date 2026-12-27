@@ -766,11 +766,13 @@ def test_full_checkpoint_resume_and_schema_validation(tmp_path: Path) -> None:
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-6, rtol=1e-6)
 
 
-def test_unified_rnad_actor_isolation_and_runner() -> None:
+@pytest.mark.parametrize("ordered", [False, True])
+def test_unified_rnad_actor_isolation_and_runner(ordered) -> None:
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     train_teams = load_team_dir(default_teams_dir("regmd_train"))[:4]
     cfg = BattleNetConfig(
+        ordered_preview=ordered,
         d_model=32, num_heads=4, num_layers=1, d_move=16, d_id_embed=8,
         critic_d_model=32, critic_num_heads=4, critic_num_layers=1, critic_history_mode="gru",
     )
@@ -783,11 +785,13 @@ def test_unified_rnad_actor_isolation_and_runner() -> None:
     r_sep = arena.play_match((shared.clone(), shared.clone()), (TEAM_PARITY_1, TEAM_PARITY_2), seed=42)
     assert r_shared == r_sep
 
-    # Preview returns canonical-60 action
+    # An ordered actor can select a reversed bench even when it is the only option.
     env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=2)
     p_obs = env.observe(0)
+    if ordered:
+        p_obs["preview_mask"] = np.arange(120) == 119
     pick = shared(p_obs, np.random.default_rng(0))
-    assert 0 <= pick < 120 and bool(CANONICAL_60_MASK[pick])
+    assert pick == 119 if ordered else 0 <= pick < 120 and bool(CANONICAL_60_MASK[pick])
 
     # Double-buffered rollout + unified update
     jit_upd = jax.jit(lambda s, b: rnad_update(s, b, tables, cfg, rnad_cfg))
@@ -1108,3 +1112,25 @@ def test_verify_replays_script_on_real_showdown_log(tmp_path: Path) -> None:
     report = audit_replay(env.dex, "gen9championsbssregmd-sample", "gen9championsbssregmd", public_lines, export_dir=tmp_path / "exported")
     assert report["ok"] is True and report["events"] >= 10
     assert len(read_pkai_jsonl(report["exported"])) == report["events"]
+
+
+@pytest.mark.parametrize("species", ["Zoroark", "Zoroark-Hisui"])
+def test_ordered_preview_illusion_pool(tmp_path, species):
+    from pokax.singles_63.action import encode_preview_order
+    from scripts.validate_teams import validate_split
+
+    env = pokax.make("champions_singles_regmd")
+    rest = load_team_dir(default_teams_dir("regmd_train"))[0].split("\n\n", 1)[1]
+    team = f"{species}\nAbility: Illusion\nEVs: 32 SpA / 32 Spe\nTimid Nature\n- Dark Pulse\n- U-turn\n\n{rest}"
+    (tmp_path / "team.txt").write_text(team)
+    with ShowdownRefClient() as client:
+        _, errors, _ = validate_split(tmp_path, client, env)
+    assert not errors
+    seen = []
+    for reserves in [(1, 2), (2, 1)]:
+        env.reset(team, team, official=True)
+        env.submit_choice(0, encode_preview_order((0, *reserves)))
+        env.submit_choice(1, 0)
+        seen.append(next(ev["species"] for ev in env.drain_pkai_events(1)
+                         if ev["type"] == "switch" and ev["side"] == 0))
+    assert seen == ["incineroar", "garchomp"]

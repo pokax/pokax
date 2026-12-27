@@ -1,13 +1,13 @@
 """Unified Regularized Nash Dynamics (R-NaD) in pure JAX for 6-choose-3 Singles Pokémon.
 
-Combines Team Preview (`phase == 0`, 60 canonical lineups) and In-Battle (`phase != 0`, 16 actions)
+Combines Team Preview (`phase == 0`, 60 canonical or 120 ordered lineups) and In-Battle (`phase != 0`, 16 actions)
 inside a single OpenSpiel-style R-NaD game with:
 
 1. **Zero-Sum Regularized Reward Transformation (for V-trace state values)**:
        r_reg[t, p] = r[t, p] - eta * k[t, p] + eta * k[t, 1 - p]
    where `k[t, p]` is `active_preview * kl_preview + active_battle * kl_battle`.
 2. **Log-Space Moving Anchor `pi_reg`**:
-   Linear interpolation in log-probability space for BOTH the 60-action Preview head and the
+   Linear interpolation in log-probability space for BOTH the Preview head and the
    16-action Battle head: `log pi_reg = alpha * log pi_prev + (1 - alpha) * log pi_prev_`.
 3. **Learner-Side Carry Continuation**:
    `RNaDState` stores independent GRU carries (`carry_online`, `carry_prev`, `carry_prev_`,
@@ -16,8 +16,8 @@ inside a single OpenSpiel-style R-NaD game with:
    Propagates terminal ±1 rewards cleanly from Battle steps all the way back to Team Preview
    step 0, breaking strictly at `done` boundaries.
 5. **OpenSpiel NeuRD (Per-Action `1/mu` Q_hat + Analytical KL Regularization)**:
-   Applied to both the 16-action Battle head and the 60-action Preview head (with optional
-   positive RMS advantage scaling on Preview to damp sparse 60-way `1/mu` variance without
+   Applied to both the 16-action Battle head and the Preview head (with optional
+   positive RMS advantage scaling on Preview to damp sparse multi-way `1/mu` variance without
    moving the Nash fixed point).
 6. **History-Aware Asymmetric Privileged Critic + Separate Actor/Critic AdamW**:
    Supports `critic_history_mode` in `{"none", "gru", "actor_carry"}` with stop-gradient
@@ -100,8 +100,8 @@ class RNaDState(NamedTuple):
 class RolloutBatch(NamedTuple):
     """Fixed-shape `(T, B, 2, ...)` trajectory batch for unified `@jax.jit` R-NaD updates.
 
-    `obs` includes `"preview_mask_60"` `(T, B, 2, 60)` and `"battle_mask"` `(T, B, 2, 16)`.
-    `actions` holds canonical preview index `0..59` on `phase == 0` and battle index `0..15` on
+    `obs` includes `"preview_mask"` `(T, B, 2, 120)` and `"battle_mask"` `(T, B, 2, 16)`.
+    `actions` holds preview policy index on `phase == 0` and battle index `0..15` on
     `phase != 0`. Carries live strictly on the learner side inside `RNaDState`.
     """
 
@@ -186,6 +186,14 @@ def _sample_head(
     return actions, chosen_lp
 
 
+def _preview_mask(obs, config):
+    if config.ordered_preview:
+        return obs["preview_mask"]
+    if "preview_mask_60" in obs:
+        return obs["preview_mask_60"]
+    return obs["preview_mask"][..., CANONICAL_60_TO_FULL_120_JNP]
+
+
 def sample_step(
     actor_params: Dict[str, Any],
     carry: jnp.ndarray,
@@ -203,7 +211,7 @@ def sample_step(
 
     Returns:
         env_actions:     `(B, 2)` int32 — full 120-space preview id on `phase==0`, `0..15` on battle
-        policy_actions:  `(B, 2)` int32 — canonical `0..59` on `phase==0`, `0..15` on battle
+        policy_actions:  `(B, 2)` int32 — preview policy index on `phase==0`, `0..15` on battle
         behav_log_probs: `(B, 2)` float32 exact `log mu(action)` (0.0 on waiting slots)
         new_carry:       `(B, 2, d_model)` updated GRU carry (updated iff `(phase!=0) & needs_action`)
     """
@@ -215,11 +223,11 @@ def sample_step(
 
     k_bat, k_prev = jax.random.split(key, 2)
     bat_act, bat_lp = _sample_head(battle_raw, obs["battle_mask"], k_bat, explore_eps)
-    prev_c60, prev_lp = _sample_head(preview_raw, obs["preview_mask_60"], k_prev, preview_explore_eps)
+    preview_id, prev_lp = _sample_head(preview_raw, _preview_mask(obs, net_cfg), k_prev, preview_explore_eps)
 
     is_prev_b2 = is_preview[:, None]
-    policy_actions = jnp.where(is_prev_b2, prev_c60, bat_act)
-    prev_full = CANONICAL_60_TO_FULL_120_JNP[prev_c60]
+    policy_actions = jnp.where(is_prev_b2, preview_id, bat_act)
+    prev_full = preview_id if net_cfg.ordered_preview else CANONICAL_60_TO_FULL_120_JNP[preview_id]
     env_actions = jnp.where(is_prev_b2, prev_full, bat_act)
     behav_log_probs = jnp.where(
         needs_action, jnp.where(is_prev_b2, prev_lp, bat_lp), 0.0
@@ -295,7 +303,7 @@ def _neurd_head_loss(
     *,
     norm_adv: bool = False,
 ) -> jnp.ndarray:
-    """Exact OpenSpiel NeuRD per-action loss for one head (Battle-16 or Preview-60)."""
+    """Exact OpenSpiel NeuRD per-action loss for one head (Battle-16 or Preview)."""
     kl_mean = jnp.sum(jnp.where(legal, pi_on_sg * log_ratio, 0.0), axis=-1)
     baseline = v_tgt + cfg.eta * kl_mean
     delta_q = rho_opp * (rewards + cfg.eta * kl_opp + gamma_t * vs_next_all - baseline)
@@ -355,7 +363,7 @@ def rnad_update(
     active_any = active_preview + active_battle
 
     legal_bat = batch.obs["battle_mask"]  # (T, B, 2, 16)
-    legal_prev = batch.obs["preview_mask_60"]  # (T, B, 2, 60)
+    legal_prev = _preview_mask(batch.obs, net_cfg)
     safe_bat_acts = jnp.clip(batch.actions, 0, legal_bat.shape[-1] - 1)
     safe_prev_acts = jnp.clip(batch.actions, 0, legal_prev.shape[-1] - 1)
 
@@ -516,7 +524,7 @@ def rnad_update(
             norm_adv=False,
         )
 
-        # (c) OpenSpiel NeuRD Team Preview loss (60 canonical actions, optional positive RMS scaling)
+        # (c) OpenSpiel NeuRD Team Preview loss (optional positive RMS scaling)
         neurd_preview = _neurd_head_loss(
             on_prev_raw,
             legal_prev,

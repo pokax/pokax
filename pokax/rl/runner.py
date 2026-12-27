@@ -23,7 +23,7 @@ from pokax.rl.model import (
 )
 from pokax.rl.rnad import RolloutBatch, sample_step
 from pokax.rl.staging import assemble_frames, pack_frame, unpack_frame
-from pokax.singles_63.constants import CANONICAL_60_INDICES, CANONICAL_PREVIEW_DIM
+from pokax.singles_63.constants import CANONICAL_60_INDICES
 from pokax.singles_63.env import Singles63VecEnv
 
 _CANONICAL_TO_FULL_120 = np.asarray(CANONICAL_60_INDICES, dtype=np.int32)
@@ -38,6 +38,7 @@ _CTS_OBS_KEYS = (
     "event_ids",
     "event_feats",
     "battle_mask",
+    "preview_mask",
 )
 _PRIV_OBS_KEYS = (
     "global",
@@ -161,9 +162,6 @@ class DoubleBufferedVecRunner:
             )
             for k in _CTS_OBS_KEYS
         }
-        self._buf_cts["preview_mask_60"] = np.empty(
-            (self.horizon, self.num_envs, 2, CANONICAL_PREVIEW_DIM), dtype=np.bool_
-        )
         self._buf_actions = np.empty((self.horizon, self.num_envs, 2), dtype=np.int32)
         self._buf_behav_lp = np.empty((self.horizon, self.num_envs, 2), dtype=np.float32)
         self._buf_phase = np.empty((self.horizon, self.num_envs), dtype=np.int32)
@@ -239,17 +237,14 @@ class DoubleBufferedVecRunner:
 
         phase = slot.cur_cts["phase"]
         needs = slot.cur_cts["needs_action"]
-        pmask_60 = slot.cur_cts["preview_mask"][..., _CANONICAL_TO_FULL_120]
 
         for k in _CTS_OBS_KEYS:
             self._buf_cts[k][t, s:e] = slot.cur_cts[k]
-        self._buf_cts["preview_mask_60"][t, s:e] = pmask_60
         self._buf_phase[t, s:e] = phase
         self._buf_needs[t, s:e] = needs
 
         key, k_step = jax.random.split(key, 2)
         jax_obs_t = {k: jnp.asarray(slot.cur_cts[k]) for k in _CTS_OBS_KEYS}
-        jax_obs_t["preview_mask_60"] = jnp.asarray(pmask_60)
 
         env_acts_j, pol_acts_j, lp_j, next_carry = self._jit_sample(
             actor_params,
@@ -339,7 +334,7 @@ class DoubleBufferedVecRunner:
 
 
 class RNaDActor:
-    """Unified Team Preview (`60`) + In-Battle (`16`) `Actor` backed by a trained R-NaD checkpoint.
+    """Unified Team Preview (`60/120`) + In-Battle (`16`) `Actor` backed by a trained R-NaD checkpoint.
 
     Compatible with `Arena` and `ShowdownServerBot` directly (no `SplitActor` needed).
     Supports `.reset()`, `.clone()` (sharing immutable params & JIT fn with isolated carry), and
@@ -422,12 +417,12 @@ class RNaDActor:
             _, _, preview_raw, _, _ = self._jit_step(
                 self.actor_params, self.carry, jax_obs, jnp.asarray(False)
             )
-            pmask_60 = np.asarray(obs["preview_mask"], dtype=np.bool_)[_CANONICAL_TO_FULL_120]
-            legal_c = np.flatnonzero(pmask_60)
-            if len(legal_c) == 0:
-                return int(_CANONICAL_TO_FULL_120[0])
-            c_idx = self._select_from_logits(np.asarray(preview_raw), legal_c, rng)
-            return int(_CANONICAL_TO_FULL_120[c_idx])
+            mask = np.asarray(obs["preview_mask"], dtype=np.bool_)
+            if self.config.ordered_preview:
+                return self._select_from_logits(np.asarray(preview_raw), np.flatnonzero(mask), rng)
+            legal = np.flatnonzero(mask[_CANONICAL_TO_FULL_120])
+            idx = self._select_from_logits(np.asarray(preview_raw), legal, rng)
+            return int(_CANONICAL_TO_FULL_120[idx])
 
         turn_est = int(round(float(obs["global"][0]) * 50.0))
         ev_count = int(np.sum(np.asarray(obs["event_ids"])[:, 0] > 0))

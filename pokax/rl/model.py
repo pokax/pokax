@@ -14,9 +14,9 @@ Architecture Overview:
    permutation equivariance even with non-empty event history), and true relative recency positions;
    a single GRU maintains cross-turn recurrent belief state `carry (..., d_model)` fused back into
    all entities before action & belief readouts.
-4. **Unified Action Heads (Team Preview `60` + In-Battle `16`)**:
-   - **Team Preview Lineup Head (`60`)**: builds canonical `(lead, unordered bench pair)` lineup
-     embeddings `[lead, 0.5*(b1+b2), max(b1,b2)]` from own 6 Pokémon tokens.
+4. **Unified Action Heads (Team Preview `60/120` + In-Battle `16`)**:
+   - **Team Preview Lineup Head** scores ordered triples or pools the two reserves symmetrically
+     for checkpoints trained on canonical lineups.
    - **Entity Pointer Battle Head (`16`)**: moves `0..3` & Mega `4..7` from active move tokens,
      switches `8..13` directly from own 6 Pokémon tokens (`mon_id 0..5`), struggle `14` & noop `15`
      from global token.
@@ -77,6 +77,8 @@ CANONICAL_ORDERS_JNP = jnp.asarray(
     [PREVIEW_ORDERS[int(i)] for i in CANONICAL_60_INDICES], dtype=jnp.int32
 )
 
+ORDERED_LINEUPS = jnp.asarray(PREVIEW_ORDERS, dtype=jnp.int32)
+
 VALID_CRITIC_HISTORY_MODES = ("none", "gru", "actor_carry")
 
 
@@ -97,6 +99,7 @@ class BattleNetConfig:
     critic_num_heads: int = 4
     critic_num_layers: int = 3
     critic_history_mode: str = "gru"
+    ordered_preview: bool = False  # Missing in legacy checkpoint metadata.
 
 
 def _init_entity_trunk(
@@ -329,7 +332,7 @@ def init_battle_params(
         "mega_head": init_linear(kh2, d, 1, scale=0.01),
         "switch_head": init_linear(kh3, d, 1, scale=0.01),
         "special_head": init_linear(kh4, d, 2, scale=0.01),
-        # Unified Canonical-60 Team Preview Lineup Head (reuses symmetric [lead, mean, max] pooling)
+        # Shared lineup scorer (three member-width vectors)
         "preview_lineup_fc": init_linear(kp1, 3 * d, d),
         "preview_head": init_linear(kp2, d, 1, scale=0.01),
         # Aux-Belief Heads on Opponent Entity Tokens (supervised by observe_privileged)
@@ -387,7 +390,7 @@ def actor_step(
     Returns:
         battle_raw:    `(..., 16)` unmasked entity-pointer battle logits
         battle_masked: `(..., 16)` with illegal battle actions set to `-1e9`
-        preview_raw:   `(..., 60)` unmasked canonical-60 Team Preview logits
+        preview_raw:   `(..., 60 or 120)` unmasked Team Preview logits
         new_carry:     `(..., d_model)` updated GRU belief state
         belief_preds:  dict of opponent belief predictions (`ability`, `item`, `moves`, `speed`)
     """
@@ -420,13 +423,13 @@ def actor_step(
     battle_mask = obs["battle_mask"]
     battle_masked = jnp.where(battle_mask, battle_raw, -1e9)
 
-    # Canonical-60 Team Preview lineup head: symmetric pooling over unordered back pair (b1, b2)
-    leads = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 0], axis=-2)  # (..., 60, D)
-    b1 = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 1], axis=-2)
-    b2 = jnp.take(own_tokens, CANONICAL_ORDERS_JNP[:, 2], axis=-2)
-    lineup_in = jnp.concatenate([leads, 0.5 * (b1 + b2), jnp.maximum(b1, b2)], axis=-1)
+    orders = ORDERED_LINEUPS if config.ordered_preview else CANONICAL_ORDERS_JNP
+    leads, b1, b2 = (jnp.take(own_tokens, orders[:, i], axis=-2) for i in range(3))
+    # Illusion depends on the last live reserve. Preserve the original pooling for old weights.
+    bench = [b1, b2] if config.ordered_preview else [0.5 * (b1 + b2), jnp.maximum(b1, b2)]
+    lineup_in = jnp.concatenate([leads, *bench], axis=-1)
     lineup_h = jax.nn.silu(linear(actor_params["preview_lineup_fc"], lineup_in))
-    preview_raw = linear(actor_params["preview_head"], lineup_h)[..., 0]  # (..., 60)
+    preview_raw = linear(actor_params["preview_head"], lineup_h)[..., 0]
 
     belief_preds = {
         "ability": linear(actor_params["belief_ability"], opp_tokens),  # (..., 6, ab_vocab)
@@ -454,7 +457,7 @@ def actor_scan(
 
     Returns:
         battle_raw:  `(T, B, 2, 16)`
-        preview_raw: `(T, B, 2, 60)`
+        preview_raw: `(T, B, 2, 60 or 120)`
         beliefs:     dict of `(T, B, 2, 6, ...)`
         all_carries: `(T, B, 2, d_model)` post-step carries (pre-done-reset) for `"actor_carry"` critic
         final_carry: `(B, 2, d_model)` carry entering next chunk (post-done-reset)

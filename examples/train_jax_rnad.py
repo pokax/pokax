@@ -2,7 +2,7 @@
 """Colab GPU / TPU Pure-JAX Unified R-NaD Trainer for Pokémon Champions Singles 6-3 (Reg M-D).
 
 Trains a single unified **BattleNet** (Hierarchical Entity-Transformer + Event Cross-Attention
-+ Single-Layer GRU + 60-action Canonical Team Preview Head + 16-action Battle Pointer Head
++ Single-Layer GRU + 120-action Ordered Team Preview Head + 16-action Battle Pointer Head
 + History-Aware Asymmetric Privileged Critic + Aux-Belief Head) inside ONE OpenSpiel-style
 **R-NaD** game using a **double-buffered Rust Rayon `VecEngine`**.
 
@@ -126,6 +126,7 @@ def main() -> None:
     print(f"[Teams] loaded {len(team_pool)} train teams from {train_dir} | vocab={vocab}")
 
     net_cfg = BattleNetConfig(
+        ordered_preview=True,
         d_model=args.d_model,
         num_heads=args.num_heads,
         num_layers=args.num_layers,

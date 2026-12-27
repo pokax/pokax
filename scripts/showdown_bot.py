@@ -23,6 +23,7 @@ def main():
     parser.add_argument("--games", type=int, default=1)
     parser.add_argument("--reconnects", type=int, default=2)
     parser.add_argument("--timeout", type=float, default=60)
+    parser.add_argument("--greedy", action="store_true", help="Choose the highest-probability legal action")
     parser.add_argument("--timer", action="store_true")
     parser.add_argument("--seed", type=int, default=0)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -38,7 +39,7 @@ def main():
     for team in teams:
         env.reset(team, team, seed=args.seed, official=True)
     bot = ShowdownServerBot(
-        args.username, make_actor_from_checkpoint(args.checkpoint, env), teams,
+        args.username, make_actor_from_checkpoint(args.checkpoint, env, greedy=args.greedy), teams,
         log_dir=args.log_dir, server_url=args.server_url, dex=env.dex, password=password, seed=args.seed,
     )
     results = asyncio.run(bot.run(

@@ -30,14 +30,14 @@ def describe(event):
     return " ".join([kind, *(f"{k}={v}" for k, v in event.items() if k not in ("type", "slot"))])
 
 
-def play(env, seed, checkpoint=None):
+def play(env, seed, checkpoint=None, *, greedy=False):
     rng = np.random.default_rng(seed)
     preview = RandomPreviewActor(canonical_60_only=False)
     battle = MaxDamageBattleActor()
     if checkpoint:
         from pokax.rl.eval import make_actor_from_checkpoint
 
-        preview = battle = make_actor_from_checkpoint(checkpoint, env, use_target=True)
+        preview = battle = make_actor_from_checkpoint(checkpoint, env, use_target=True, greedy=greedy)
     own = []
     pp = []
     last = time.monotonic_ns() // 1_000_000
@@ -133,7 +133,10 @@ def main():
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--match-seconds", type=int)
     parser.add_argument("--checkpoint", type=Path)
+    parser.add_argument("--greedy", action="store_true", help="Choose the most probable checkpoint action")
     args = parser.parse_args()
+    if args.greedy and not args.checkpoint:
+        parser.error("--greedy requires --checkpoint")
     env = Singles63Env()
     try:
         env.reset(
@@ -143,7 +146,7 @@ def main():
             official=True,
             match_ms=None if args.match_seconds is None else args.match_seconds * 1000,
         )
-        play(env, args.seed, args.checkpoint)
+        play(env, args.seed, args.checkpoint, greedy=args.greedy)
     except (ValueError, OverflowError, OSError) as exc:
         parser.error(str(exc))
 

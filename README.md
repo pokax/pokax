@@ -173,6 +173,8 @@ Use the notebook timings to choose staging and buffer count. Set `use_drive = Tr
 
 ### Showdown
 
+Both local play and the Showdown bot sample by default. Add `--greedy` to match greedy checkpoint evaluation.
+
 Set `PS_PASSWORD` outside the command line. Choose one of `--challenge-user NAME`, `--accept` (any incoming challenge for this format), or `--search`. The bot rotates directory entries in filename order. A single export also works.
 
 ```sh

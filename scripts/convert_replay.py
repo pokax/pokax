@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Convert Pokémon Showdown replays (.html/.json/.log) <-> PkAI v3.0 (.pkai.jsonl[.zst|.gz]).
+"""Convert Pokémon Showdown replays (.html/.json/.log) <-> PkAI v3.0 (.pkai / .pkai.gz / .pkai.jsonl.zst).
 
 Examples:
-    # Showdown HTML/JSON/log -> PkAI JSONL or compressed archive
-    python scripts/convert_replay.py battle.html -o battle.pkai.jsonl.zst
-    python scripts/convert_replay.py battle-logs/local/20261227-225731/ --output-dir pkai_out/ --to pkai.jsonl.zst
+    # Showdown HTML/JSON/log -> compressed .pkai.gz (default) or plain .pkai
+    python scripts/convert_replay.py battle.html -o battle.pkai.gz
+    python scripts/convert_replay.py battle.html -o battle.pkai
+    python scripts/convert_replay.py battle-logs/local/20261227-225731/ --output-dir pkai_out/ --to pkai.gz
 
     # PkAI -> Showdown playable HTML replay or raw protocol log (semantic reconstruction)
-    python scripts/convert_replay.py battle.pkai.jsonl.zst -o battle.html
-    python scripts/convert_replay.py battle.pkai.jsonl.zst -o battle.log
+    python scripts/convert_replay.py battle.pkai.gz -o battle.html
+    python scripts/convert_replay.py battle.pkai -o battle.log
 """
 
 from __future__ import annotations
@@ -28,7 +29,17 @@ from pokax.pkai import (
 )
 
 _SHOWDOWN_SUFFIXES = (".html", ".htm", ".json", ".log", ".txt")
-_PKAI_SUFFIXES = (".pkai.jsonl", ".pkai.jsonl.zst", ".pkai.jsonl.gz", ".jsonl", ".zst", ".gz")
+_PKAI_SUFFIXES = (
+    ".pkai.jsonl.zst",
+    ".pkai.jsonl.gz",
+    ".pkai.jsonl",
+    ".pkai.zst",
+    ".pkai.gz",
+    ".pkai",
+    ".jsonl",
+    ".zst",
+    ".gz",
+)
 
 
 def _is_pkai_path(path: Path) -> bool:
@@ -38,7 +49,19 @@ def _is_pkai_path(path: Path) -> bool:
 
 def _strip_known_suffix(path: Path) -> str:
     name = path.name
-    for s in (".pkai.jsonl.zst", ".pkai.jsonl.gz", ".pkai.jsonl", ".html", ".htm", ".json", ".log", ".txt"):
+    for s in (
+        ".pkai.jsonl.zst",
+        ".pkai.jsonl.gz",
+        ".pkai.jsonl",
+        ".pkai.zst",
+        ".pkai.gz",
+        ".pkai",
+        ".html",
+        ".htm",
+        ".json",
+        ".log",
+        ".txt",
+    ):
         if name.lower().endswith(s):
             return name[: -len(s)]
     return path.stem
@@ -49,17 +72,23 @@ def _infer_target_format(out_path: Path | None, explicit: str | None, src_is_pka
         return explicit
     if out_path is not None:
         name = out_path.name.lower()
-        if name.endswith(".pkai.jsonl.zst") or name.endswith(".zst"):
+        if name.endswith(".pkai.jsonl.zst"):
             return "pkai.jsonl.zst"
-        if name.endswith(".pkai.jsonl.gz") or name.endswith(".gz"):
+        if name.endswith(".pkai.jsonl.gz"):
             return "pkai.jsonl.gz"
-        if name.endswith(".jsonl"):
+        if name.endswith(".pkai.jsonl") or name.endswith(".jsonl"):
             return "pkai.jsonl"
+        if name.endswith(".pkai.zst") or name.endswith(".zst"):
+            return "pkai.zst"
+        if name.endswith(".pkai.gz") or name.endswith(".gz"):
+            return "pkai.gz"
+        if name.endswith(".pkai"):
+            return "pkai"
         if name.endswith(".html") or name.endswith(".htm"):
             return "html"
         if name.endswith(".log") or name.endswith(".txt"):
             return "log"
-    return "html" if src_is_pkai else "pkai.jsonl.zst"
+    return "html" if src_is_pkai else "pkai.gz"
 
 
 def _extract_players(lines: List[str]) -> tuple[str, str, str]:
@@ -91,15 +120,15 @@ def convert_one(
     to_stdout: bool = False,
 ) -> int:
     src_is_pkai = _is_pkai_path(src)
-    if target_fmt.startswith("pkai."):
+    if target_fmt == "pkai" or target_fmt.startswith("pkai."):
         if src_is_pkai:
             events = read_pkai_jsonl(src, as_json_str=True)
         else:
             _, fmt_id, lines = load_showdown_replay(src)
             events = showdown_lines_to_pkai(lines, format_id=fmt_id, viewer=viewer)
         if to_stdout:
-            if target_fmt != "pkai.jsonl":
-                raise ValueError("--stdout only supports text formats (pkai.jsonl, html, log)")
+            if target_fmt not in ("pkai", "pkai.jsonl"):
+                raise ValueError("--stdout only supports text formats (pkai, pkai.jsonl, html, log)")
             sys.stdout.write("\n".join(events) + ("\n" if events else ""))
             return len(events)
         assert dest is not None
@@ -148,9 +177,9 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (single or batch)")
     parser.add_argument(
         "--to",
-        choices=("pkai.jsonl", "pkai.jsonl.zst", "pkai.jsonl.gz", "html", "log"),
+        choices=("pkai.gz", "pkai", "pkai.zst", "pkai.jsonl", "pkai.jsonl.gz", "pkai.jsonl.zst", "html", "log"),
         default=None,
-        help="Target format (inferred from output extension if omitted)",
+        help="Target format (inferred from output extension if omitted; defaults to pkai.gz for Showdown inputs)",
     )
     parser.add_argument(
         "--pov",

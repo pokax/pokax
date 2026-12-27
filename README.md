@@ -185,7 +185,7 @@ On first run, `./play-local` automatically initializes submodules, bootstraps `.
 
 The client signs in as Player without a password (auto-falling back to Player2..20 across multiple tabs). Select a preset or custom Teambuilder team, hover over the icons to inspect moves, click **挑战 Pokax** and pick three in order. Return to **Home** to play again. The bot rotates training teams and plays greedily. Use `--sample` to sample actions, `--team FILE_OR_DIR` to set the bot pool, or `--port 8010 --no-browser` to open the page manually. Press Ctrl+C to stop both processes.
 
-Only the local loopback interface is used for battles. Keep the guest server private. Room logs under `battle-logs/local/<timestamp>/` include the bot's private requests. After a match ends, use **Export PkAI (.jsonl / .zst)** in the battle panel or run `python scripts/convert_replay.py <file.html|file.log|file.pkai.jsonl.zst>` to convert between Showdown `.html`/`.json`/`.log` and `.pkai.jsonl[.zst]`. Run `python scripts/verify_replays.py --inputs battle-logs/local/<timestamp>/` to verify logs or downloaded Showdown `.html` replays.
+Only the local loopback interface is used for battles. Keep the guest server private. Room logs under `battle-logs/local/<timestamp>/` include the bot's private requests. After a match ends, use **Export .pkai.gz** (compressed, default) or **Export .pkai** (plain JSONL) in the battle panel, or run `python scripts/convert_replay.py <file.html|file.log|file.pkai.gz>` to convert between Showdown `.html`/`.json`/`.log` and `.pkai`/`.pkai.gz` (legacy `.pkai.jsonl[.zst]` also supported). Run `python scripts/verify_replays.py --inputs battle-logs/local/<timestamp>/` to verify logs or downloaded Showdown `.html` replays.
 
 ### Public Showdown
 

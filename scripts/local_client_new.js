@@ -158,22 +158,22 @@ if (typeof BattlePanel !== 'undefined' && BattlePanel.prototype.renderAfterBattl
         h(
           'a',
           {
-            href: `/export-pkai/${rid}.pkai.jsonl`,
-            download: `${room.id}.pkai.jsonl`,
+            href: `/export-pkai/${rid}.pkai.gz`,
+            download: `${room.id}.pkai.gz`,
             class: 'button',
           },
           h('i', {class: 'fa fa-download', 'aria-hidden': true}),
-          ' Export PkAI (.jsonl)'
+          ' Export .pkai.gz'
         ),
         h(
           'a',
           {
-            href: `/export-pkai/${rid}.pkai.jsonl.zst`,
-            download: `${room.id}.pkai.jsonl.zst`,
+            href: `/export-pkai/${rid}.pkai`,
+            download: `${room.id}.pkai`,
             class: 'button',
           },
           h('i', {class: 'fa fa-download', 'aria-hidden': true}),
-          ' Export PkAI (.zst)'
+          ' Export .pkai'
         )
       )
     );

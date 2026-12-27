@@ -112,19 +112,24 @@ def test_html_replay_audit_and_roundtrip_via_pkai(tmp_path: Path):
     assert res["turns"] == 3
     assert res["events"] >= 18
 
-    # Convert HTML -> .pkai.jsonl.zst -> playable .html -> re-audit with Rust Tracker
-    pkai_zst = tmp_path / "battle.pkai.jsonl.zst"
-    n_events = convert_one(html_path, pkai_zst, target_fmt="pkai.jsonl.zst", viewer="spectator")
+    # Convert HTML -> .pkai.gz (default) and plain .pkai -> playable .html -> re-audit with Rust Tracker
+    pkai_gz = tmp_path / "battle.pkai.gz"
+    n_events = convert_one(html_path, pkai_gz, target_fmt="pkai.gz", viewer="spectator")
     assert n_events == res["events"]
+    assert pkai_gz.read_bytes()[:2] == b"\x1f\x8b"
 
-    events = read_pkai_jsonl(pkai_zst)
+    pkai_plain = tmp_path / "battle.pkai"
+    assert convert_one(html_path, pkai_plain, target_fmt="pkai", viewer="spectator") == res["events"]
+    assert read_pkai_jsonl(pkai_plain) == read_pkai_jsonl(pkai_gz)
+
+    events = read_pkai_jsonl(pkai_gz)
     assert events[0]["type"] == "start_battle"
     assert events[0]["viewer"] == "spectator"
     assert events[-1]["type"] == "end_battle"
     assert events[-1]["winner"] == 1
 
     rebuilt_html = tmp_path / "rebuilt.html"
-    n_lines = convert_one(pkai_zst, rebuilt_html, target_fmt="html", p1_name="Player", p2_name="Pokax")
+    n_lines = convert_one(pkai_gz, rebuilt_html, target_fmt="html", p1_name="Player", p2_name="Pokax")
     assert n_lines > 20
 
     r_rid, r_fmt, r_lines = load_showdown_replay(rebuilt_html)

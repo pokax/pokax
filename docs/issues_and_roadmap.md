@@ -35,7 +35,7 @@
 | **ISS-04** | **训练队池过小（28 队 / 20.9% Box）且无配置扰动** | 固定 28 队内部自博弈极易过拟合特定速度线与道具；玩家自建队或遇冷门 Reg M-D 宝可梦时缺乏对抗经验。 | 扩充至数百支覆盖主流与变体的 Reg M-D 队池（参考 Ninjask 的 VGCPastes 自动化收集思路），支持合法配招/SP 扰动与对手池多样性采样。 |
 | **ISS-05** | **缺少人类高分段回放 BC 热启动管线** | `crates/pkai` 和 `scripts/verify_replays.py` 已支持导出 `.pkai.jsonl.zst` 且有 Rust `ReplayLoader`，但尚未打通「批量拉取真实回放 → 校验导出 → BC 预训练 → R-NaD 微调」训练链路。 | 补充 BC 训练脚本并验证从 BC 权重热启动 R-NaD 能显著加速 Preview 与基础换人/克制收敛。 |
 | **ISS-06** | ~~引擎不识别 PS 导出的 `.html` 回放文件~~ **已解决** | 已在 `pokax/pkai/replay.py` 与 `scripts/verify_replays.py` 中支持解析 Showdown `.html`/`.htm` 回放（兼容 `battle-log-data` 与旧版 `class="log"`），并通过单元测试与回放审计。 | — |
-| **ISS-07** | ~~缺少一键 `.pkai` 导出入口与反向可视化渲染~~ **已解决** | 已新增双向转换 CLI `scripts/convert_replay.py`（`.html/.json/.log <-> .pkai.jsonl[.zst|.gz]`，含语义级 `PkAI -> PS HTML/log` 渲染），并在本地浏览器对战结束后提供 `Export PkAI (.jsonl / .zst)` 一键下载。注：纯 Rust 版反向渲染器后续可按需上提至上游 `pokax/pkai`。 | — |
+| **ISS-07** | ~~缺少一键 `.pkai` 导出入口与反向可视化渲染~~ **已解决** | 已新增双向转换 CLI `scripts/convert_replay.py`（默认 `.pkai.gz` 压缩与 `.pkai` 明文，兼容 `.pkai.jsonl[.zst]`，含语义级 `PkAI -> PS HTML/log` 渲染），并在本地浏览器对战结束后提供 `Export .pkai.gz` 与 `Export .pkai` 一键下载。注：纯 Rust 版反向渲染器后续可按需上提至上游 `pokax/pkai`。 | — |
 | **ISS-08** | **评测体系过弱，缺少 Elo 联赛与强启发式/可剥削度基准** | 自动评估仅打 `Random` 和 `MaxDamage`，无法衡量战术提升，也测不出循环或可剥削度。 | 接入历史检查点 Elo 阶梯、带精确伤害/换人逻辑的强规则对手、以及近似 Best-Response 可剥削度评估。 |
 | **ISS-09** | **离线引擎 CTS `maybeDisabled`（封印）存在训练-部署信息差** | 离线 Rust 引擎按真值屏蔽被封印招式，而真实 Showdown CTS 仅在玩家误点后返回 `[Unavailable choice]` 才暴露（部署端靠 `ps_bridge.py` 回滚重试补救）。 | 参考 Ninjask `check_player_choices` 设计，提供按玩家可见视角的合法动作掩码 + 引擎内拒绝并揭示状态的重选机制。 |
 | **ISS-10** | **公网 Showdown 鉴权与天梯实战尚未联调** | 当前仅本地私有 Showdown 服务端跑通端到端实战，公网 `play.pokemonshowdown.com` 账号登录、天梯排队与赛制匹配尚未真机验证。 | 准备独立测试 Bot 账号完成公网约战与天梯闭环实测并记录日志。 |
@@ -59,8 +59,8 @@
 - **已支持**：`pokax.pkai.extract_showdown_html_replay` / `load_showdown_replay`、`scripts/verify_replays.py` 与 `scripts/convert_replay.py` 均已支持解析 Showdown 本地下载的 `.html`/`.htm` 回放（提取 `<script type="text/plain" class="battle-log-data">` 或旧版 `class="log"` 并反转义 `\/` → `/`）。
 
 ### 3.2 `.pkai` 导出与互转入口
-- **命令行互转**：`scripts/convert_replay.py` 支持 `.html`/`.json`/`.log` → `.pkai.jsonl[.zst|.gz]` 以及 `.pkai.jsonl[.zst|.gz]` → 可播放 Showdown `.html` / `.log`。
-- **本地浏览器导出**：本地对战结束后，结果栏提供 `Export PkAI (.jsonl)` 与 `Export PkAI (.zst)` 下载按钮（通过 `/export-pkai/<room_id>.pkai.jsonl[.zst]` 实时转换导出）。
+- **命令行互转**：`scripts/convert_replay.py` 支持 `.html`/`.json`/`.log` → `.pkai.gz`（默认，gzip 压缩）/ `.pkai`（明文 JSONL，兼容 `.pkai.jsonl[.zst]`），以及 `.pkai`/`.pkai.gz` → 可播放 Showdown `.html` / `.log`。
+- **本地浏览器导出**：本地对战结束后，结果栏提供 `Export .pkai.gz` 与 `Export .pkai` 下载按钮（通过 `/export-pkai/<room_id>.pkai[.gz]` 实时转换导出）。
 
 ### 3.3 `.pkai` 与 PS 协议是否等价？能否双向转换？
 

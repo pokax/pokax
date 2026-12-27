@@ -59,7 +59,7 @@ Object.assign(global.Config, {
       res.writeHead(200, {'Content-Type': 'application/json'}).end(']null');
       return true;
     }
-    const pkaiMatch = /^\/export-pkai\/(battle-[a-zA-Z0-9-]+)\.(pkai\.jsonl(?:\.zst)?)$/.exec(url);
+    const pkaiMatch = /^\/export-pkai\/(battle-[a-zA-Z0-9-]+)\.(pkai(?:\.gz|\.zst)?|pkai\.jsonl(?:\.gz|\.zst)?)$/.exec(url);
     if (pkaiMatch) {
       const [, roomId, ext] = pkaiMatch;
       const logDir = process.env.POKAX_LOG_DIR;
@@ -82,9 +82,14 @@ Object.assign(global.Config, {
           }
           const payload = fs.readFileSync(tmpOut);
           fs.rmSync(tmpOut, {force: true});
+          const contentType = ext.endsWith('.gz')
+            ? 'application/gzip'
+            : ext.endsWith('.zst')
+              ? 'application/zstd'
+              : 'application/x-ndjson; charset=utf-8';
           res.writeHead(200, {
             'Cache-Control': 'no-store',
-            'Content-Type': ext.endsWith('.zst') ? 'application/zstd' : 'application/x-ndjson; charset=utf-8',
+            'Content-Type': contentType,
             'Content-Disposition': `attachment; filename="${roomId}.${ext}"`,
           });
           res.end(payload);

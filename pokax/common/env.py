@@ -56,6 +56,8 @@ class PokeEnv(Env):
         seed: Optional[int] = None,
         sodium_seed: Optional[str] = None,
         record_log: bool = False,
+        official: bool = False,
+        match_ms: Optional[int] = None,
     ) -> StepResult:
         self._engine = BattleEngine(
             self.dex,
@@ -65,6 +67,8 @@ class PokeEnv(Env):
             seed=seed,
             sodium_seed=sodium_seed,
             record_log=record_log,
+            official=official,
+            match_ms=match_ms,
         )
         return self._current_result(rewards=(0.0, 0.0))
 
@@ -72,22 +76,41 @@ class PokeEnv(Env):
         eng = self.engine
         was_term = eng.terminated
         eng.step_indices(int(actions[0]), int(actions[1]))
-        if not was_term and eng.terminated:
-            if eng.winner == 0:
-                rewards = (1.0, -1.0)
-            elif eng.winner == 1:
-                rewards = (-1.0, 1.0)
-            else:
-                rewards = (0.0, 0.0)
-        else:
-            rewards = (0.0, 0.0)
-        return self._current_result(rewards=rewards)
+        return self._after_action(was_term)
+
+    @property
+    def clock(self) -> Optional[Dict[str, Any]]:
+        return json.loads(self.engine.clock_json())
+
+    def submit_choice(self, side: int, action: int) -> StepResult:
+        self.engine.submit_choice(side, int(action))
+        return self._after_action(False)
+
+    def cancel_choice(self, side: int) -> StepResult:
+        self.engine.cancel_choice(side)
+        return self._current_result((0.0, 0.0))
+
+    def advance_time(self, elapsed_ms: int) -> StepResult:
+        was_term = self.engine.terminated
+        self.engine.advance_time(elapsed_ms)
+        return self._after_action(was_term)
+
+    def set_connected(self, side: int, connected: bool) -> None:
+        self.engine.set_connected(side, connected)
+
+    def forfeit(self, side: int) -> StepResult:
+        self.engine.forfeit(side)
+        return self._after_action(False)
 
     def step_pkai(self, actions: Tuple[Dict[str, Any], Dict[str, Any]]) -> StepResult:
         """Step using canonical PkAIAction dicts instead of quantized integer IDs."""
         eng = self.engine
         was_term = eng.terminated
         eng.step_pkai_json(json.dumps(actions[0]), json.dumps(actions[1]))
+        return self._after_action(was_term)
+
+    def _after_action(self, was_term: bool) -> StepResult:
+        eng = self.engine
         if not was_term and eng.terminated:
             if eng.winner == 0:
                 rewards = (1.0, -1.0)
@@ -137,11 +160,7 @@ class PokeEnv(Env):
 
     @property
     def id(self) -> EnvId:
-        return (
-            "champions_singles_regmd_ots"
-            if self.ruleset_config.open_team_sheets
-            else "champions_singles_regmd"
-        )
+        return "champions_singles_regmd_ots" if self.ruleset_config.open_team_sheets else "champions_singles_regmd"
 
     @property
     def num_players(self) -> int:
@@ -223,9 +242,7 @@ class PokeVecEnv(VecEnv):
             raise ValueError(f"Expected actions shape ({self.num_envs}, 2), got {arr.shape}")
         self._vec.step_array(arr)
 
-    def observe_into(
-        self, out: Dict[str, np.ndarray], *, privileged: bool = False
-    ) -> Dict[str, np.ndarray]:
+    def observe_into(self, out: Dict[str, np.ndarray], *, privileged: bool = False) -> Dict[str, np.ndarray]:
         """Write batched observations directly into caller-owned NumPy buffers (zero copy/alloc)."""
         self._vec.observe_batch_into(out, privileged=privileged)
         return out

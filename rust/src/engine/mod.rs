@@ -11,6 +11,8 @@
 
 pub(crate) mod damage;
 mod items;
+mod official;
+pub use official::MatchClock;
 mod moves;
 mod residual;
 mod status_moves;
@@ -174,6 +176,7 @@ pub type OutcomeEngine = BattleCore<0>;
 pub struct BattleCore<const TRACKERS: usize> {
     pub dex: Arc<Dex>,
     pub config: RulesetConfig,
+    clock: Option<Box<MatchClock>>,
     pub state: BattleState,
     pub rng: Rng,
     pub emit_mode: EmitMode,
@@ -390,6 +393,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             last_fainted_side: None,
         };
         let mut engine = Self {
+            clock: None,
             dex,
             config,
             state,
@@ -530,6 +534,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             last_fainted_side: None,
         };
         let mut engine = Self {
+            clock: None,
             dex,
             config,
             state,
@@ -1014,6 +1019,14 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
     }
 
     pub fn needs_action(&self, side: usize) -> bool {
+        if side >= 2
+            || self
+                .clock
+                .as_ref()
+                .is_some_and(|c| c.choices[side].is_some())
+        {
+            return false;
+        }
         match self.state.phase {
             Phase::TeamPreview => true,
             Phase::Turn => true,
@@ -1516,6 +1529,9 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         dex: &Dex,
         mut choose: impl FnMut(usize, ActionMask<'_>) -> usize,
     ) -> Result<(), String> {
+        if self.clock.is_some() {
+            return Err("use submit_choice for official matches".into());
+        }
         match self.state.phase {
             Phase::Terminal => Ok(()),
             Phase::TeamPreview => {
@@ -1565,6 +1581,9 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
     #[inline]
     pub fn step_actions(&mut self, actions: [PkAIAction; 2]) -> Result<(), String> {
         let dex = Arc::clone(&self.dex);
+        if self.clock.is_some() {
+            return Err("use submit_choice for official matches".into());
+        }
         self.step_actions_with_dex(&dex, actions)
     }
 

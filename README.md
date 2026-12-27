@@ -62,6 +62,30 @@ python scripts/verify_replays.py --inputs path/to/replays/ --export-dir pkai_rep
 python examples/train_jax_rnad.py --updates 10 --num-envs 16 --horizon 16 --eval-games 4
 ```
 
+## Timed local Singles
+
+After building the Python extension, run `python -m pokax.singles_63.play` in a Unix terminal. The defaults use two bundled teams. Pass `--team my.txt --opponent other.txt --seed 42` to change them. Enter three different team numbers in order, for example `1 3 5`. Then enter the displayed action number each turn. The bot submits after five seconds on simultaneous requests. While your choice is pending, enter `c` to cancel or press Enter to finish early. Enter `q` to forfeit.
+
+```python
+from pathlib import Path
+from pokax.singles_63.env import Singles63Env
+
+env = Singles63Env()
+env.reset(Path("my.txt").read_text(), Path("other.txt").read_text(), official=True)
+env.advance_time(1500)  # elapsed milliseconds supplied by the host
+env.submit_choice(0, 0)
+env.cancel_choice(0)
+env.submit_choice(0, 1)
+result = env.submit_choice(1, 0)
+print(result.needs_action, env.clock)
+```
+
+The Rust entry point is `BattleEngine::new_official`. It checks both teams against the pinned Reg M-D export before sampling genders. Checks cover roster size, base species, items, nicknames, forms, abilities, individual learnsets, gender, nature, IVs and SP. Levels are adjusted to 50. This uses exported data and does not execute arbitrary Showdown validator hooks. The original training and fixture APIs keep their permissive team construction and paired steps.
+
+For official matches, advance elapsed time before processing input and while idle. Only players awaiting a decision spend time. Preview has 90 seconds of grace, followed by a 420-second personal bank with 55 seconds per request. A decision timeout picks the default lineup, first legal move or first eligible party replacement. Personal timeout loses the game. Simultaneous exhaustion draws. `env.set_connected(side, False)` spends a separate cumulative 300-second disconnect bank until reconnection. `env.forfeit(side)` ends the match immediately. No extra action indices are required.
+
+The clock uses exact elapsed milliseconds. Showdown's server polls in ticks. An optional whole-match deadline (`match_ms` or CLI `--match-seconds`) invokes the existing alive-count, HP fraction and total HP judge. The pinned VGC timer has no such deadline by default.
+
 ## Complete battle throughput
 
 See the [throughput milestones](docs/throughput.md) for the measurement protocol and optimization plan.

@@ -164,6 +164,8 @@ pub struct SpeciesData {
     pub has_second_type: bool,
     pub base_stats: [u16; 6], // hp, atk, def, spa, spd, spe
     pub abilities: Vec<String>,
+    ability_slots: HashMap<String, String>,
+    pub restricted: bool,
     pub weight_kg: f32,
     pub is_mega: bool,
     pub battle_only: Option<String>,
@@ -1137,10 +1139,12 @@ impl Dex {
                     bs["spe"].as_u64().unwrap_or(50) as u16,
                 ];
                 let mut abils = Vec::new();
+                let mut ability_slots = HashMap::new();
                 if let Some(aobj) = sv["abilities"].as_object() {
-                    for v in aobj.values() {
+                    for (slot, v) in aobj {
                         if let Some(aname) = v.as_str() {
                             abils.push(to_id(aname));
+                            ability_slots.insert(slot.clone(), to_id(aname));
                         }
                     }
                 }
@@ -1161,6 +1165,11 @@ impl Dex {
                     has_second_type: t1_opt.is_some(),
                     base_stats,
                     abilities: abils,
+                    ability_slots,
+                    restricted: sv["tags"].as_array().is_some_and(|tags| {
+                        tags.iter()
+                            .any(|t| t == "Mythical" || t == "Restricted Legendary")
+                    }),
                     weight_kg,
                     is_mega,
                     battle_only,
@@ -1939,17 +1948,10 @@ impl Dex {
             } else {
                 // Showdown packed format allows "0", "1", "H" slot codes
                 match ability_raw {
-                    "0" | "1" | "H" => self
+                    "0" | "1" | "H" | "S" => self
                         .species_idx(&species)
-                        .and_then(|idx| {
-                            let a = &self.species[idx].abilities;
-                            match ability_raw {
-                                "0" => a.first(),
-                                "1" => a.get(1).or_else(|| a.first()),
-                                _ => a.last(),
-                            }
-                            .cloned()
-                        })
+                        .and_then(|idx| self.species[idx].ability_slots.get(ability_raw))
+                        .cloned()
                         .unwrap_or_default(),
                     _ => to_id(ability_raw),
                 }
@@ -1970,18 +1972,30 @@ impl Dex {
             };
             let mut evs = [0u8; 6];
             if let Some(ev_str) = fields.get(6) {
-                for (i, part) in ev_str.split(',').take(6).enumerate() {
-                    if let Ok(v) = part.trim().parse::<u8>() {
-                        evs[i] = v;
+                for (i, part) in ev_str.split(',').enumerate() {
+                    if i >= 6 {
+                        return Err("too many SP fields".into());
+                    }
+                    if !part.trim().is_empty() {
+                        evs[i] = part
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid SP: {part}"))?;
                     }
                 }
             }
             let gender = fields.get(7).copied().unwrap_or("").trim().to_string();
             let mut ivs = [31u8; 6];
             if let Some(iv_str) = fields.get(8) {
-                for (i, part) in iv_str.split(',').take(6).enumerate() {
-                    if let Ok(v) = part.trim().parse::<u8>() {
-                        ivs[i] = v;
+                for (i, part) in iv_str.split(',').enumerate() {
+                    if i >= 6 {
+                        return Err("too many IV fields".into());
+                    }
+                    if !part.trim().is_empty() {
+                        ivs[i] = part
+                            .trim()
+                            .parse()
+                            .map_err(|_| format!("invalid IV: {part}"))?;
                     }
                 }
             }
@@ -2059,11 +2073,11 @@ impl Dex {
                         level = lv;
                     }
                 } else if let Some(rest) = line.strip_prefix("EVs:") {
-                    Self::parse_stat_line(rest, &mut evs);
+                    Self::parse_stat_line(rest, &mut evs)?;
                 } else if let Some(rest) = line.strip_prefix("SPs:") {
-                    Self::parse_stat_line(rest, &mut evs);
+                    Self::parse_stat_line(rest, &mut evs)?;
                 } else if let Some(rest) = line.strip_prefix("IVs:") {
-                    Self::parse_stat_line(rest, &mut ivs);
+                    Self::parse_stat_line(rest, &mut ivs)?;
                 } else if let Some(rest) = line.strip_suffix("Nature") {
                     nature = to_id(rest);
                 } else if let Some(rest) = line.strip_prefix('-') {
@@ -2077,7 +2091,10 @@ impl Dex {
                     .unwrap_or_default();
             }
             sets.push(TeamSet {
-                name: species.clone(),
+                name: clean_left
+                    .rsplit_once('(')
+                    .map_or(clean_left.as_str(), |(nick, _)| nick.trim())
+                    .to_string(),
                 species,
                 item: item_part,
                 ability,
@@ -2250,26 +2267,21 @@ impl Dex {
         }
     }
 
-    fn parse_stat_line(rest: &str, out: &mut [u8; 6]) {
+    fn parse_stat_line(rest: &str, out: &mut [u8; 6]) -> Result<(), String> {
         for chunk in rest.split('/') {
-            let parts: Vec<&str> = chunk.split_whitespace().collect();
-            if parts.len() >= 2 {
-                if let Ok(val) = parts[0].parse::<u8>() {
-                    let idx = match parts[1].to_ascii_lowercase().as_str() {
-                        "hp" => Some(0),
-                        "atk" => Some(1),
-                        "def" => Some(2),
-                        "spa" => Some(3),
-                        "spd" => Some(4),
-                        "spe" => Some(5),
-                        _ => None,
-                    };
-                    if let Some(i) = idx {
-                        out[i] = val;
-                    }
-                }
-            }
+            let parts: Vec<_> = chunk.split_whitespace().collect();
+            let [value, stat] = parts.as_slice() else {
+                return Err(format!("invalid stat: {chunk}"));
+            };
+            let idx = ["hp", "atk", "def", "spa", "spd", "spe"]
+                .iter()
+                .position(|name| name.eq_ignore_ascii_case(stat))
+                .ok_or_else(|| format!("unknown stat: {stat}"))?;
+            out[idx] = value
+                .parse()
+                .map_err(|_| format!("invalid stat value: {value}"))?;
         }
+        Ok(())
     }
 }
 

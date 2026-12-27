@@ -321,7 +321,8 @@ pub struct PyBattleEngine {
 #[pymethods]
 impl PyBattleEngine {
     #[new]
-    #[pyo3(signature = (dex, config_json, p1_team, p2_team, seed=None, sodium_seed=None, record_log=false))]
+    #[pyo3(signature = (dex, config_json, p1_team, p2_team, seed=None, sodium_seed=None, record_log=false, *, official=false, match_ms=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dex: &PyDex,
         config_json: &str,
@@ -330,6 +331,8 @@ impl PyBattleEngine {
         seed: Option<u64>,
         sodium_seed: Option<&str>,
         record_log: bool,
+        official: bool,
+        match_ms: Option<u64>,
     ) -> PyResult<Self> {
         let config: RulesetConfig = serde_json::from_str(config_json)
             .map_err(|e| PyValueError::new_err(format!("invalid RulesetConfig JSON: {e}")))?;
@@ -338,13 +341,22 @@ impl PyBattleEngine {
         } else {
             Rng::from_u64(seed.unwrap_or(0))
         };
-        let inner = BattleEngine::new_from_teams(
-            Arc::clone(&dex.inner),
-            config,
-            [p1_team, p2_team],
-            rng,
-            record_log,
-        )
+        let teams = [p1_team, p2_team];
+        let inner = if official {
+            BattleEngine::new_official(
+                Arc::clone(&dex.inner),
+                config,
+                teams,
+                rng,
+                record_log,
+                match_ms,
+            )
+        } else {
+            if match_ms.is_some() {
+                return Err(PyValueError::new_err("match_ms requires official=True"));
+            }
+            BattleEngine::new_from_teams(Arc::clone(&dex.inner), config, teams, rng, record_log)
+        }
         .map_err(PyValueError::new_err)?;
         Ok(Self { inner })
     }
@@ -382,6 +394,39 @@ impl PyBattleEngine {
 
     fn needs_action(&self, side: usize) -> bool {
         self.inner.needs_action(side)
+    }
+
+    #[getter]
+    fn end_reason(&self) -> Option<&str> {
+        self.inner.state.end_reason
+    }
+
+    fn clock_json(&self) -> PyResult<String> {
+        serde_json::to_string(&self.inner.match_clock())
+            .map_err(|e| PyValueError::new_err(e.to_string()))
+    }
+    fn advance_time(&mut self, elapsed_ms: u64) -> PyResult<()> {
+        self.inner
+            .advance_time(elapsed_ms)
+            .map_err(PyValueError::new_err)
+    }
+    fn set_connected(&mut self, side: usize, connected: bool) -> PyResult<()> {
+        self.inner
+            .set_connected(side, connected)
+            .map_err(PyValueError::new_err)
+    }
+    fn submit_choice(&mut self, side: usize, action: usize) -> PyResult<()> {
+        self.inner
+            .submit_choice(side, action)
+            .map_err(PyValueError::new_err)
+    }
+    fn cancel_choice(&mut self, side: usize) -> PyResult<()> {
+        self.inner
+            .cancel_choice(side)
+            .map_err(PyValueError::new_err)
+    }
+    fn forfeit(&mut self, side: usize) -> PyResult<()> {
+        self.inner.forfeit(side).map_err(PyValueError::new_err)
     }
 
     fn action_candidate(&self, side: usize) -> PyResult<PyActionCandidate> {

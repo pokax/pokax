@@ -985,6 +985,10 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         } else {
             self.check_winner().filter(|&x| x < 2)
         };
+        self.conclude(w, reason);
+    }
+
+    pub(super) fn conclude(&mut self, w: Option<u8>, reason: &'static str) {
         self.state.winner = w;
         self.state.end_reason = Some(reason);
         self.state.phase = Phase::Terminal;

@@ -1,4 +1,4 @@
-"""Replay real singles battle masks in 16-lane blocks on CPU or CUDA.
+"""Replay real singles battle masks in configurable blocks on JAX CPU, GPU or TPU.
 
 Only action selection is timed. Episodes and preview decisions stay on the Rust
 simulator. The rank input represents a policy draw in [0, legal_count).
@@ -21,7 +21,7 @@ import pokax  # noqa: E402
 from pokax.common.constants import default_teams_dir  # noqa: E402
 from pokax.rl import load_team_dir  # noqa: E402
 
-LANES = 16
+ACTIONS = 16
 
 
 def collect(envs: int, steps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -42,20 +42,22 @@ def collect(envs: int, steps: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             selected = (valid.cumsum(axis=-1) > rank[..., None]).argmax(axis=-1)
             actions[upcoming] = selected
             if field == "battle_mask":
-                masks.append(valid.reshape(-1, LANES))
+                masks.append(valid.reshape(-1, ACTIONS))
                 ranks.append(rank.ravel().astype(np.uint16))
                 expected.append(selected.ravel().astype(np.uint16))
         obs = vec.step(actions)
     return np.concatenate(masks), np.concatenate(ranks), np.concatenate(expected)
 
 
-def pack(masks: np.ndarray, ranks: np.ndarray) -> np.ndarray:
+def pack(masks: np.ndarray, ranks: np.ndarray, lanes: int = 16) -> np.ndarray:
+    if lanes < 1:
+        raise ValueError("lanes must be positive")
     # Pad only the final partial block with the deterministic no-op.
-    blocks = np.empty(((len(masks) + LANES - 1) // LANES, 2, LANES), dtype=np.uint16)
+    blocks = np.empty(((len(masks) + lanes - 1) // lanes, 2, lanes), dtype=np.uint16)
     packed = np.packbits(masks, axis=-1, bitorder="little").view("<u2").ravel()
-    rows = len(masks) // LANES * LANES
-    blocks[: rows // LANES, 0] = packed[:rows].reshape(-1, LANES)
-    blocks[: rows // LANES, 1] = ranks[:rows].reshape(-1, LANES)
+    rows = len(masks) // lanes * lanes
+    blocks[: rows // lanes, 0] = packed[:rows].reshape(-1, lanes)
+    blocks[: rows // lanes, 1] = ranks[:rows].reshape(-1, lanes)
     if rows != len(masks):
         blocks[-1, 0] = 1 << 15
         blocks[-1, 1] = 0
@@ -83,12 +85,21 @@ def main() -> None:
     parser.add_argument("--envs", type=int, default=256)
     parser.add_argument("--steps", type=int, default=64)
     parser.add_argument("--repeats", type=int, default=100)
+    parser.add_argument("--lanes", type=int, default=16)
+    parser.add_argument("--require-tpu", action="store_true")
     args = parser.parse_args()
-    if args.envs < 1 or args.steps < 2 or args.repeats < 1:
+    if args.require_tpu and jax.default_backend() != "tpu":
+        parser.error("TPU requested but JAX selected " + jax.default_backend())
+    if args.lanes < 1 or args.envs < 1 or args.steps < 2 or args.repeats < 1:
         parser.error("need positive envs and repeats and at least two steps")
     masks, ranks, expected = collect(args.envs, args.steps)
-    blocks = pack(masks, ranks)
-    resident = jax.device_put(blocks)
+    blocks = pack(masks, ranks, args.lanes)
+
+    def upload(data):
+        # Use 32-bit words for the TPU population count and shifts.
+        return jax.device_put(data.astype(np.uint32) if jax.default_backend() == "tpu" else data)
+
+    resident = upload(blocks)
     actual = np.asarray(select(resident)).ravel()
     np.testing.assert_array_equal(actual[: len(expected)], expected)
     assert np.all(actual[len(expected) :] == 15)
@@ -99,12 +110,15 @@ def main() -> None:
     kernel = perf_counter() - start
     start = perf_counter()
     for _ in range(args.repeats):
-        np.asarray(select(jax.device_put(pack(masks, ranks))))
+        np.asarray(select(upload(pack(masks, ranks, args.lanes))))
     roundtrip = perf_counter() - start
     print(
         json.dumps(
             {
                 "device": str(jax.devices()[0]),
+                "lanes": args.lanes,
+                "word_dtype": str(resident.dtype),
+                "padded_rows": int(actual.size - len(expected)),
                 "matched": len(expected),
                 "resident_us": kernel * 1e6 / args.repeats,
                 "pack_transfer_select_return_us": roundtrip * 1e6 / args.repeats,

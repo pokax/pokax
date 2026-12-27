@@ -17,6 +17,7 @@ import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
 from pokax.accelerator.fixtures import LEFT, RIGHT  # noqa: E402
 from pokax.accelerator.matchup import compile_matchup, reference_team  # noqa: E402
+from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import Phase  # noqa: E402
 
 
@@ -28,26 +29,28 @@ def verify(count: int, first: int = 0) -> int:
     teams = reference_team(LEFT), reference_team(RIGHT)
     refs = [pokax.make("champions_singles_regmd") for _ in range(count)]
     for i, env in enumerate(refs):
-        env.reset(*teams, seed=first+i)
+        env.reset(*teams, seed=first + i)
     steps = 0
     for _ in range(205):
         cpu, choices, masks = jax.device_get((state, actions, battle.legal_mask(state)))
         for i, env in enumerate(refs):
             if env.engine.terminated:
+                if cpu.phase[i] != Phase.TERMINAL:
+                    raise AssertionError(f"seed={first + i}: device continued after Rust termination")
                 continue
             steps += 1
             env.engine.step_indices(*map(int, choices[i]))
             projection = env.state_projection()
-            context = f"seed={first+i}, step={cpu.steps[i]}, actions={choices[i]}"
+            context = f"seed={first + i}, step={cpu.steps[i]}, actions={choices[i]}"
             for s, side in enumerate(projection["sides"]):
                 mons = side["pokemon"]
                 actual = {
                     "turn": int(cpu.turn[i]),
                     "phase": int(cpu.phase[i]),
                     "winner": int(cpu.winner[i]),
-                    "order": cpu.party[i,s].tolist(),
-                    "hp": cpu.hp[i,s].tolist(),
-                    "pp": cpu.pp[i,s].tolist(),
+                    "order": cpu.party[i, s].tolist(),
+                    "hp": cpu.hp[i, s].tolist(),
+                    "pp": cpu.pp[i, s].tolist(),
                 }
                 expected = {
                     "turn": env.engine.turn,
@@ -58,7 +61,7 @@ def verify(count: int, first: int = 0) -> int:
                     "pp": [[v["pp"] for v in m["moves"]] for m in mons],
                 }
                 if not env.engine.terminated:
-                    actual["mask"] = int(masks[i,s] @ (1 << np.arange(16)))
+                    actual["mask"] = int(masks[i, s] @ (1 << np.arange(16)))
                     expected["mask"] = env.engine.action_candidate(s).battle_mask_bits
                 if actual != expected or cpu.invalid[i]:
                     raise AssertionError(f"{context} side={s}: {actual=} {expected=}")
@@ -68,38 +71,92 @@ def verify(count: int, first: int = 0) -> int:
     else:
         raise AssertionError("incomplete verification batch")
     final = jax.device_get(battle.play(match, seeds))
-    for a,b in zip(cpu,final,strict=True):
-        np.testing.assert_array_equal(a,b)
+    for a, b in zip(cpu, final, strict=True):
+        np.testing.assert_array_equal(a, b)
     return steps
 
 
-def main():
+def main() -> None:
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument("--verify", type=int, default=32)
     args.add_argument("--games", type=int, default=8192)
+    args.add_argument("--lanes", type=int, help="queue width (default: up to 1024)")
     args.add_argument("--repeats", type=int, default=5)
+    args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
-    if min(vars(opt).values()) < 1:
-        args.error("all sizes must be positive")
+    if opt.lanes is None:
+        opt.lanes = min(1024, opt.games)
+    if min(opt.verify, opt.games, opt.lanes, opt.repeats) < 1 or opt.lanes > opt.games:
+        args.error("all sizes must be positive and lanes <= games")
+    if opt.require_tpu and jax.default_backend() != "tpu":
+        args.error("TPU requested but JAX selected " + jax.default_backend())
+
     checked = verify(opt.verify)
-    match = jax.device_put(compile_matchup(LEFT, RIGHT))
-    seeds = jax.device_put(battle.prepare_seeds(0, opt.games))
-    jax.block_until_ready(battle.play(match, seeds))
-    times=[]
-    for _ in range(opt.repeats):
-        start=perf_counter()
-        result=jax.block_until_ready(battle.play(match, seeds))
-        times.append(perf_counter()-start)
-    result=jax.device_get(result)
-    if result.invalid.any() or not (result.phase == Phase.TERMINAL).all():
+    host = compile_matchup(LEFT, RIGHT), battle.prepare_seeds(0, opt.games)
+    match, seeds = jax.block_until_ready(jax.device_put(host))
+    methods = {
+        "resident": lambda: battle.play(match, seeds),
+        "waves": lambda: play_queue(match, seeds, lanes=opt.lanes, refill=False),
+        "refill": lambda: play_queue(match, seeds, lanes=opt.lanes),
+    }
+    warm = {name: jax.device_get(run()) for name, run in methods.items()}
+    ref = warm["resident"]
+    if ref.invalid.any() or not (ref.phase == Phase.TERMINAL).all():
         raise ValueError("unsupported or incomplete games")
-    dt=statistics.median(times)
-    print(json.dumps(dict(scope="restricted direct damage, fixed pair, resident data",
-          device=jax.devices()[0].device_kind, games=opt.games, verified=opt.verify, verified_steps=checked,
-          wins_p1=int((result.winner == 0).sum()), wins_p2=int((result.winner == 1).sum()),
-          decisions=int(result.steps.sum()), max_decisions=int(result.steps.max()),
-          lane_utilization=float(result.steps.mean()/result.steps.max()), games_s=opt.games/dt,
-          decisions_s=result.steps.sum()/dt),indent=2))
+    for output in (warm["waves"], warm["refill"]):
+        for field in ("winner", "steps", "invalid"):
+            np.testing.assert_array_equal(getattr(output, field), getattr(ref, field))
+
+    timings = {name: [] for name in methods}
+    uploads, downloads = [], []
+    for i in range(opt.repeats):
+        begin = perf_counter()
+        jax.block_until_ready(jax.device_put(host, may_alias=False))
+        uploads.append(perf_counter() - begin)
+        for name in reversed(methods) if i % 2 else methods:
+            begin = perf_counter()
+            output = jax.block_until_ready(methods[name]())
+            timings[name].append(perf_counter() - begin)
+            if name == "refill":
+                begin = perf_counter()
+                jax.device_get(output)
+                downloads.append(perf_counter() - begin)
+
+    decisions = int(ref.steps.sum())
+    report = {
+        "scope": "restricted direct damage, fixed pair; synchronized resident calls include dispatch",
+        "device": jax.devices()[0].device_kind,
+        "games": opt.games,
+        "lanes": opt.lanes,
+        "verified": opt.verify,
+        "verified_steps": checked,
+        "decisions": decisions,
+        "wins_p1": int((ref.winner == 0).sum()),
+        "wins_p2": int((ref.winner == 1).sum()),
+        "max_decisions": int(ref.steps.max()),
+        "input_put_ms": statistics.median(uploads) * 1000,
+        "result_get_ms": statistics.median(downloads) * 1000,
+    }
+    for name, samples in timings.items():
+        dt = statistics.median(samples)
+        if name == "resident":
+            width, rounds = opt.games, int(ref.steps.max()) - 1
+        else:
+            width, rounds = opt.lanes, int(warm[name].rounds)
+        report[name] = {
+            "median_ms": dt * 1000,
+            "games_s": opt.games / dt,
+            "decisions_s": decisions / dt,
+            "rounds_after_preview": rounds,
+            "active_fraction_after_preview": (decisions - opt.games) / (rounds * width),
+        }
+    report["refill_minus_waves_ms"] = report["refill"]["median_ms"] - report["waves"]["median_ms"]
+    report.update(
+        games_s=report["resident"]["games_s"],
+        decisions_s=report["resident"]["decisions_s"],
+        lane_utilization=float(ref.steps.mean() / ref.steps.max()),
+    )
+    print(json.dumps(report, indent=2))
 
 
 if __name__ == "__main__":

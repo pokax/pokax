@@ -100,7 +100,12 @@ def main() -> None:
         "--checkpoint-every", type=int, default=0, help="Save periodic checkpoint every N updates"
     )
     parser.add_argument("--seed", type=int, default=42, help="Master PRNG seed")
+    parser.add_argument("--rollout-staging", choices=("host", "device"), default="host",
+                        help="Keep actor inputs and policy outputs on device across rollout steps")
+    parser.add_argument("--require-tpu", action="store_true", help="Fail if JAX did not select a TPU")
     args = parser.parse_args()
+    if args.require_tpu and jax.default_backend() != "tpu":
+        parser.error("TPU requested but JAX selected " + jax.default_backend())
 
     print(
         f"[JAX] devices={jax.devices()} backend={jax.default_backend()} "
@@ -166,6 +171,7 @@ def main() -> None:
         horizon=args.horizon,
         net_cfg=net_cfg,
         dex_tables=dex_tables,
+        rollout_staging=args.rollout_staging,
         seed=args.seed + int(state.step),
         num_buffers=args.num_buffers,
         dex=env.dex,

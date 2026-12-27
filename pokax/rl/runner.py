@@ -22,6 +22,7 @@ from pokax.rl.model import (
     init_carry,
 )
 from pokax.rl.rnad import RolloutBatch, sample_step
+from pokax.rl.staging import assemble_frames, pack_frame, unpack_frame
 from pokax.singles_63.constants import CANONICAL_60_INDICES, CANONICAL_PREVIEW_DIM
 from pokax.singles_63.env import Singles63VecEnv
 
@@ -80,6 +81,7 @@ class _EnvSlot:
         self.cur_priv = self.vec.alloc_obs_buffers()
         self.vec.observe_both_into(self.cur_cts, self.cur_priv)
         self.carry = init_carry((self.size, 2), net_cfg)
+        self.frames: list[tuple[jax.Array, jax.Array, jax.Array]] = []
         self.pending_carry: Optional[jnp.ndarray] = None
 
     def step_and_observe(self, actions_i64: np.ndarray) -> None:
@@ -102,7 +104,11 @@ class DoubleBufferedVecRunner:
         num_buffers: int = 2,
         ruleset_config: Any = None,
         dex: Any = None,
+        rollout_staging: str = "host",
     ):
+        if rollout_staging not in ("host", "device"):
+            raise ValueError("rollout_staging must be host or device")
+        self.rollout_staging = rollout_staging
         self.num_envs = int(num_envs)
         self.horizon = int(horizon)
         self.net_cfg = net_cfg
@@ -132,15 +138,6 @@ class DoubleBufferedVecRunner:
 
         sample_cts = self._slots[0].cur_cts
         sample_priv = self._slots[0].cur_priv
-        self._buf_cts: Dict[str, np.ndarray] = {
-            k: np.empty(
-                (self.horizon, self.num_envs, *sample_cts[k].shape[1:]), dtype=sample_cts[k].dtype
-            )
-            for k in _CTS_OBS_KEYS
-        }
-        self._buf_cts["preview_mask_60"] = np.empty(
-            (self.horizon, self.num_envs, 2, CANONICAL_PREVIEW_DIM), dtype=np.bool_
-        )
         self._buf_priv = {
             k: np.empty(
                 (self.horizon, self.num_envs, *sample_priv[k].shape[1:]), dtype=sample_priv[k].dtype
@@ -151,10 +148,24 @@ class DoubleBufferedVecRunner:
             k: np.empty((self.num_envs, *sample_priv[k].shape[1:]), dtype=sample_priv[k].dtype)
             for k in _PRIV_OBS_KEYS
         }
-        self._buf_actions = np.empty((self.horizon, self.num_envs, 2), dtype=np.int32)
-        self._buf_behav_lp = np.empty((self.horizon, self.num_envs, 2), dtype=np.float32)
         self._buf_rewards = np.empty((self.horizon, self.num_envs, 2), dtype=np.float32)
         self._buf_done = np.empty((self.horizon, self.num_envs), dtype=np.bool_)
+
+        if rollout_staging == "device":
+            self._jit_sample_frame = jax.jit(self._sample_frame)
+            return
+
+        self._buf_cts: Dict[str, np.ndarray] = {
+            k: np.empty(
+                (self.horizon, self.num_envs, *sample_cts[k].shape[1:]), dtype=sample_cts[k].dtype
+            )
+            for k in _CTS_OBS_KEYS
+        }
+        self._buf_cts["preview_mask_60"] = np.empty(
+            (self.horizon, self.num_envs, 2, CANONICAL_PREVIEW_DIM), dtype=np.bool_
+        )
+        self._buf_actions = np.empty((self.horizon, self.num_envs, 2), dtype=np.int32)
+        self._buf_behav_lp = np.empty((self.horizon, self.num_envs, 2), dtype=np.float32)
         self._buf_phase = np.empty((self.horizon, self.num_envs), dtype=np.int32)
         self._buf_needs = np.empty((self.horizon, self.num_envs, 2), dtype=np.bool_)
 
@@ -173,6 +184,17 @@ class DoubleBufferedVecRunner:
             )
         )
 
+    def _sample_frame(self, params, carry, frame, key, eps, preview_eps):
+        obs, phase, needs, reset = unpack_frame(frame)
+        # Defer reset to the next actor call, including across rollout boundaries.
+        carry = jnp.where(reset[:, None, None], 0.0, carry)
+        key, draw = jax.random.split(key)
+        env, policy, lp, carry = sample_step(
+            params, carry, obs, phase, needs, draw, self.dex_tables, self.net_cfg,
+            explore_eps=eps, preview_explore_eps=preview_eps,
+        )
+        return env, policy, lp, carry, key
+
     def close(self) -> None:
         if self._executor is not None:
             self._executor.shutdown(wait=True)
@@ -185,7 +207,10 @@ class DoubleBufferedVecRunner:
         self._buf_rewards[t, s:e] = rew
         self._buf_done[t, s:e] = done
         assert slot.pending_carry is not None
-        slot.carry = jnp.where(jnp.asarray(done)[:, None, None], 0.0, slot.pending_carry)
+        if self.rollout_staging == "device":
+            slot.carry = slot.pending_carry
+        else:
+            slot.carry = jnp.where(jnp.array(done)[:, None, None], 0.0, slot.pending_carry)
         slot.pending_carry = None
         if np.any(done):
             self.episodes_completed += int(np.sum(done))
@@ -200,6 +225,18 @@ class DoubleBufferedVecRunner:
         preview_explore_eps: float,
     ) -> Tuple[np.ndarray, jax.Array]:
         s, e = slot.start, slot.end
+        for k in _PRIV_OBS_KEYS:
+            self._buf_priv[k][t, s:e] = slot.cur_priv[k]
+
+        if self.rollout_staging == "device":
+            frame = jax.device_put(pack_frame(slot.cur_cts))
+            env, policy, lp, slot.pending_carry, key = self._jit_sample_frame(
+                actor_params, slot.carry, frame, key, explore_eps, preview_explore_eps
+            )
+            slot.frames.append((frame, policy, lp))
+            # Only the environment action needs to return to the Rust engine.
+            return np.array(env, dtype=np.int64, copy=True), key
+
         phase = slot.cur_cts["phase"]
         needs = slot.cur_cts["needs_action"]
         pmask_60 = slot.cur_cts["preview_mask"][..., _CANONICAL_TO_FULL_120]
@@ -207,8 +244,6 @@ class DoubleBufferedVecRunner:
         for k in _CTS_OBS_KEYS:
             self._buf_cts[k][t, s:e] = slot.cur_cts[k]
         self._buf_cts["preview_mask_60"][t, s:e] = pmask_60
-        for k in _PRIV_OBS_KEYS:
-            self._buf_priv[k][t, s:e] = slot.cur_priv[k]
         self._buf_phase[t, s:e] = phase
         self._buf_needs[t, s:e] = needs
 
@@ -274,16 +309,26 @@ class DoubleBufferedVecRunner:
             for k in _PRIV_OBS_KEYS:
                 self._last_priv[k][slot.start : slot.end] = slot.cur_priv[k]
 
+        if self.rollout_staging == "device":
+            obs, phase, needs, actions, lp = assemble_frames(tuple(tuple(slot.frames) for slot in self._slots))
+            for slot in self._slots:
+                slot.frames.clear()
+        else:
+            obs = {k: jnp.array(v) for k, v in self._buf_cts.items()}
+            phase, needs = jnp.array(self._buf_phase), jnp.array(self._buf_needs)
+            actions, lp = jnp.array(self._buf_actions), jnp.array(self._buf_behav_lp)
+
+        # The host buffers are reused on the next call. Never alias a returned batch.
         batch = RolloutBatch(
-            obs={k: jnp.asarray(v) for k, v in self._buf_cts.items()},
-            priv_obs={k: jnp.asarray(v) for k, v in self._buf_priv.items()},
-            last_priv_obs={k: jnp.asarray(v) for k, v in self._last_priv.items()},
-            actions=jnp.asarray(self._buf_actions),
-            behav_log_probs=jnp.asarray(self._buf_behav_lp),
-            rewards=jnp.asarray(self._buf_rewards),
-            done=jnp.asarray(self._buf_done),
-            phase=jnp.asarray(self._buf_phase),
-            needs_action=jnp.asarray(self._buf_needs),
+            obs=obs,
+            priv_obs={k: jnp.array(v) for k, v in self._buf_priv.items()},
+            last_priv_obs={k: jnp.array(v) for k, v in self._last_priv.items()},
+            actions=actions,
+            behav_log_probs=lp,
+            rewards=jnp.array(self._buf_rewards),
+            done=jnp.array(self._buf_done),
+            phase=phase,
+            needs_action=needs,
         )
         return batch, key
 

@@ -2012,12 +2012,9 @@ impl Dex {
 
     fn parse_export_team(&self, text: &str, default_level: u8) -> Result<Vec<TeamSet>, String> {
         let mut sets = Vec::new();
-        for block in text.split("\n\n") {
-            let lines: Vec<&str> = block
-                .lines()
-                .map(str::trim)
-                .filter(|l| !l.is_empty())
-                .collect();
+        // str::lines handles both LF and CRLF exports, including mixed checkouts.
+        let lines: Vec<_> = text.lines().map(str::trim).collect();
+        for lines in lines.split(|line| line.is_empty()) {
             if lines.is_empty() {
                 continue;
             }
@@ -2279,6 +2276,19 @@ impl Dex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_team_preserves_members_across_line_endings() {
+        let dex = Dex::from_json(include_str!("../tests/fixtures/mini_regmd_dex.json")).unwrap();
+        for separator in ["\n\n", "\r\n\r\n", "\r\n \n"] {
+            let team = format!("Charizard\r\n- Roost{separator}Heatran\n- Flash Cannon");
+            let sets = dex.parse_team(&team, 50).unwrap();
+            assert_eq!(sets.len(), 2);
+            assert_eq!(sets[0].moves, ["roost"]);
+            assert_eq!(sets[1].species, "heatran");
+            assert_eq!(sets[1].moves, ["flashcannon"]);
+        }
+    }
 
     #[test]
     fn static_feature_tables_align_with_entity_ids_and_zero_pad_row_0() {

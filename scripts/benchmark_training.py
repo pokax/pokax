@@ -32,8 +32,17 @@ def main() -> None:
     parser.add_argument("--updates", type=int, default=5)
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--buffers", type=int, choices=(1, 2), default=2)
+    parser.add_argument(
+        "--rollout-staging",
+        choices=("host", "device"),
+        default="host",
+        help="Keep actor inputs and policy outputs on device across rollout steps",
+    )
+    parser.add_argument("--require-tpu", action="store_true", help="Fail if JAX did not select a TPU")
     args = parser.parse_args()
-    if min(vars(args).values()) < 1 or args.width % 4:
+    if args.require_tpu and jax.default_backend() != "tpu":
+        parser.error("TPU requested but JAX selected " + jax.default_backend())
+    if min(args.envs, args.horizon, args.width, args.updates) < 1 or args.width % 4:
         parser.error("positive sizes and width divisible by four required")
     teams = load_team_dir(default_teams_dir("regmd_train"))
     vec = pokax.make("champions_singles_regmd", num_envs=args.envs, team_pool=teams, seed=42)
@@ -73,6 +82,7 @@ def main() -> None:
         horizon=args.horizon,
         net_cfg=net,
         dex_tables=tables,
+        rollout_staging=args.rollout_staging,
         dex=vec.dex,
         seed=42,
         num_buffers=args.buffers,
@@ -88,6 +98,7 @@ def main() -> None:
             )
             jax.block_until_ready(slot.pending_carry)
             slot.pending_carry = None
+            slot.frames.clear()
         actor = perf_counter() - actor_start
         collect = learn = 0.0
         for i in range(args.updates + 1):
@@ -113,6 +124,11 @@ def main() -> None:
                     "jax_version": jax.__version__,
                     "device": jax.devices()[0].device_kind,
                     **vars(args),
+                    "actual_buffers": runner.num_buffers,
+                    "actor_output_arrays_to_host_per_step": 1 if args.rollout_staging == "device" else 3,
+                    "rollout_ms": 1000 * collect / args.updates,
+                    "end_to_end_ms": 1000 * (collect + learn) / args.updates,
+                    "loss": float(metrics["loss_total"]),
                     "step_env_steps_s": 200 * args.envs / step,
                     "dual_encode_env_steps_s": 200 * args.envs / encode,
                     "actor_preview_env_steps_s": 20 * (slot.end - slot.start) / actor,

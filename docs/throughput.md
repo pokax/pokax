@@ -9,8 +9,57 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M2 | Sparse residual dispatch | Skip inactive effect groups, preserve tie draws, order, Emergency Exit and Showdown parity |
 | M3 | Allocation and event costs | Measure allocations per game, eliminate hot temporary allocations and compare specialized event sinks against all three modes |
 | M4 | Batch layout and SIMD | Prototype AoSoA for independent lanes, check every lane against scalar execution, benchmark packing and divergence costs |
-| M5 | GPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
+| M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
+
+## M4–M6 update on top of 219f378
+
+### Full-game CPU control
+
+The Rust export parser now accepts LF, CRLF and whitespace-only member separators. A Windows checkout previously collapsed a six-member team into one entry. After this fix, the portable release binary on a Ryzen 7 9700X with 16 Rayon threads ran three alternating million-game trials per mode. All six runs matched the reference counts below. Outcome-only measured 407,781 games/s (401,512–408,874) and two trackers measured 262,657 games/s (250,772–271,322). These are controls on a different processor. The 5800H target remains open.
+
+### Single-chip Colab TPU workflow
+
+Use [colab_tpu.ipynb](../examples/colab_tpu.ipynb) with a v5e-1 or v6e-1 runtime. From a checkout with the pkai submodule and both generated format JSON files, run `python scripts/package_colab.py`. Upload the resulting `dist/pokax-colab.zip` when prompted. The archive includes the local training sources, teams and format data. The notebook builds the Rust extension in an isolated Linux environment with Python 3.12 and [JAX's TPU extra](https://docs.jax.dev/en/latest/installation.html#tpu-google-cloud-tpu-vm). It checks for a single TPU, compares the two rollout modes, trains for 20 updates, resumes for five and downloads the checkpoint and timings.
+
+Rust executes full Reg M-D rules on the host. The actor and learner run on the selected JAX device. Each decision still requires a host synchronization for the Rust action. The optional M5 experiment below runs a restricted matchup separately.
+
+The CPU development check `python scripts/check_tpu_lowering.py` uses [JAX cross-platform export](https://docs.jax.dev/en/latest/export/export.html) with JAX 0.12.2. Selection, direct-damage simulation, queue refill, packed inference, trajectory assembly and the complete R-NaD update all lowered to TPU StableHLO. TPU compilation, available memory, numerical behavior and throughput still need verification on both chip generations. Use `--require-tpu` to catch CPU fallback. Keep model, environment count, horizon and buffer count fixed while comparing staging modes.
+
+```sh
+python scripts/benchmark_lanes.py --lanes 128 --require-tpu
+python scripts/benchmark_device_battles.py --games 8192 --lanes 512 --verify 64 --repeats 5 --require-tpu
+for staging in host device; do
+  python scripts/benchmark_training.py --envs 128 --horizon 8 --width 32 --updates 20 --buffers 2 --rollout-staging "$staging" --require-tpu
+done
+```
+
+### M4 and M5 measurements
+
+Development measurements used JAX 0.12.2 on Windows x86-64, Ryzen 7 9700X. Both 16- and 128-lane selection replayed all 31,090 Rust decisions and the padded tail. The TPU selection path widens packed words to uint32. The action space remains 16.
+
+For M5, 64 fixed-pair games matched Rust on 1,226 decisions. The queue initializes preview and both RNG streams per game, stores results by original ID and uses prefix ranks to assign waiting games to freed lanes. The working width stays fixed. The preview pool and results still scale with total games. In both queue modes every winner, decision count and invalid flag matched the original resident kernel for all 8,192 seeds.
+
+| Restricted direct damage | Rounds after preview | Active lanes | Median synchronized call | Games/s |
+| --- | ---: | ---: | ---: | ---: |
+| All 8,192 games resident together | 31 | 58.5% | 31.84 ms | 257,252 |
+| 512 lanes, wait for each wave | 463 | 62.7% | 64.01 ms | 127,979 |
+| 512 lanes, refill on completion | 306 | 94.8% | 45.45 ms | 180,249 |
+
+Five timed repetitions followed warm-up. The 18.56 ms difference at width 512 includes both scheduling cost and the work saved by earlier refill. The benchmark also times input placement and result retrieval separately. CPU timings do not estimate accelerator bandwidth. These restricted rates are excluded from the full-game target.
+
+### M6 measurements
+
+`--rollout-staging device` packs each slot's public observations into one int32 array with lossless float bitcasts. It retains the actor inputs, policy actions and log probabilities on device. Only environment actions return to Rust per slot step. The next sample resets recurrent state using the previous terminal flags. Privileged observations, rewards and termination flags still upload once per rollout. The packed frames consume device memory proportional to horizon and batch size.
+
+The following are medians of three alternating host/device runs with the parameters above on CPU, including dual encoding. Some runs shared the host with validation work. Both modes completed 897 games per timed run and ended at the same loss (0.310395). The CPU tests compare each tensor and the next random key over three rollouts with one or two buffers, including an uneven split.
+
+| Staging | Rollout env steps/s | Learner ms/update | End-to-end env steps/s | Updates/s |
+| --- | ---: | ---: | ---: | ---: |
+| Host | 9,030 | 712.6 | 1,239 | 1.210 |
+| Device | 10,399 | 737.4 | 1,225 | 1.196 |
+
+Collection improved by 15.2% on this machine. The learner dominated runtime and the end-to-end ranges overlap. Host staging remains the default. The next measurement is to repeat the comparison on each TPU with one and two buffers, then scale the batch while recording memory and synchronized update time.
 
 ## Reproduction
 

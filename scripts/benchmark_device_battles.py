@@ -27,6 +27,8 @@ from pokax.accelerator.fixtures import (  # noqa: E402
     PIVOT_LEFT,
     PIVOT_RIGHT,
     RIGHT,
+    STAGE_LEFT,
+    STAGE_RIGHT,
     STAT_LEFT,
     STAT_RIGHT,
 )
@@ -69,6 +71,9 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -
                 raise AssertionError(f"{context}: battle RNG diverged")
             for s, side in enumerate(projection["sides"]):
                 mons = side["pokemon"]
+                stages = np.zeros((6, 2), dtype=np.int32)
+                if cpu.boosts is not None:
+                    stages[cpu.party[i, s, 0]] = cpu.boosts[i, s]
                 actual = {
                     "turn": int(cpu.turn[i]),
                     "phase": int(cpu.phase[i]),
@@ -76,6 +81,7 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -
                     "order": cpu.party[i, s].tolist(),
                     "hp": cpu.hp[i, s].tolist(),
                     "pp": cpu.pp[i, s].tolist(),
+                    "stages": stages.tolist(),
                     "items": [ITEM_NAMES[v] for v in cpu.items[i, s]] if cpu.items is not None else [""] * 6,
                 }
                 expected = {
@@ -85,6 +91,7 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -
                     "order": side["partyOrder"],
                     "hp": [m["hp"] for m in mons],
                     "pp": [[v["pp"] for v in m["moves"]] for m in mons],
+                    "stages": [[m["boosts"]["atk"], m["boosts"]["spa"]] for m in mons],
                     "items": [m["item"] for m in mons],
                 }
                 if not env.engine.terminated:
@@ -117,6 +124,7 @@ def main() -> None:
     mode.add_argument("--held", action="store_true", help="Add Leftovers, Rocky Helmet and Shell Bell to the item fixture")
     mode.add_argument("--stats", action="store_true", help="Use Champions SP and natures on the held-item teams")
     mode.add_argument("--abilities", action="store_true", help="Add Rough Skin, Levitate and Multiscale")
+    mode.add_argument("--stages", action="store_true", help="Exercise Intimidate, Swords Dance and stage resets")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -135,6 +143,8 @@ def main() -> None:
         left, right = STAT_LEFT, STAT_RIGHT
     if opt.abilities:
         left, right = ABILITY_LEFT, ABILITY_RIGHT
+    if opt.stages:
+        left, right = STAGE_LEFT, STAGE_RIGHT
     checked = verify(opt.verify, left=left, right=right, mixed=opt.mixed)
     tables = mixed_schedule(0, opt.games) if opt.mixed else compile_matchup(left, right)
     host = tables, battle.prepare_seeds(0, opt.games)
@@ -170,14 +180,16 @@ def main() -> None:
                 downloads.append(perf_counter() - begin)
 
     decisions = int(ref.steps.sum())
+    features = tables.tables if opt.mixed else tables
     report = {
         "scope": "restricted matchups, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
         "pivots": opt.mixed or left is not LEFT,
-        "items": tables.items is not None if not opt.mixed else tables.tables.items is not None,
-        "persistent_items": opt.held or opt.stats or opt.abilities,
-        "stat_builds": opt.stats or opt.abilities,
-        "defensive_abilities": opt.abilities,
+        "items": features.items is not None,
+        "persistent_items": features.leftovers is not None,
+        "stat_builds": opt.stats or opt.abilities or opt.stages,
+        "defensive_abilities": opt.abilities or opt.stages,
+        "stages": features.staged_base is not None,
         "matchups": len(MIXED_PAIRS) if opt.mixed else 1,
         "games": opt.games,
         "lanes": opt.lanes,

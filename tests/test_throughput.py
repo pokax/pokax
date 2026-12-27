@@ -18,6 +18,8 @@ from pokax.accelerator.fixtures import (
     PIVOT_LEFT,
     PIVOT_RIGHT,
     RIGHT,
+    STAGE_LEFT,
+    STAGE_RIGHT,
     STAT_LEFT,
     STAT_RIGHT,
 )
@@ -177,6 +179,89 @@ def test_multiscale_uses_current_hp_and_preserves_draws():
     loss = maximum - 1 - chipped.hp[0, 1, 2]
     assert loss > 1 and maximum - full.hp[0, 1, 2] == loss // 2
     np.testing.assert_array_equal(full.battle_rng, chipped.battle_rng)
+
+
+def test_stage_replay_and_mixed_queue_reset():
+    # Includes seed 37, where Incineroar enters before the opposing switch.
+    assert verify(25, first=31, left=STAGE_LEFT, right=STAGE_RIGHT) > 25
+    pairs = [(LEFT, RIGHT), (STAGE_LEFT, STAGE_RIGHT)]
+    ids = np.arange(50) % 2
+    seeds = battle.prepare_seeds(130, len(ids))
+    result = play_queue(compile_pool(pairs, ids), seeds, lanes=7)
+    assert not result.invalid.any()
+    for index, pair in enumerate(pairs):
+        direct = battle.play(compile_matchup(*pair), seeds[ids == index])
+        np.testing.assert_array_equal(result.winner[ids == index], direct.winner)
+        np.testing.assert_array_equal(result.steps[ids == index], direct.steps)
+
+
+def test_swords_dance_caps_without_rng_and_intimidate_respects_switch_order():
+    match = compile_matchup(STAGE_LEFT, STAGE_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(
+        party=jax.numpy.array([[[4, 5, 1], [1, 0, 5]]], dtype=np.int32),
+        boosts=jax.numpy.zeros_like(start.boosts),
+    )
+
+    def step(state, a, b):
+        result = battle.step(match, state, np.array([[a, b]], np.int32))
+        assert not result.invalid[0]
+        return result
+
+    # Scizor and Lucario use Swords Dance, including a fourth use at the cap.
+    state = start
+    for stage in (2, 4, 6, 6):
+        state = step(state, 3, 2)
+        np.testing.assert_array_equal(state.boosts[0], [[stage, 0], [stage, 0]])
+    np.testing.assert_array_equal(state.battle_rng, start.battle_rng)
+    assert state.pp[0, 0, 4, 3] == start.pp[0, 0, 4, 3] - 4
+    # Staraptor replaces Scizor. Lucario's Inner Focus blocks Intimidate.
+    state = step(state, 13, 2)
+    np.testing.assert_array_equal(state.boosts[0], [[0, 0], [6, 0]])
+    # Faster Staraptor leaves first. Incoming Empoleon sees Intimidate and
+    # gets a Competitive boost. Switching it out clears both stages.
+    state = step(state, 9, 13)
+    np.testing.assert_array_equal(state.boosts[0], [[-1, 2], [0, 0]])
+    state = step(state, 12, 3)
+    np.testing.assert_array_equal(state.boosts[0], [[0, 0], [2, 0]])
+    # Faster Lucario leaves first. Its replacement's Intimidate hits the
+    # outgoing Scizor and cannot affect the incoming Empoleon.
+    reverse = step(start, 9, 13)
+    np.testing.assert_array_equal(reverse.boosts, start.boosts)
+
+
+def test_intimidate_on_pivot_changes_suspended_attack_before_damage():
+    match = compile_matchup(STAGE_LEFT, STAGE_RIGHT)
+    state, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    state = state._replace(
+        party=jax.numpy.array([[[4, 1, 3], [0, 5, 1]]], dtype=np.int32),
+        boosts=jax.numpy.zeros_like(state.boosts),
+    )
+    pending = battle.step(match, state, np.array([[2, 0]], np.int32))
+    assert pending.pivot_side[0] == 1 and pending.pending[0, 0] == 2
+    actions = np.array([[15, 13]], np.int32)
+    dropped = battle.step(match, pending, actions)
+    neutral = battle.step(match._replace(entry_boosts=np.zeros_like(match.entry_boosts)), pending, actions)
+    assert dropped.boosts[0, 0, 0] == -1 and dropped.hp[0, 1, 5] > neutral.hp[0, 1, 5]
+    np.testing.assert_array_equal(dropped.battle_rng, neutral.battle_rng)
+
+
+def test_critical_hit_ignores_only_negative_attack_stages():
+    # Night Slash into a switching Dragonite. Seed 12 is ordinary, 13 is critical.
+    match = compile_matchup(STAGE_LEFT, STAGE_RIGHT)
+    state, _ = battle.initial(match, battle.prepare_seeds(12, 2))
+    party = jax.numpy.array([[[4, 3, 1], [0, 5, 2]]] * 2, dtype=np.int32)
+    actions = np.array([[2, 10]] * 2, np.int32)
+
+    def remaining(stage):
+        boosts = jax.numpy.zeros_like(state.boosts).at[:, 0, 0].set(stage)
+        result = battle.step(match, state._replace(party=party, boosts=boosts), actions)
+        assert not result.invalid.any()
+        return result.hp[:, 1, 2]
+
+    lowered, neutral, raised = (remaining(stage) for stage in (-6, 0, 2))
+    assert lowered[0] > neutral[0] > raised[0]
+    assert lowered[1] == neutral[1] > raised[1]
 
 
 def test_stat_builds_scale_damage_and_speed_without_changing_the_kernel():

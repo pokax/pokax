@@ -12,9 +12,22 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 Attack stages and switching
+
+The `--stages` fixture adds Swords Dance and Intimidate. The two active members each carry Attack and Special Attack stages. Leaving the field or fainting clears them. Inner Focus blocks Intimidate and Competitive raises Special Attack only on a successful drop. A critical hit ignores negative Attack stages and keeps positive ones. The host compiles 13 damage levels per move and target for batches with stage changes. The device selects the level at execution time, including for suspended attacks.
+
+Voluntary switches resolve in the outgoing members' speed order. In seed 37, the faster Intimidate user enters before the other switch, so the drop disappears with the outgoing target. Leads and simultaneous KO replacements instead enter together. Replay now compares both stages for all six members on each side as well as HP, PP, items, order, phase, turn, winner, masks and battle RNG.
+
+All 512 Rust replays matched (11,121 decisions). Independent Rust versus Showdown tests matched for 100 games starting at seed 4300. The three schedules agreed on 175,968 decisions, 4,418 player-one wins and 3,774 player-two wins across 8,192 games. On the Ryzen 7 9700X, seven synchronized JAX CPU calls gave medians of 69.16 ms resident, 109.61 ms in waves and 67.03 ms with refill at 512 lanes. Refill used 93.36% of lanes after preview. A mixed queue with and without stage effects exported to TPU StableHLO. Neither single-chip TPU has been timed.
+
+```sh
+python scripts/benchmark_device_battles.py --stages --verify 512 --games 8192 --lanes 512 --repeats 7
+python scripts/check_tpu_lowering.py
+```
+
 ## M5 defensive abilities
 
-The `--abilities` pair adds Garchomp with Rough Skin and Rocky Helmet, Flygon with Levitate and Dragonite with Multiscale. Contact damage is precomputed per target using independent rounding for the ability and item. The same rule supports Iron Barbs. Levitate removes Ground attacks from hit checks before RNG consumption. Multiscale uses the current HP at the time of the hit.
+The `--abilities` pair adds Garchomp with Rough Skin and Rocky Helmet, Flygon with Levitate and Dragonite with Multiscale. Contact damage is precomputed per target using independent rounding for the ability and item. Levitate removes Ground attacks from hit checks before RNG consumption. Multiscale uses the current HP at the time of the hit.
 
 The 512 Rust replays matched all 10,110 decisions. A separate 100-game Rust versus Showdown sweep passed from seed 4000. All three schedules agreed on 163,177 decisions across 8,192 games. On the development CPU, seven synchronized calls gave medians of 60.11 ms resident, 97.25 ms in waves and 61.42 ms with refill at width 512. Mixed batches with defensive abilities exported to TPU StableHLO.
 
@@ -34,9 +47,9 @@ python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --l
 
 ### Remaining training coverage
 
-All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 30 of 120 ability slots and 89 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
+All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 38 of 120 ability slots and 106 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
 
-The next candidates are Intimidate and Swords Dance, which both need Attack stages and resets on switching. Speed ties remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
+The next candidates are Protect (13 slots), including repeated-use RNG and expiry, and Shadow Ball (12 slots), which needs secondary effects and Special Defense stages. Speed ties remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
 
 ## M5 permanent held items
 

@@ -51,6 +51,9 @@ class Matchup(NamedTuple):
     multiscale: np.ndarray | None
     shell_bell: np.ndarray | None
     leftovers: np.ndarray | None
+    entry_boosts: np.ndarray | None  # [target side, target, entrant, Atk/SpA]
+    move_kind: np.ndarray | None  # 0 physical, 1 special, 2 Swords Dance
+    staged_base: np.ndarray | None  # base damage with an extra axis for -6..+6
 
 
 class MatchupPool(NamedTuple):
@@ -68,6 +71,12 @@ def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids
     if ids.min() < 0 or ids.max() >= len(pairs):
         raise ValueError("matchup ID out of range")
     matches = [compile_matchup(*pair) for pair in pairs]
+    if any(m.staged_base is not None for m in matches):
+        # Lanes without stat changes still need their neutral damage table.
+        matches = [
+            m if m.staged_base is not None else m._replace(staged_base=np.broadcast_to(m.base[..., None], (*m.base.shape, 13)))
+            for m in matches
+        ]
 
     def stack(values):
         sample = next((v for v in values if v is not None), None)
@@ -79,19 +88,19 @@ def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids
     return MatchupPool(tables, ids.astype(np.int32))
 
 
-# In this subset there are no weather, terrain, status or stat changes.
+# In this subset there are no weather, terrain or nonvolatile status changes.
 # Abilities and types cannot be suppressed or changed in this subset.
 _ABILITIES = set("""
 chlorophyll solarpower raindish immunity sandveil innerfocus snowcloak
 lightmetal rockhead guts unnerve unburden damp sandrush icebody leafguard
 synchronize quickfeet hydration telepathy competitive steadfast
-roughskin ironbarbs levitate multiscale
+roughskin ironbarbs levitate multiscale intimidate
 """.split())
 _MOVES = set("""
 aerialace aquajet brickbreak bulletpunch crosschop dragonclaw dragonpulse
 drillrun earthquake extremespeed hypervoice iceshard leafblade megahorn
 nightslash powergem psychocut quickattack seedbomb shadowclaw slash
-smartstrike stoneedge surf xscissor uturn voltswitch flipturn
+smartstrike stoneedge surf xscissor uturn voltswitch flipturn swordsdance
 """.split())
 
 
@@ -164,6 +173,11 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     speed = np.empty_like(hp)
     pp, priority, accuracy, crit, stab = (np.empty((2, 6, 4), np.int32) for _ in range(5))
     base = np.empty((2, 6, 4, 6), np.int32)
+    use_stages = any(m.ability == "intimidate" or "swordsdance" in m.moves for team in teams for m in team)
+    staged_base = np.empty((*base.shape, 13), np.int32) if use_stages else None
+    move_kind = np.empty_like(pp) if use_stages else None
+    entry_boosts = np.zeros((2, 6, 6, 2), np.int32) if use_stages else None
+    levels = np.arange(-6, 7, dtype=np.int32)
     eff = np.empty_like(base)
     pivot = np.zeros_like(pp, dtype=np.bool_)
     contact = np.zeros_like(pivot)
@@ -172,6 +186,10 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
             me = species[member.species]
             hp[s, i] = stats[s][i]["hp"]
             speed[s, i] = stats[s][i]["spe"]
+            if use_stages and member.ability != "innerfocus":
+                for j, entrant in enumerate(teams[1 - s]):
+                    if entrant.ability == "intimidate":
+                        entry_boosts[s, i, j] = (-1, 2 if member.ability == "competitive" else 0)
             for slot, name in enumerate(member.moves):
                 mv = moves[name]
                 ix = (s, i, slot)
@@ -184,9 +202,16 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                 stab[ix] = mv["type"] in me["types"]
                 a, d = ("atk", "def") if mv["category"] == "Physical" else ("spa", "spd")
                 power = 22 * mv["basePower"] * stats[s][i][a]
+                if use_stages:
+                    move_kind[ix] = 2 if name == "swordsdance" else int(a == "spa")
+                    # Rust rounds the modified attack stat before applying move power.
+                    modified = stats[s][i][a] * (2 + np.maximum(levels, 0)) // (2 + np.maximum(-levels, 0))
+                    stage_power = 22 * mv["basePower"] * np.maximum(1, modified)
                 for j, target in enumerate(teams[1 - s]):
                     foe = species[target.species]
                     base[ix][j] = power // stats[1 - s][j][d] // 50 + 2
+                    if use_stages:
+                        staged_base[ix][j] = stage_power // stats[1 - s][j][d] // 50 + 2
                     multiplier = 4
                     for element in foe["types"]:
                         code = data["typechart"][element].get(mv["type"], 0)
@@ -213,4 +238,5 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
         items if items.any() else None, contact_damage if contact_damage.any() else None,
         multiscale if multiscale.any() else None,
         shell_bell if shell_bell.any() else None, leftovers if leftovers.any() else None,
+        entry_boosts, move_kind, staged_base,
     )

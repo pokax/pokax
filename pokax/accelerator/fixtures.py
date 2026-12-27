@@ -92,3 +92,25 @@ ABILITY_RIGHT = (
     STAT_RIGHT[4]._replace(species="flygon", ability="levitate", moves=("uturn", "earthquake", "dragonclaw", "stoneedge")),
     STAT_RIGHT[5],
 )
+
+STAGE_LEFT = (
+    ABILITY_LEFT[0],
+    ABILITY_LEFT[1]._replace(species="empoleon", ability="competitive", moves=("flipturn", "surf", "aquajet", "earthquake")),
+    ABILITY_LEFT[2],
+    ABILITY_LEFT[3]._replace(moves=("dragonclaw", "stoneedge", "earthquake", "swordsdance")),
+    ABILITY_LEFT[4]._replace(moves=("uturn", "bulletpunch", "nightslash", "swordsdance")),
+    ABILITY_LEFT[5]._replace(
+        species="staraptor", ability="intimidate", moves=("uturn", "quickattack", "brickbreak", "aerialace"),
+        nature="jolly", sp=(2, 32, 0, 0, 0, 32),
+    ),
+)
+STAGE_RIGHT = (
+    ABILITY_RIGHT[0],
+    ABILITY_RIGHT[1]._replace(moves=("crosschop", "bulletpunch", "swordsdance", "extremespeed")),
+    ABILITY_RIGHT[2],
+    ABILITY_RIGHT[3]._replace(moves=("drillrun", "smartstrike", "swordsdance", "shadowclaw")),
+    ABILITY_RIGHT[4],
+    ABILITY_RIGHT[5]._replace(
+        species="incineroar", ability="intimidate", moves=("brickbreak", "earthquake", "shadowclaw", "swordsdance"),
+    ),
+)

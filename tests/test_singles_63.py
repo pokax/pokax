@@ -651,11 +651,14 @@ def test_device_held_item_teams_against_showdown() -> None:
 
 
 def test_device_ability_teams_against_showdown() -> None:
-    from pokax.accelerator.fixtures import ABILITY_LEFT, ABILITY_RIGHT
+    from pokax.accelerator.fixtures import ABILITY_LEFT, ABILITY_RIGHT, STAGE_LEFT, STAGE_RIGHT
     from pokax.accelerator.matchup import reference_team
 
     _assert_showdown_parity_games(
         reference_team(ABILITY_LEFT), reference_team(ABILITY_RIGHT), num_games=25, seed_base=4000, tag="ability"
+    )
+    _assert_showdown_parity_games(
+        reference_team(STAGE_LEFT), reference_team(STAGE_RIGHT), num_games=25, seed_base=4300, tag="stages"
     )
 
 

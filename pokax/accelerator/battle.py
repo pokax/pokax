@@ -30,6 +30,7 @@ class State(NamedTuple):
     pending: jax.Array  # move slot per player, -1 for no suspended attack
     invalid: jax.Array  # illegal choice or unsupported Struggle
     items: jax.Array | None  # held item by stable mon ID
+    boosts: jax.Array | None  # [side, Atk/SpA] of the two active members
 
 
 def prepare_seeds(first: int, count: int) -> np.ndarray:
@@ -69,14 +70,31 @@ def _scale(word, n):
     return ((((word >> 16) * n) + (((word & 65535) * n) >> 16)) >> 16).astype(jnp.int32)
 
 
+def _on_entry(match, pair, boosts, hp, active, entering, sequential=False, old=None):
+    # Leads and KO replacements enter together. Voluntary switches resolve
+    # one at a time, so the faster entry's drop leaves with its old target.
+    side = jnp.arange(2, dtype=jnp.int32)
+    boosts = jnp.where(entering[:, None], 0, boosts)
+    change = match.entry_boosts[(*pair, side, active, active[::-1])]
+    # Competitive needs a successful drop, including the check at -6.
+    trigger = entering[::-1] & (hp[side, active] > 0) & (boosts[:, 0] > -6)
+    if old is not None:
+        speed = match.speed[(*pair, side, old)]
+        trigger &= ~(sequential & entering.all() & (speed < speed[::-1]))
+    return jnp.where(trigger[:, None], (boosts + change).clip(-6, 6), boosts)
+
+
 def _initial(match, seed, pair=()):
     policy, a = _draw(seed[1])
     policy, b = _draw(policy)
     preview = _scale(jnp.stack((a, b)), 120)
     party = jnp.asarray(PREVIEW_ORDERS, jnp.int32)[preview]
+    boosts = None
+    if match.entry_boosts is not None:
+        boosts = _on_entry(match, pair, jnp.zeros((2, 2), jnp.int32), match.hp[pair], party[:, 0], jnp.ones(2, bool))
     state = State(match.hp[pair], match.pp[pair], party, seed[0], policy, jnp.int32(1),
                   jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.int32(-1), jnp.full(2, -1, jnp.int32),
-                  jnp.bool_(False), None if match.items is None else match.items[pair])
+                  jnp.bool_(False), None if match.items is None else match.items[pair], boosts)
     return state, preview
 
 
@@ -119,7 +137,7 @@ def _after_damage(before, damage, maximum, item):
     return hp, jnp.where(sash | sitrus | oran, Item.NONE, item), dealt
 
 
-def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
+def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
     foe = 1 - side
     attacker, defender = active[side], active[foe]
     ix = (side, attacker, slot[side])
@@ -133,14 +151,25 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     # A slower move against a slot emptied by contact damage costs PP but
     # has no target and consumes no battle RNG.
     eligible = use & (mult != 0)
+    if boosts is not None:
+        kind = match.move_kind[key]
+        dance = (kind == 2) & use
+        boosts = boosts.at[side, 0].set(jnp.minimum(6, boosts[side, 0] + 2 * dance.astype(jnp.int32)))
+        eligible &= ~dance
     if match.contact_damage is not None:
         eligible &= hp[foe, defender] > 0
     rng, check = _draw(rng, eligible & (acc != 0))
     hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
     rng, crit = _draw(rng, hit)
     rng, roll = _draw(rng, hit)
-    damage = match.base[(*key, defender)]
-    damage = jnp.where(_scale(crit, match.crit[key]) == 0, (3 * damage) // 2, damage)
+    critical = _scale(crit, match.crit[key]) == 0
+    if boosts is None:
+        damage = match.base[(*key, defender)]
+    else:
+        stage = boosts[side, jnp.minimum(kind, 1)]
+        stage = jnp.where(critical & (stage < 0), 0, stage)
+        damage = match.staged_base[(*key, defender, stage + 6)]
+    damage = jnp.where(critical, (3 * damage) // 2, damage)
     damage = damage * (100 - _scale(roll, 16)) // 100
     damage = damage * (2 + match.stab[key]) // 2
     damage = damage * mult // 4
@@ -171,7 +200,7 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     pivot = hit & match.pivot[key]
     if match.contact_damage is not None:
         pivot &= hp[side, attacker] > 0
-    return rng, hp.at[target].set(remaining), pp, items, pivot
+    return rng, hp.at[target].set(remaining), pp, items, boosts, pivot
 
 
 def _step(match, state, actions, pair=()):
@@ -185,6 +214,9 @@ def _step(match, state, actions, pair=()):
     active = jnp.where(switching, actions - 8, old)
     party = jnp.where(state.party == active[:, None], old[:, None], state.party)
     party = party.at[:, 0].set(active)
+    boosts = state.boosts
+    if boosts is not None:
+        boosts = _on_entry(match, pair, boosts, state.hp, active, switching, state.phase == Phase.TURN, old)
     # The waiting player chose this move before the pivot. Only resolve it
     # against the incoming target, without resampling or spending PP twice.
     moving = (actions < 4) | (state.pending >= 0)
@@ -195,8 +227,8 @@ def _step(match, state, actions, pair=()):
              ((priority[1] == priority[0]) & (speed[1] > speed[0]))).astype(jnp.int32)
     second = 1 - first
     bench = (state.hp[side[:, None], party[:, 1:]] > 0).any(axis=1)
-    rng, hp, pp, items, pivot_a = _hit(
-        match, state.battle_rng, state.hp, state.pp, state.items, active, slot, first, moving, pair
+    rng, hp, pp, items, boosts, pivot_a = _hit(
+        match, state.battle_rng, state.hp, state.pp, state.items, boosts, active, slot, first, moving, pair
     )
     pause = pivot_a & bench[first]
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
@@ -205,7 +237,11 @@ def _step(match, state, actions, pair=()):
     if match.contact_damage is not None:
         first_fainted = hp[first, active[first]] == 0
         stop |= first_fainted & ~bench[first]
-    rng, hp, pp, items, pivot_b = _hit(match, rng, hp, pp, items, active, slot, second, moving & ~stop, pair)
+    rng, hp, pp, items, boosts, pivot_b = _hit(
+        match, rng, hp, pp, items, boosts, active, slot, second, moving & ~stop, pair
+    )
+    if boosts is not None:
+        boosts = jnp.where((hp[side, active] > 0)[:, None], boosts, 0)
     pivot = jnp.where(pause, first, jnp.where(pivot_b & bench[second], second, -1))
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
@@ -237,7 +273,7 @@ def _step(match, state, actions, pair=()):
         winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)
-    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items)
+    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items, boosts)
     return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
 
 

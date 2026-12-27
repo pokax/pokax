@@ -3,6 +3,7 @@
 and optionally convert verified logs into `.pkai.jsonl.zst` archives for BC / Offline RL.
 
 Supports:
+- Local Showdown `.html` / `.htm` downloaded replay files
 - Local Showdown `.json` replay files (standard `replay.pokemonshowdown.com/<id>.json` schema)
 - Local raw Showdown protocol `.log` / `.txt` files
 - Optional `--fetch <replay_id_or_url>` to download public Showdown replay JSON directly
@@ -16,7 +17,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import sys
 import urllib.request
 from pathlib import Path
@@ -26,48 +26,17 @@ import numpy as np
 from pokax._core import Tracker
 
 import pokax
-from pokax.pkai import ShowdownAdapter, validate_viewer_isolation, write_pkai_jsonl
+from pokax.pkai import (
+    ShowdownAdapter,
+    load_showdown_replay,
+    public_hp,
+    validate_viewer_isolation,
+    write_pkai_jsonl,
+)
 from pokax.singles_63.observation import decode_single_obs
 
-
-def _public_hp(line: str) -> str:
-    """Project private Champions HP in bot room logs to Showdown spectator percentages."""
-    fields = line.split("|")
-    if len(fields) < 4 or fields[1] not in {"switch", "drag", "replace", "-damage", "-heal", "-sethp"}:
-        return line
-    for i in range(3, len(fields)):
-        match = re.fullmatch(r"(\d+)/(\d+)( .*)?", fields[i])
-        if not match:
-            continue
-        hp, maximum = map(int, match.group(1, 2))
-        if not 0 < hp <= maximum or maximum == 100:
-            continue
-        pct = max(1, hp * 100 // maximum)
-        color = ""
-        if pct == 20:
-            color = "y" if hp * 5 > maximum else "r"
-        elif pct == 50:
-            color = "g" if hp * 2 > maximum else "y"
-        fields[i] = f"{pct}/100{color}{match[3] or ''}"
-    return "|".join(fields)
-
-
-def _load_replay_source(path: Path) -> Tuple[str, str, List[str]]:
-    """Return `(replay_id, format_id, protocol_lines)` from a `.json` or raw `.log` file."""
-    raw = path.read_text(encoding="utf-8")
-    if path.suffix.lower() == ".json":
-        obj = json.loads(raw)
-        rid = str(obj.get("id") or path.stem)
-        fmt = str(obj.get("formatid") or obj.get("format") or "gen9championsbssregmd")
-        log = str(obj.get("log") or "")
-        return rid, fmt, log.splitlines()
-    lines = raw.splitlines()
-    if lines and lines[0].startswith(">battle-"):
-        # A rejoin provides the entire history again. Exclude private decisions
-        # and room headers before replaying from both sides.
-        start = max((i for i, line in enumerate(lines) if line == "|init|battle"), default=0)
-        lines = [_public_hp(line) for line in lines[start:] if not line.startswith((">", "|request|", "|sentchoice|"))]
-    return path.stem, "gen9championsbssregmd", lines
+_public_hp = public_hp
+_load_replay_source = load_showdown_replay
 
 
 def _fetch_replay_json(id_or_url: str) -> Tuple[str, str, List[str]]:
@@ -178,7 +147,7 @@ def main() -> int:
         p = Path(item)
         if p.is_dir():
             for child in sorted(p.iterdir()):
-                if child.suffix.lower() in (".json", ".log", ".txt") and child.is_file():
+                if child.suffix.lower() in (".html", ".htm", ".json", ".log", ".txt") and child.is_file():
                     sources.append(_load_replay_source(child))
         elif p.is_file():
             sources.append(_load_replay_source(p))

@@ -140,4 +140,44 @@ MainMenuPanel.prototype.renderSearchButton = function () {
   );
 };
 
+if (typeof BattlePanel !== 'undefined' && BattlePanel.prototype.renderAfterBattleControls) {
+  const origAfterBattle = BattlePanel.prototype.renderAfterBattleControls;
+  BattlePanel.prototype.renderAfterBattleControls = function () {
+    const base = origAfterBattle.call(this);
+    const room = this.props && this.props.room;
+    if (!room || !/^battle-[a-zA-Z0-9-]+$/.test(room.id)) return base;
+    const h = preact.h;
+    const rid = encodeURIComponent(room.id);
+    return h(
+      preact.Fragment,
+      null,
+      base,
+      h(
+        'p',
+        {style: 'margin-top:6px;display:flex;gap:8px;flex-wrap:wrap'},
+        h(
+          'a',
+          {
+            href: `/export-pkai/${rid}.pkai.jsonl`,
+            download: `${room.id}.pkai.jsonl`,
+            class: 'button',
+          },
+          h('i', {class: 'fa fa-download', 'aria-hidden': true}),
+          ' Export PkAI (.jsonl)'
+        ),
+        h(
+          'a',
+          {
+            href: `/export-pkai/${rid}.pkai.jsonl.zst`,
+            download: `${room.id}.pkai.jsonl.zst`,
+            class: 'button',
+          },
+          h('i', {class: 'fa fa-download', 'aria-hidden': true}),
+          ' Export PkAI (.zst)'
+        )
+      )
+    );
+  };
+}
+
 refreshMenu();

@@ -8,6 +8,7 @@ import os
 import shutil
 import signal
 import subprocess
+import sys
 import urllib.request
 import webbrowser
 from datetime import datetime
@@ -122,12 +123,13 @@ def ensure_default_checkpoint(path: Path) -> None:
 
 async def serve(args, env, actor, teams):
     url = f"http://127.0.0.1:{args.port}/"
+    log_dir = ROOT / "battle-logs/local" / datetime.now().strftime("%Y%m%d-%H%M%S")
     bot = ShowdownServerBot(
         "Pokax",
         actor,
         teams,
         dex=env.dex,
-        log_dir=ROOT / "battle-logs/local" / datetime.now().strftime("%Y%m%d-%H%M%S"),
+        log_dir=log_dir,
         server_url=f"ws://127.0.0.1:{args.port}/showdown/websocket",
     )
     exports = {
@@ -140,7 +142,12 @@ async def serve(args, env, actor, teams):
         ROOT / "scripts/local_ps.cjs",
         str(args.port),
         cwd=SERVER,
-        env={**os.environ, "POKAX_TEAMS": json.dumps(exports)},
+        env={
+            **os.environ,
+            "POKAX_TEAMS": json.dumps(exports),
+            "POKAX_LOG_DIR": str(log_dir),
+            "POKAX_PYTHON": sys.executable,
+        },
         stdout=asyncio.subprocess.PIPE,
     )
     tasks = []

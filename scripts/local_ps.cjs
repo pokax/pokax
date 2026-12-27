@@ -1,7 +1,10 @@
 // Launch the pinned server with process-local configuration, leaving config.js intact.
+const {execFile} = require('node:child_process');
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const server = process.cwd();
+const root = path.resolve(__dirname, '..');
 const web = path.resolve(__dirname, '../third_party/ps-web');
 const port = Number(process.argv[2]);
 const {StaticServer} = require(path.join(server, 'dist/lib/static-server'));
@@ -54,6 +57,39 @@ Object.assign(global.Config, {
     }
     if (url === '/~~pokax/action.php') {
       res.writeHead(200, {'Content-Type': 'application/json'}).end(']null');
+      return true;
+    }
+    const pkaiMatch = /^\/export-pkai\/(battle-[a-zA-Z0-9-]+)\.(pkai\.jsonl(?:\.zst)?)$/.exec(url);
+    if (pkaiMatch) {
+      const [, roomId, ext] = pkaiMatch;
+      const logDir = process.env.POKAX_LOG_DIR;
+      const py = process.env.POKAX_PYTHON;
+      const logPath = logDir ? path.join(logDir, `${roomId}.log`) : '';
+      if (!logPath || !py || !fs.existsSync(logPath)) {
+        res.writeHead(404, {'Content-Type': 'text/plain; charset=utf-8'}).end('Battle log not found');
+        return true;
+      }
+      const tmpOut = path.join(os.tmpdir(), `pokax-${process.pid}-${Date.now()}-${roomId}.${ext}`);
+      execFile(
+        py,
+        [path.join(root, 'scripts/convert_replay.py'), logPath, '-o', tmpOut, '--to', ext],
+        {cwd: root, timeout: 30000},
+        (err, _stdout, stderr) => {
+          if (err || !fs.existsSync(tmpOut)) {
+            fs.rmSync(tmpOut, {force: true});
+            res.writeHead(500, {'Content-Type': 'text/plain; charset=utf-8'}).end(`Export failed: ${stderr || err}`);
+            return;
+          }
+          const payload = fs.readFileSync(tmpOut);
+          fs.rmSync(tmpOut, {force: true});
+          res.writeHead(200, {
+            'Cache-Control': 'no-store',
+            'Content-Type': ext.endsWith('.zst') ? 'application/zstd' : 'application/x-ndjson; charset=utf-8',
+            'Content-Disposition': `attachment; filename="${roomId}.${ext}"`,
+          });
+          res.end(payload);
+        }
+      );
       return true;
     }
     const isAppRoute = url === '/' || url === '/newclient' || (!url.startsWith('/showdown') && !/\.[a-z0-9]+$/i.test(url) && url !== '/oldclient');

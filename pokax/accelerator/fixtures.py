@@ -114,3 +114,15 @@ STAGE_RIGHT = (
         species="incineroar", ability="intimidate", moves=("brickbreak", "earthquake", "shadowclaw", "swordsdance"),
     ),
 )
+
+# One shared pool exercises optional effects and both seats in the same executable.
+FIXTURES = {
+    "direct": (LEFT, RIGHT),
+    "pivots": (PIVOT_LEFT, PIVOT_RIGHT),
+    "items": (ITEM_LEFT, ITEM_RIGHT),
+    "held": (HELD_LEFT, HELD_RIGHT),
+    "stats": (STAT_LEFT, STAT_RIGHT),
+    "abilities": (ABILITY_LEFT, ABILITY_RIGHT),
+    "stages": (STAGE_LEFT, STAGE_RIGHT),
+}
+SUITE_PAIRS = [*FIXTURES.values(), *((b, a) for a, b in FIXTURES.values())]

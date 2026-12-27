@@ -24,9 +24,10 @@ from pokax.accelerator.fixtures import (  # noqa: E402
     STAGE_RIGHT,
     STAT_LEFT,
     STAT_RIGHT,
+    SUITE_PAIRS,
 )
 from pokax.accelerator.matchup import compile_matchup, compile_pool  # noqa: E402
-from pokax.accelerator.queue import play_queue  # noqa: E402
+from pokax.accelerator.queue import play_queue, replay_schedule  # noqa: E402
 from pokax.common.constants import default_teams_dir  # noqa: E402
 from pokax.rl import (  # noqa: E402
     BattleNetConfig,
@@ -38,7 +39,7 @@ from pokax.rl import (  # noqa: E402
     rnad_update,
 )
 from pokax.rl.staging import assemble_frames, pack_frame  # noqa: E402
-from scripts.benchmark_device_battles import mixed_schedule  # noqa: E402
+from scripts.benchmark_device_battles import _advance, _preview, mixed_schedule  # noqa: E402
 from scripts.benchmark_lanes import select  # noqa: E402
 
 
@@ -64,6 +65,14 @@ def main():
     check("ability_refill", jax.jit(partial(play_queue, lanes=128)), abilities, seeds)
     stages = compile_pool([(PIVOT_LEFT, PIVOT_RIGHT), (STAGE_LEFT, STAGE_RIGHT)], np.arange(len(seeds)) % 2)
     check("stage_refill", jax.jit(partial(play_queue, lanes=128)), stages, seeds)
+    suite = mixed_schedule(0, len(seeds), SUITE_PAIRS)
+    state, _ = jax.eval_shape(battle.initial, suite, seeds)
+    check("suite_preview", jax.jit(_preview), suite, seeds)
+    check("suite_step", jax.jit(_advance), suite, state)
+    check("suite_resident", battle.play, suite, seeds)
+    check("suite_waves", jax.jit(partial(play_queue, lanes=128, refill=False)), suite, seeds)
+    check("suite_refill", jax.jit(partial(play_queue, lanes=128)), suite, seeds)
+    check("compaction", jax.jit(partial(replay_schedule, lanes=128)), state.steps)
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)

@@ -12,6 +12,49 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 Reusing the engine and testing device execution
+
+Keep full Reg M-D training on the Rust engine with JAX for the actor and learner. The device experiment covers seven restricted fixtures, each in both seat orders. It does not cover the 20-team training pool. The results below do not count toward the full-battle target.
+
+### What is shared
+
+- At preview the existing Rust team compiler and dex supply HP, speed, PP, move properties and type matchups. Damage tables use the engine's integer damage and boost functions. The Python compiler still checks which interactions are safe for the restricted kernel. All 14 matchups produced the same arrays and dtypes as commit `17e7d85`.
+- The same JAX functions run via XLA on CPU or TPU, or via [IREE's Vulkan backend](https://iree.dev/guides/deployment-configurations/gpu-vulkan/) on a compatible GPU. The Vulkan path consumes exported StableHLO. No Python callback runs inside the device loop, and the TPU install does not need IREE.
+- The pinned Pokémon Showdown simulator remains the independent reference for Rust. [Chronoquazicalar](https://github.com/TurboRx/chronoquazicalar/blob/c6c636a9abbe8448bddb30ec4e2c66da03627026/engine/jax_battle_engine.py#L88) uses a level-80 damage factor and [resets active PP on switch](https://github.com/TurboRx/chronoquazicalar/blob/c6c636a9abbe8448bddb30ec4e2c66da03627026/engine/jax_battle_engine.py#L242). [Ninjask](https://github.com/dcabatin/Ninjask) targets M-C doubles. [Jaxcalibur](https://jaxcalibur.github.io/) describes its approach without distributing the engine on the project page. None was used as a substitute for Reg M-D singles.
+
+### Device measurements
+
+On an RX 9070 XT with driver 26.9.1, IREE 3.15.0 and JAX 0.12.2, 512 GPU games matched Rust at all 10,257 decisions including battle RNG and legal actions. For each timed size, the entire resident terminal state also matched JAX on CPU. Both queue schedules agreed per game on winner, decisions and invalid flags. The 8,192 games took 162,851 decisions, and the 65,536 games took 1,302,497.
+
+| Device | Games | Queue lanes | Repeats | Resident ms | Waves ms | Refill ms | Assignment replay ms | Upload ms | Download ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| RX 9070 XT | 8,192 | 512 | 7 | 82.37 | 775.64 | 491.12 | 105.45 | 2.31 | 0.67 |
+| Ryzen 7 9700X | 8,192 | 512 | 7 | 109.65 | 148.20 | 95.00 | 0.42 | 0.84 | 0.14 |
+| RX 9070 XT | 65,536 | 8,192 | 5 | 605.73 | 1,214.44 | 649.83 | 229.66 | 2.79 | 0.90 |
+| Ryzen 7 9700X | 65,536 | 8,192 | 5 | 600.22 | 742.93 | 447.02 | 3.87 | 1.11 | 0.18 |
+
+Times are synchronized medians after compilation and warm-up. Resident runs every game at once. Waves wait for the slowest lane, while refill assigns new games to free lanes. The separate compaction replay uses the same assignment function and recorded decision counts. It includes counters and length gathers, excludes state initialization and result writes, and reproduced 324 and 178 refill rounds. Do not subtract this microbenchmark from kernel time. Upload covers seeds and matchup tables. Download covers the refill results. Both are outside the execution timings.
+
+For 8,192 games the resident GPU batch was fastest. At 65,536 games the CPU refill queue reached 146,607 games/s, ahead of both GPU resident (108,194) and GPU refill (100,851). Assignment alone is expensive on this Vulkan backend. These measurements do not justify a full rule port. Measure both single-chip TPUs before extending the subset. All 17 TPU export checks passed on the development host. They establish StableHLO export only.
+
+Separately, Rust matched Showdown on 25 games per orientation and fixture (350 games, seeds 6000–6349) and all 200 tracker regression games from seed 2000. On the full training pool, one million games in each Rust mode reproduced 500,284 player-one wins, 499,716 player-two wins and 23,463,024 decisions. Single runs measured 289,588 games/s outcome-only and 178,647 games/s with trackers on the 9700X. These use different teams and policies from the device experiment.
+
+### Reproduction
+
+Rebuild the Python extension after updating the submodule and generated dex. Omit `--vulkan-target` for JAX. The [Colab notebook](../examples/colab_tpu.ipynb) requires a single TPU and saves both M5 reports in `pokax-m5.zip`.
+
+```sh
+maturin develop --release --locked
+python scripts/check_tpu_lowering.py
+python scripts/benchmark_device_battles.py --suite --verify 512 --games 8192 --lanes 512 --repeats 7 --out cpu.json
+python scripts/benchmark_device_battles.py --suite --verify 512 --games 65536 --lanes 8192 --repeats 5 --out cpu-wide.json
+
+# Optional Vulkan run. Choose the device index and target for your GPU.
+python -m pip install -e ".[vulkan]"
+python scripts/benchmark_device_battles.py --suite --vulkan-target gfx1201 --vulkan-device 0 --verify 512 --games 8192 --lanes 512 --repeats 7 --out gpu.json
+python scripts/benchmark_device_battles.py --suite --vulkan-target gfx1201 --verify 512 --games 65536 --lanes 8192 --repeats 5 --out wide.json
+```
+
 ## M5 Attack stages and switching
 
 The `--stages` fixture adds Swords Dance and Intimidate. The two active members each carry Attack and Special Attack stages. Leaving the field or fainting clears them. Inner Focus blocks Intimidate and Competitive raises Special Attack only on a successful drop. A critical hit ignores negative Attack stages and keeps positive ones. The host compiles 13 damage levels per move and target for batches with stage changes. The device selects the level at execution time, including for suspended attacks.

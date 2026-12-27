@@ -60,7 +60,9 @@ def _draw(state, enabled=True):
     t = jnp.stack((b[0] << 17, (b[1] << 17) | (b[0] >> 15)))
     c ^= a
     d ^= b
-    next_state = jnp.stack((a ^ d, b ^ c, c ^ t, (d[::-1] << 13) | (d >> 19)))
+    # The Vulkan backend cannot lower reverse on unsigned words.
+    swapped = jnp.stack((d[1], d[0]))
+    next_state = jnp.stack((a ^ d, b ^ c, c ^ t, (swapped << 13) | (d >> 19)))
     return jnp.where(enabled, next_state, state), result
 
 

@@ -1,5 +1,9 @@
 """Parity tests for fixed-width selection, queue scheduling and device staging."""
 
+import json
+import os
+import sys
+
 import jax
 import numpy as np
 import pytest
@@ -22,14 +26,16 @@ from pokax.accelerator.fixtures import (
     STAGE_RIGHT,
     STAT_LEFT,
     STAT_RIGHT,
+    SUITE_PAIRS,
 )
-from pokax.accelerator.matchup import Item, compile_matchup, compile_pool
-from pokax.accelerator.queue import play_queue
+from pokax.accelerator.matchup import Item, compile_matchup, compile_pool, reference_team
+from pokax.accelerator.queue import play_queue, replay_schedule
 from pokax.common.constants import Phase, default_teams_dir
 from pokax.rl import BattleNetConfig, DoubleBufferedVecRunner, build_dex_tables, init_rnad_state, load_team_dir
 from pokax.rl.staging import pack_frame, unpack_frame
 from pokax.singles_63.constants import CANONICAL_60_INDICES
 from pokax.singles_63.observation import alloc_batch_obs_buffers
+from scripts import benchmark_device_battles
 from scripts.benchmark_device_battles import verify
 from scripts.benchmark_lanes import pack, select
 
@@ -77,10 +83,45 @@ def test_mixed_queue_preserves_arbitrary_schedule_and_rng():
             np.testing.assert_array_equal(expected[subset], field)
     for lanes, refill in ((1, True), (5, True), (5, False), (len(ids), True)):
         output = play_queue(pool, seeds, lanes=lanes, refill=refill)
+        assert replay_schedule(ref.steps, lanes=lanes, refill=refill) == output.rounds
         for field in ("winner", "steps", "invalid"):
             np.testing.assert_array_equal(getattr(output, field), getattr(ref, field))
     with pytest.raises(ValueError, match="one matchup ID"):
         play_queue(pool, seeds[:-1], lanes=5)
+
+
+@pytest.mark.parametrize("queue_only", [False, True])
+def test_suite_benchmark(monkeypatch, tmp_path, queue_only):
+    # Setting the target opts in to the same end-to-end test on a real Vulkan device.
+    path = tmp_path / "suite.json"
+    argv = ["benchmark", "--suite", "--verify", "28", "--games", "57", "--lanes", "11"]
+    argv.extend(["--repeats", "1", "--out", str(path)])
+    if queue_only:
+        argv.append("--queue-only")
+    target = os.environ.get("POKAX_VULKAN_TARGET")
+    if target:
+        argv.extend(["--vulkan-target", target])
+    monkeypatch.setattr(sys, "argv", argv)
+    benchmark_device_battles.main()
+    report = json.loads(path.read_text())
+    assert report["backend"] == ("iree-vulkan" if target else jax.default_backend())
+    assert report["matchups"] == len(SUITE_PAIRS) == 14
+    assert ("resident" in report) != queue_only
+    assert report["verified_steps"] > report["verified"] == 28
+    assert report["compaction_rounds"] == report["refill"]["rounds_after_preview"]
+    assert report["compaction_replay_ms"] > 0
+    assert report["wins_p1"] + report["wins_p2"] == 57
+
+
+def test_device_tables_are_only_available_at_preview():
+    env = pokax.make("champions_singles_regmd")
+    env.reset(reference_team(STAGE_LEFT), reference_team(STAGE_RIGHT), seed=37)
+    neutral = env.engine._device_tables(False)
+    staged = env.engine._device_tables(True)
+    np.testing.assert_array_equal(neutral["damage"], np.reshape(staged["damage"], (-1, 13))[:, 6])
+    env.engine.step_indices(0, 0)
+    with pytest.raises(ValueError, match="team preview"):
+        env.engine._device_tables(True)
 
 
 @pytest.mark.parametrize("bad", [[], [-1], [4], [1.2], [[0, 1]]])

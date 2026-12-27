@@ -6,8 +6,8 @@ import pytest
 
 import pokax
 from pokax.accelerator import battle
-from pokax.accelerator.fixtures import LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
-from pokax.accelerator.matchup import compile_matchup, compile_pool
+from pokax.accelerator.fixtures import ITEM_LEFT, ITEM_RIGHT, LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
+from pokax.accelerator.matchup import Item, compile_matchup, compile_pool
 from pokax.accelerator.queue import play_queue
 from pokax.common.constants import Phase, default_teams_dir
 from pokax.rl import BattleNetConfig, DoubleBufferedVecRunner, build_dex_tables, init_rnad_state, load_team_dir
@@ -57,7 +57,7 @@ def test_mixed_queue_preserves_arbitrary_schedule_and_rng():
     for i, pair in enumerate(MIXED_PAIRS):
         subset = ids == i
         actual = jax.device_get(battle.play(compile_matchup(*pair), seeds[subset]))
-        for expected, field in zip(ref, actual, strict=True):
+        for expected, field in zip(jax.tree.leaves(ref), jax.tree.leaves(actual), strict=True):
             np.testing.assert_array_equal(expected[subset], field)
     for lanes, refill in ((1, True), (5, True), (5, False), (len(ids), True)):
         output = play_queue(pool, seeds, lanes=lanes, refill=refill)
@@ -71,6 +71,44 @@ def test_mixed_queue_preserves_arbitrary_schedule_and_rng():
 def test_reject_invalid_matchup_schedule(bad):
     with pytest.raises(ValueError, match="matchup"):
         compile_pool(MIXED_PAIRS, np.asarray(bad))
+
+
+def test_consumable_thresholds_and_survival():
+    # Full HP, a chipped target, lethal damage, half HP, and a miss.
+    before = np.array([101, 100, 101, 101, 101, 101, 50], np.int32)
+    damage = np.array([130, 100, 101, 51, 50, 51, 0], np.int32)
+    sash, sitrus, oran = Item.FOCUS_SASH, Item.SITRUS_BERRY, Item.ORAN_BERRY
+    held = np.array([sash, sash, sitrus, sitrus, sitrus, oran, oran], np.int32)
+    hp, items = jax.jit(battle._after_damage)(before, damage, 101, held)
+    np.testing.assert_array_equal(hp, [1, 0, 0, 75, 51, 60, 50])
+    np.testing.assert_array_equal(items, [0, sash, sitrus, 0, sitrus, 0, oran])
+    hp, _ = battle._after_damage(hp, 30, 101, items)
+    assert hp[0] == 0 and hp[3] == 45 and hp[5] == 30
+
+
+def test_item_state_survives_pivots_and_resets_on_refill():
+    assert verify(15, first=37, left=ITEM_LEFT, right=ITEM_RIGHT) > 15
+    ids = np.arange(67) % 2
+    seeds = battle.prepare_seeds(9, len(ids))
+    pool = compile_pool([(LEFT, RIGHT), (ITEM_LEFT, ITEM_RIGHT)], ids)
+    final = jax.device_get(battle.play(pool, seeds))
+    assert not final.invalid.any() and not final.items[ids == 0].any()
+    consumed = np.where(final.items[ids == 1] == 0, pool.tables.items[1], 0)
+    assert set(np.unique(consumed)) == set(Item)
+    result = play_queue(pool, seeds, lanes=5)
+    for field in ("winner", "steps", "invalid"):
+        np.testing.assert_array_equal(getattr(result, field), getattr(final, field))
+
+
+def test_unsupported_item_interactions_are_rejected():
+    with pytest.raises(ValueError, match="Unnerve"):
+        compile_matchup(ITEM_LEFT, RIGHT)
+    with pytest.raises(ValueError, match="unburden"):
+        compile_matchup((*LEFT[:-1], LEFT[-1]._replace(item="focussash")), RIGHT)
+    with pytest.raises(ValueError, match="duplicate"):
+        compile_matchup((ITEM_LEFT[0], LEFT[1]._replace(item="focussash"), *LEFT[2:]), ITEM_RIGHT)
+    with pytest.raises(ValueError, match="leftovers"):
+        compile_matchup((LEFT[0]._replace(item="leftovers"), *LEFT[1:]), RIGHT)
 
 
 def test_pivot_order_waits_for_replacement_and_resumes_once():

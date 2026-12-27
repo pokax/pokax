@@ -35,3 +35,18 @@ PIVOT_RIGHT = (
 
 # Distinct tables and both orientations exercise matchup selection after refill.
 MIXED_PAIRS = [(LEFT, RIGHT), (PIVOT_LEFT, PIVOT_RIGHT), (RIGHT, LEFT), (PIVOT_RIGHT, PIVOT_LEFT)]
+
+ITEM_LEFT = (
+    PIVOT_LEFT[0]._replace(item="focussash"),
+    PIVOT_LEFT[1]._replace(item="sitrusberry"),
+    PIVOT_LEFT[2]._replace(item="oranberry"),
+    *PIVOT_LEFT[3:],
+)
+ITEM_RIGHT = (
+    PIVOT_RIGHT[0]._replace(item="focussash"),
+    PIVOT_RIGHT[1]._replace(item="oranberry"),
+    PIVOT_RIGHT[2]._replace(item="sitrusberry"),
+    PIVOT_RIGHT[3],
+    Member("goodra", "hydration", ("dragonclaw", "dragonpulse", "earthquake", "surf")),
+    PIVOT_RIGHT[5],
+)

@@ -15,8 +15,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
-from pokax.accelerator.matchup import compile_matchup, compile_pool, reference_team  # noqa: E402
+from pokax.accelerator.fixtures import ITEM_LEFT, ITEM_RIGHT, LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
+from pokax.accelerator.matchup import ITEM_NAMES, compile_matchup, compile_pool, reference_team  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import Phase  # noqa: E402
 
@@ -62,6 +62,7 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -
                     "order": cpu.party[i, s].tolist(),
                     "hp": cpu.hp[i, s].tolist(),
                     "pp": cpu.pp[i, s].tolist(),
+                    "items": [ITEM_NAMES[v] for v in cpu.items[i, s]] if cpu.items is not None else [""] * 6,
                 }
                 expected = {
                     "turn": env.engine.turn,
@@ -70,6 +71,7 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -
                     "order": side["partyOrder"],
                     "hp": [m["hp"] for m in mons],
                     "pp": [[v["pp"] for v in m["moves"]] for m in mons],
+                    "items": [m["item"] for m in mons],
                 }
                 if not env.engine.terminated:
                     actual["mask"] = int(masks[i, s] @ (1 << np.arange(16)))
@@ -97,6 +99,7 @@ def main() -> None:
     mode = args.add_mutually_exclusive_group()
     mode.add_argument("--pivots", action="store_true", help="Include U-turn, Volt Switch and Flip Turn")
     mode.add_argument("--mixed", action="store_true", help="Interleave direct and pivot pairs in both orientations")
+    mode.add_argument("--items", action="store_true", help="Test Focus Sash and HP berries with pivots")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -107,6 +110,8 @@ def main() -> None:
         args.error("TPU requested but JAX selected " + jax.default_backend())
 
     left, right = (PIVOT_LEFT, PIVOT_RIGHT) if opt.pivots else (LEFT, RIGHT)
+    if opt.items:
+        left, right = ITEM_LEFT, ITEM_RIGHT
     checked = verify(opt.verify, left=left, right=right, mixed=opt.mixed)
     tables = mixed_schedule(0, opt.games) if opt.mixed else compile_matchup(left, right)
     host = tables, battle.prepare_seeds(0, opt.games)
@@ -145,7 +150,8 @@ def main() -> None:
     report = {
         "scope": "restricted matchups, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
-        "pivots": opt.pivots or opt.mixed,
+        "pivots": opt.pivots or opt.mixed or opt.items,
+        "items": opt.items,
         "matchups": len(MIXED_PAIRS) if opt.mixed else 1,
         "games": opt.games,
         "lanes": opt.lanes,

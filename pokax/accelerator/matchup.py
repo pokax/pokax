@@ -1,6 +1,7 @@
 """Compile a checked direct-damage singles matchup for the device kernel."""
 
 import json
+from enum import IntEnum
 from typing import NamedTuple
 
 import numpy as np
@@ -8,10 +9,21 @@ import numpy as np
 from pokax.common.constants import format_json_path
 
 
+class Item(IntEnum):
+    NONE = 0
+    FOCUS_SASH = 1
+    SITRUS_BERRY = 2
+    ORAN_BERRY = 3
+
+
+ITEM_NAMES = ("", "focussash", "sitrusberry", "oranberry")
+
+
 class Member(NamedTuple):
     species: str
     ability: str
     moves: tuple[str, ...]
+    item: str = ""
 
 
 class Matchup(NamedTuple):
@@ -25,6 +37,7 @@ class Matchup(NamedTuple):
     base: np.ndarray         # [side, mon, move, opposing mon]
     pivot: np.ndarray        # successful hit requests a mid-turn replacement
     effectiveness: np.ndarray  # quarter units, 0 = immune
+    items: np.ndarray | None  # omit item state entirely for item-free kernels
 
 
 class MatchupPool(NamedTuple):
@@ -42,11 +55,13 @@ def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids
     if ids.min() < 0 or ids.max() >= len(pairs):
         raise ValueError("matchup ID out of range")
     matches = [compile_matchup(*pair) for pair in pairs]
-    tables = Matchup(*(np.stack(values) for values in zip(*matches, strict=True)))
+    if any(m.items is not None for m in matches):
+        matches = [m if m.items is not None else m._replace(items=np.zeros_like(m.hp)) for m in matches]
+    tables = Matchup(*(None if values[0] is None else np.stack(values) for values in zip(*matches, strict=True)))
     return MatchupPool(tables, ids.astype(np.int32))
 
 
-# In this subset there are no weather, terrain, items, status or stat changes.
+# In this subset there are no weather, terrain, status or stat changes.
 # No incoming ability may react to damage, new targets, or switches.
 _ABILITIES = set("""
 chlorophyll solarpower raindish immunity sandveil innerfocus snowcloak
@@ -64,19 +79,27 @@ smartstrike stoneedge surf xscissor uturn voltswitch flipturn
 def reference_team(team: tuple[Member, ...]) -> str:
     """Fixed gender avoids RNG consumption during team instantiation."""
     return "\n\n".join(
-        f"{m.species} (M)\nAbility: {m.ability}\nLevel: 50\nSerious Nature\n"
+        f"{m.species} (M)" + (f" @ {m.item}" if m.item else "")
+        + f"\nAbility: {m.ability}\nLevel: 50\nSerious Nature\n"
         + "\n".join(f"- {move}" for move in m.moves)
         for m in team
     )
 
 
 def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matchup:
-    """Use canonical dex IDs, neutral nature, zero SP and no held items."""
+    """Use canonical dex IDs, neutral nature, zero SP and supported consumables."""
     data = json.loads(format_json_path("gen9championsbssregmd").read_text())
     species = {s["id"]: s for s in data["species"]}
     moves = {m["id"]: m for m in data["moves"]}
     teams = (left, right)
-    for team in teams:
+    for side, team in enumerate(teams):
+        held = [m.item for m in team if m.item]
+        if len(held) != len(set(held)):
+            raise ValueError("duplicate held item")
+        if any(item in ("sitrusberry", "oranberry") for item in held) and any(
+            m.ability == "unnerve" for m in teams[1 - side]
+        ):
+            raise ValueError("berries against Unnerve require the full engine")
         if len(team) != 6 or len({m.species for m in team}) != 6:
             raise ValueError("expected six distinct species per team")
         for m in team:
@@ -86,6 +109,8 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
             abilities = {a.lower().replace(" ", "") for a in sp["abilities"].values()}
             if m.ability not in _ABILITIES or m.ability not in abilities:
                 raise ValueError(f"unsupported ability: {m.ability}")
+            if m.item not in ITEM_NAMES or (m.item and m.ability == "unburden"):
+                raise ValueError(f"unsupported held item or interaction: {m.item}/{m.ability}")
             if len(m.moves) != 4 or len(set(m.moves)) != 4:
                 raise ValueError("expected four distinct moves per member")
             for move in m.moves:
@@ -124,4 +149,5 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                     eff[ix][j] = multiplier
     if np.intersect1d(speed[0], speed[1]).size:
         raise ValueError("opposing speed ties require the full engine")
-    return Matchup(hp, speed, pp, priority, accuracy, crit, stab, base, pivot, eff)
+    items = np.array([[ITEM_NAMES.index(m.item) for m in team] for team in teams], np.int32)
+    return Matchup(hp, speed, pp, priority, accuracy, crit, stab, base, pivot, eff, items if items.any() else None)

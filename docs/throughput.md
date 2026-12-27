@@ -12,6 +12,16 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 consumables
+
+The optional `--items` pair combines pivots with Focus Sash, Sitrus Berry and Oran Berry. Full-HP survival resolves before deciding whether an attack is still pending. Healing requires a surviving target at or below half HP. Items stay with their original team member through switches and reset on lane refill. Item-free batches omit the held-item array at compile time. The prototype rejects unsupported held items, duplicate items, consumables on Unburden users and berry matchups against Unnerve.
+
+The Rust replay checks both parties' held items after every decision. All 512 games passed (10,188 decisions). The resident, wave and refill runs agreed for 8,192 games (165,080 decisions). On the development CPU, 512-lane refill took 50.98 ms versus 74.42 ms for waves, using five synchronized repetitions. These are restricted fixtures. Use full Rust rules for training.
+
+```sh
+python scripts/benchmark_device_battles.py --items --verify 512 --games 8192 --lanes 512 --repeats 5
+```
+
 ## M5 mixed matchups and on-demand preview
 
 The queue now initializes preview, HP, PP and both random streams only for the current batch of lanes. Seeds, matchup IDs and output records still scale with game count. The per-game ID indexes shared matchup tables even after lanes refill. The host rejects invalid schedules before XLA gathers. The default benchmark still compares both queue schedules with a resident batch. Use `--queue-only` for large runs to avoid allocating that full reference batch.

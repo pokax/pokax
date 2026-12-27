@@ -2,15 +2,68 @@
 
 from __future__ import annotations
 
+import gzip
 import html
 import json
 import re
+import shutil
+import subprocess
+import tempfile
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+from pokax.pkai.io import read_pkai_jsonl
 from pokax.pkai.ps_adapter import ShowdownAdapter
 from pokax.pkai.schema import validate_viewer_isolation
+
+_GZIP_MAGIC = b"\x1f\x8b"
+_ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+_TITLE_RE = re.compile(r"<title\b[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+_KNOWN_REPLAY_SUFFIXES = (
+    ".pkai.jsonl.zst",
+    ".pkai.jsonl.gz",
+    ".pkai.jsonl",
+    ".pkai.zst",
+    ".pkai.gz",
+    ".pkai",
+    ".jsonl.zst",
+    ".jsonl.gz",
+    ".jsonl",
+    ".html.zst",
+    ".html.gz",
+    ".htm.zst",
+    ".htm.gz",
+    ".json.zst",
+    ".json.gz",
+    ".log.zst",
+    ".log.gz",
+    ".txt.zst",
+    ".txt.gz",
+    ".html",
+    ".htm",
+    ".json",
+    ".log",
+    ".txt",
+    ".zst",
+    ".gz",
+)
+_PROTOCOL_MARKER_PREFIXES = (
+    "|player|",
+    "|poke|",
+    "|switch|",
+    "|drag|",
+    "|turn|",
+    "|move|",
+    "|start",
+    "|teampreview",
+    "|tier|",
+    "|gen|",
+    "|win|",
+    "|tie",
+    "|-damage|",
+    "|faint|",
+)
 
 _HTML_LOG_PATTERNS = (
     re.compile(
@@ -263,13 +316,34 @@ def pkai_to_showdown_lines(
     re-parsing), not a byte-identical reconstruction of original chat/timestamps.
     """
     names = display_names if display_names is not None else _default_display_names()
-    parsed = [json.loads(ev) if isinstance(ev, str) else ev for ev in events]
+    parsed: List[Dict[str, Any]] = []
+    for ev in events:
+        obj = json.loads(ev) if isinstance(ev, str) else ev
+        if isinstance(obj, dict) and isinstance(obj.get("event"), dict) and isinstance(obj["event"].get("type"), str):
+            obj = obj["event"]
+        if isinstance(obj, dict):
+            parsed.append(obj)
 
     player_names = [p1_name, p2_name]
     mon_info: Dict[Tuple[int, int], Dict[str, Any]] = {}
     active_mon: Dict[Tuple[int, int], int] = {}
     side_status: Dict[Tuple[int, int], Optional[str]] = {}
     lines: List[str] = []
+    started = False
+    current_terrain: Optional[str] = None
+
+    has_start_battle = any(ev.get("type") == "start_battle" for ev in parsed)
+    if parsed and not has_start_battle:
+        lines.extend(
+            [
+                "|init|battle",
+                f"|title|{p1_name} vs. {p2_name}",
+                f"|player|p1|{p1_name}|1|",
+                f"|player|p2|{p2_name}|2|",
+                "|gametype|singles",
+                "|gen|9",
+            ]
+        )
 
     def mon_nick(side: int, mon_id: int, fallback_species: str = "") -> str:
         info = mon_info.get((side, mon_id))
@@ -325,16 +399,27 @@ def pkai_to_showdown_lines(
                     break
             lines.append(f"|teampreview|{bring_size}")
             lines.append("|start")
+            started = True
         elif etype == "turn":
+            if not started:
+                lines.append("|start")
+                started = True
             lines.append(f"|turn|{int(ev['turn'])}")
         elif etype == "switch":
+            if not started:
+                lines.append("|start")
+                started = True
             s, slot, mid = int(ev["side"]), int(ev.get("slot", 0)), int(ev["mon_id"])
             sp_name = _pretty_name("species", str(ev["species"]), names)
+            disguised_as = ev.get("disguised_as")
+            display_mid = int(disguised_as) if disguised_as is not None else mid
             info = mon_info.setdefault(
-                (s, mid), {"species": sp_name, "level": 50, "gender": None, "nick": sp_name.split("-")[0]}
+                (s, display_mid),
+                {"species": sp_name, "level": 50, "gender": None, "nick": sp_name.split("-")[0]},
             )
-            info["species"] = sp_name
-            active_mon[(s, slot)] = mid
+            if disguised_as is None:
+                info["species"] = sp_name
+            active_mon[(s, slot)] = display_mid
             st = ev.get("status")
             side_status[(s, mid)] = st
             cmd = "drag" if ev.get("reason") == "drag" else "switch"
@@ -495,8 +580,11 @@ def pkai_to_showdown_lines(
         elif etype == "terrain":
             t = str(ev.get("terrain", "none"))
             if t == "none":
-                lines.append("|-fieldend|move: Terrain")
+                ended = _TERRAIN_TO_PS.get(current_terrain, "Terrain") if current_terrain else "Terrain"
+                lines.append(f"|-fieldend|move: {ended}")
+                current_terrain = None
             else:
+                current_terrain = t
                 lines.append(f"|-fieldstart|move: {_TERRAIN_TO_PS.get(t, t)}")
         elif etype == "field_effect":
             eff = _FIELD_EFFECT_TO_PS.get(str(ev["effect"]), str(ev["effect"]))
@@ -583,8 +671,332 @@ def render_showdown_html(
     )
 
 
+def _strip_replay_suffix(filename: str) -> str:
+    base = Path(filename).name if filename else "imported-replay"
+    lower = base.lower()
+    for suffix in _KNOWN_REPLAY_SUFFIXES:
+        if lower.endswith(suffix):
+            stripped = base[: -len(suffix)]
+            return stripped or "imported-replay"
+    return Path(base).stem or "imported-replay"
+
+
+def _unwrap_pkai_event(obj: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return None
+    if isinstance(obj.get("type"), str):
+        return obj
+    inner = obj.get("event")
+    if isinstance(inner, dict) and isinstance(inner.get("type"), str):
+        return inner
+    return None
+
+
+def _decompress_zstd_fallback(data: bytes) -> Optional[bytes]:
+    try:
+        from compression import zstd as std_zstd  # type: ignore[import-not-found]
+
+        return std_zstd.decompress(data)
+    except Exception:
+        pass
+    try:
+        import zstandard  # type: ignore[import-not-found]
+
+        return zstandard.ZstdDecompressor().decompress(data)
+    except Exception:
+        pass
+    zstd_bin = shutil.which("zstd")
+    if zstd_bin:
+        res = subprocess.run([zstd_bin, "-dc"], input=data, capture_output=True, check=False)
+        if res.returncode == 0:
+            return res.stdout
+    return None
+
+
+def _sanitize_playback_lines(lines: Sequence[str], *, apply_public_hp: bool = False) -> List[str]:
+    raw_lines = [ln.rstrip("\r") for ln in lines]
+    init_indices = [i for i, ln in enumerate(raw_lines) if ln == "|init|battle"]
+    if init_indices:
+        raw_lines = raw_lines[init_indices[-1] + 1 :]
+    out: List[str] = []
+    for ln in raw_lines:
+        if not ln:
+            continue
+        if ln.startswith((">", "|init|", "|deinit", "|noinit|", "|request|", "|sentchoice|")):
+            continue
+        out.append(public_hp(ln) if apply_public_hp else ln)
+    return out
+
+
+def _validate_protocol_lines(lines: Sequence[str]) -> None:
+    if not any(ln.startswith(_PROTOCOL_MARKER_PREFIXES) for ln in lines):
+        raise ValueError(
+            "Unrecognized battle log format: expected Pokémon Showdown (.html/.json/.log) "
+            "or PkAI (.pkai/.pkai.gz/.pkai.zst/.pkai.jsonl[.gz|.zst]) content."
+        )
+
+
+def _extract_html_title(raw_html: str) -> Optional[str]:
+    m = _TITLE_RE.search(raw_html)
+    if not m:
+        return None
+    title = html.unescape(m.group(1)).strip()
+    colon_idx = title.find(":")
+    if colon_idx >= 0:
+        hyphen_idx = title.rfind(" - ")
+        if hyphen_idx > colon_idx + 2:
+            title = title[colon_idx + 1 : hyphen_idx].strip()
+        else:
+            title = title[colon_idx + 1 :].strip()
+    return title or None
+
+
+def _build_playback_payload(
+    lines: Sequence[str],
+    *,
+    replay_id: str,
+    format_id: str,
+    source_format: str,
+    title_hint: Optional[str] = None,
+    apply_public_hp: bool = False,
+) -> Dict[str, Any]:
+    clean = _sanitize_playback_lines(lines, apply_public_hp=apply_public_hp)
+    _validate_protocol_lines(clean)
+
+    p1: Optional[str] = None
+    p2: Optional[str] = None
+    tier: Optional[str] = None
+    proto_title: Optional[str] = None
+    turns = 0
+
+    for ln in clean:
+        if ln.startswith("|player|p1|"):
+            parts = ln.split("|")
+            if len(parts) > 3 and parts[3]:
+                p1 = parts[3]
+        elif ln.startswith("|player|p2|"):
+            parts = ln.split("|")
+            if len(parts) > 3 and parts[3]:
+                p2 = parts[3]
+        elif ln.startswith("|tier|"):
+            parts = ln.split("|", 2)
+            if len(parts) > 2 and parts[2]:
+                tier = parts[2].strip()
+        elif ln.startswith("|title|"):
+            parts = ln.split("|", 2)
+            if len(parts) > 2 and parts[2]:
+                proto_title = parts[2].strip()
+        elif ln.startswith("|turn|"):
+            parts = ln.split("|")
+            if len(parts) > 2 and parts[2].isdigit():
+                turns = max(turns, int(parts[2]))
+
+    players = [p1 or "Player 1", p2 or "Player 2"]
+    resolved_format = format_id or _infer_format_id(clean, replay_id)
+
+    if title_hint:
+        title = title_hint
+    elif proto_title:
+        title = f"{tier} {proto_title}" if tier and not proto_title.startswith("[") else proto_title
+    elif p1 and p2:
+        prefix = f"{tier} " if tier else ""
+        title = f"{prefix}{p1} vs. {p2}"
+    else:
+        title = replay_id or "Imported replay"
+
+    return {
+        "title": title,
+        "replay_id": replay_id,
+        "format_id": resolved_format,
+        "source_format": source_format,
+        "players": players,
+        "turns": turns,
+        "log": "\n".join(clean),
+    }
+
+
+def load_replay_for_playback(
+    data: bytes,
+    filename: str = "",
+    *,
+    p1_name: str = "Player 1",
+    p2_name: str = "Player 2",
+) -> Dict[str, Any]:
+    """Parse any supported Showdown or PkAI replay payload into Showdown frontend playback JSON.
+
+    Supports magic-byte and content-based auto-detection across:
+    - Pokémon Showdown `.html` / `.htm` (modern `battle-log-data` and legacy `log`)
+    - Pokémon Showdown `.json` (`replay.pokemonshowdown.com/<id>.json`)
+    - Pokémon Showdown raw protocol `.log` / `.txt` (including local bot room logs)
+    - PkAI v3.0 `.pkai`, `.pkai.gz`, `.pkai.zst`, `.pkai.jsonl`, `.pkai.jsonl.gz`, `.pkai.jsonl.zst`,
+      JSON arrays / `{"events": [...]}` envelopes, and `EventExt` records.
+    """
+    if not data:
+        raise ValueError("Empty replay file")
+
+    lower_name = Path(filename).name.lower() if filename else ""
+    stem = _strip_replay_suffix(filename)
+    compressed_ext = ""
+
+    if data.startswith(_ZSTD_MAGIC):
+        tmp_path: Optional[Path] = None
+        rust_err: Optional[Exception] = None
+        try:
+            with tempfile.NamedTemporaryFile(suffix=".pkai.zst", delete=False) as tf:
+                tf.write(data)
+                tmp_path = Path(tf.name)
+            events = read_pkai_jsonl(tmp_path, as_json_str=False)
+            if events:
+                lines = pkai_to_showdown_lines(events, p1_name=p1_name, p2_name=p2_name)
+                src_fmt = "pkai.jsonl.zst" if ".jsonl." in lower_name else "pkai.zst"
+                return _build_playback_payload(
+                    lines,
+                    replay_id=stem,
+                    format_id=_infer_format_id(lines, stem),
+                    source_format=src_fmt,
+                )
+        except Exception as exc:
+            rust_err = exc
+        finally:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+
+        decompressed = _decompress_zstd_fallback(data)
+        if decompressed is None:
+            raise ValueError(f"Failed to parse Zstd replay: {rust_err or 'empty Zstd archive'}") from rust_err
+        data = decompressed
+        compressed_ext = ".zst"
+    elif data.startswith(_GZIP_MAGIC):
+        try:
+            data = gzip.decompress(data)
+        except Exception as exc:
+            raise ValueError(f"Invalid gzip archive: {exc}") from exc
+        compressed_ext = ".gz"
+
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise ValueError("Unsupported binary file: expected UTF-8 text, gzip, or zstd replay") from exc
+
+    stripped = text.strip()
+    if not stripped:
+        raise ValueError("Empty replay content")
+
+    # 1. Showdown HTML replay (modern or legacy)
+    if any(pat.search(text) for pat in _HTML_LOG_PATTERNS):
+        rid, fmt, lines = extract_showdown_html_replay(text, default_id=stem)
+        return _build_playback_payload(
+            lines,
+            replay_id=rid,
+            format_id=fmt,
+            source_format=f"html{compressed_ext}",
+            title_hint=_extract_html_title(text),
+        )
+
+    # 2. Single JSON document (Showdown replay JSON or PkAI JSON array/envelope)
+    if stripped[0] in ("{", "["):
+        try:
+            parsed_json = json.loads(stripped)
+        except json.JSONDecodeError:
+            parsed_json = None
+
+        if isinstance(parsed_json, dict):
+            if isinstance(parsed_json.get("log"), str):
+                rid = str(parsed_json.get("id") or stem)
+                fmt = str(parsed_json.get("formatid") or parsed_json.get("format") or "")
+                players = parsed_json.get("players")
+                title_hint: Optional[str] = None
+                if isinstance(players, list) and len(players) >= 2:
+                    joined = " vs. ".join(str(p) for p in players if p)
+                    fmt_label = str(parsed_json.get("format") or "")
+                    title_hint = f"[{fmt_label}] {joined}" if fmt_label and not fmt_label.startswith("[") else (
+                        f"{fmt_label} {joined}" if fmt_label else joined
+                    )
+                return _build_playback_payload(
+                    parsed_json["log"].splitlines(),
+                    replay_id=rid,
+                    format_id=fmt,
+                    source_format=f"json{compressed_ext}",
+                    title_hint=title_hint,
+                )
+
+            if isinstance(parsed_json.get("events"), list):
+                unwrapped = [_unwrap_pkai_event(ev) for ev in parsed_json["events"]]
+                if unwrapped and all(ev is not None for ev in unwrapped):
+                    events_list = [ev for ev in unwrapped if ev is not None]
+                    lines = pkai_to_showdown_lines(events_list, p1_name=p1_name, p2_name=p2_name)
+                    return _build_playback_payload(
+                        lines,
+                        replay_id=stem,
+                        format_id=_infer_format_id(lines, stem),
+                        source_format=f"pkai.json{compressed_ext}",
+                    )
+
+            single_ev = _unwrap_pkai_event(parsed_json)
+            if single_ev is not None:
+                lines = pkai_to_showdown_lines([single_ev], p1_name=p1_name, p2_name=p2_name)
+                return _build_playback_payload(
+                    lines,
+                    replay_id=stem,
+                    format_id=_infer_format_id(lines, stem),
+                    source_format=f"pkai{compressed_ext}",
+                )
+
+        elif isinstance(parsed_json, list) and parsed_json:
+            unwrapped = [_unwrap_pkai_event(ev) for ev in parsed_json]
+            if all(ev is not None for ev in unwrapped):
+                events_list = [ev for ev in unwrapped if ev is not None]
+                lines = pkai_to_showdown_lines(events_list, p1_name=p1_name, p2_name=p2_name)
+                return _build_playback_payload(
+                    lines,
+                    replay_id=stem,
+                    format_id=_infer_format_id(lines, stem),
+                    source_format=f"pkai.json{compressed_ext}",
+                )
+
+    # 3. JSONL PkAI stream (.pkai, .pkai.gz, .pkai.jsonl, .pkai.jsonl.gz, EventExt)
+    if stripped.startswith("{"):
+        non_empty = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        pkai_events: List[Dict[str, Any]] = []
+        parse_ok = True
+        for ln in non_empty:
+            try:
+                obj = json.loads(ln)
+            except json.JSONDecodeError:
+                parse_ok = False
+                break
+            ev = _unwrap_pkai_event(obj)
+            if ev is None:
+                parse_ok = False
+                break
+            pkai_events.append(ev)
+        if parse_ok and pkai_events:
+            lines = pkai_to_showdown_lines(pkai_events, p1_name=p1_name, p2_name=p2_name)
+            base_fmt = "pkai.jsonl" if ".jsonl" in lower_name else "pkai"
+            return _build_playback_payload(
+                lines,
+                replay_id=stem,
+                format_id=_infer_format_id(lines, stem),
+                source_format=f"{base_fmt}{compressed_ext}",
+            )
+
+    # 4. Raw Pokémon Showdown protocol log (.log / .txt / bot room logs)
+    raw_lines = text.splitlines()
+    has_private_lines = any(
+        ln.startswith((">battle-", "|request|", "|sentchoice|")) for ln in raw_lines
+    )
+    return _build_playback_payload(
+        raw_lines,
+        replay_id=stem,
+        format_id="",
+        source_format=f"log{compressed_ext}",
+        apply_public_hp=has_private_lines,
+    )
+
+
 __all__ = [
     "extract_showdown_html_replay",
+    "load_replay_for_playback",
     "load_showdown_replay",
     "pkai_to_showdown_lines",
     "public_hp",

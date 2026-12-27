@@ -15,11 +15,13 @@ Examples:
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 from typing import List
 
 from pokax.pkai import (
+    load_replay_for_playback,
     load_showdown_replay,
     pkai_to_showdown_lines,
     read_pkai_jsonl,
@@ -118,7 +120,24 @@ def convert_one(
     p1_name: str | None = None,
     p2_name: str | None = None,
     to_stdout: bool = False,
+    source_name: str | None = None,
 ) -> int:
+    if target_fmt == "playback-json":
+        payload = load_replay_for_playback(
+            src.read_bytes(),
+            filename=source_name or src.name,
+            p1_name=p1_name or "Player 1",
+            p2_name=p2_name or "Player 2",
+        )
+        encoded = json.dumps(payload, ensure_ascii=False)
+        if to_stdout:
+            sys.stdout.write(encoded)
+            return len(payload["log"].splitlines())
+        assert dest is not None
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        dest.write_text(encoded, encoding="utf-8")
+        return len(payload["log"].splitlines())
+
     src_is_pkai = _is_pkai_path(src)
     if target_fmt == "pkai" or target_fmt.startswith("pkai."):
         if src_is_pkai:
@@ -177,9 +196,25 @@ def main() -> int:
     parser.add_argument("--output-dir", type=Path, default=None, help="Output directory (single or batch)")
     parser.add_argument(
         "--to",
-        choices=("pkai.gz", "pkai", "pkai.zst", "pkai.jsonl", "pkai.jsonl.gz", "pkai.jsonl.zst", "html", "log"),
+        choices=(
+            "pkai.gz",
+            "pkai",
+            "pkai.zst",
+            "pkai.jsonl",
+            "pkai.jsonl.gz",
+            "pkai.jsonl.zst",
+            "html",
+            "log",
+            "playback-json",
+        ),
         default=None,
         help="Target format (inferred from output extension if omitted; defaults to pkai.gz for Showdown inputs)",
+    )
+    parser.add_argument(
+        "--source-name",
+        type=str,
+        default=None,
+        help="Optional original filename hint (used with --to playback-json when input is a temp file)",
     )
     parser.add_argument(
         "--pov",
@@ -228,6 +263,7 @@ def main() -> int:
             p1_name=args.p1_name,
             p2_name=args.p2_name,
             to_stdout=args.stdout,
+            source_name=args.source_name,
         )
         if not args.stdout:
             print(f"[OK] {src} -> {dest} ({count} records)", file=sys.stderr)

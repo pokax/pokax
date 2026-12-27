@@ -1,6 +1,7 @@
 // Launch the pinned server with process-local configuration, leaving config.js intact.
 const {execFile} = require('node:child_process');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const server = process.cwd();
@@ -42,6 +43,114 @@ const newHtml = fs.readFileSync(path.join(web, 'testclient-new.html'), 'utf8')
   );
 const oldInit = fs.readFileSync(path.join(__dirname, 'local_client.js'));
 const newInit = fs.readFileSync(path.join(__dirname, 'local_client_new.js'));
+function handleImportReplay(req, res) {
+  if (req.method !== 'POST') {
+    res.writeHead(405, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify({error: 'Method Not Allowed'}));
+    return;
+  }
+  const py = process.env.POKAX_PYTHON;
+  if (!py) {
+    res.writeHead(500, {'Content-Type': 'application/json; charset=utf-8'}).end(JSON.stringify({error: 'POKAX_PYTHON is not configured'}));
+    return;
+  }
+  const parsedUrl = new URL(req.url, `http://localhost:${port}`);
+  const sourceName = path.basename(parsedUrl.searchParams.get('filename') || 'replay');
+  const maxBytes = 25 * 1024 * 1024;
+  const chunks = [];
+  let totalBytes = 0;
+  let aborted = false;
+  req.on('data', chunk => {
+    if (aborted) return;
+    totalBytes += chunk.length;
+    if (totalBytes > maxBytes) {
+      aborted = true;
+      res.writeHead(413, {'Content-Type': 'application/json; charset=utf-8'}).end(
+        JSON.stringify({error: 'Replay file too large (max 25 MB)'})
+      );
+      req.resume();
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('error', err => {
+    if (aborted || res.writableEnded) return;
+    aborted = true;
+    res.writeHead(400, {'Content-Type': 'application/json; charset=utf-8'}).end(
+      JSON.stringify({error: `Upload failed: ${err.message}`})
+    );
+  });
+  req.on('end', () => {
+    if (aborted || res.writableEnded) return;
+    const body = Buffer.concat(chunks);
+    if (!body.length) {
+      res.writeHead(400, {'Content-Type': 'application/json; charset=utf-8'}).end(
+        JSON.stringify({error: 'Empty replay payload'})
+      );
+      return;
+    }
+    const tmpIn = path.join(
+      os.tmpdir(),
+      `pokax-import-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.bin`
+    );
+    try {
+      fs.writeFileSync(tmpIn, body);
+    } catch (err) {
+      res.writeHead(500, {'Content-Type': 'application/json; charset=utf-8'}).end(
+        JSON.stringify({error: `Failed to stage replay: ${err.message}`})
+      );
+      return;
+    }
+    execFile(
+      py,
+      [
+        path.join(root, 'scripts/convert_replay.py'),
+        tmpIn,
+        '--to',
+        'playback-json',
+        '--stdout',
+        '--source-name',
+        sourceName,
+      ],
+      {cwd: root, timeout: 30000, maxBuffer: 32 * 1024 * 1024},
+      (err, stdout, stderr) => {
+        fs.rmSync(tmpIn, {force: true});
+        if (err) {
+          const lines = String(stderr || err.message || '')
+            .trim()
+            .split('\n')
+            .filter(Boolean);
+          const rawMsg = lines[lines.length - 1] || 'Failed to parse replay';
+          const cleanMsg = rawMsg.replace(/^ValueError:\s*/, '');
+          res.writeHead(400, {'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store'}).end(
+            JSON.stringify({error: cleanMsg})
+          );
+          return;
+        }
+        res.writeHead(200, {
+          'Cache-Control': 'no-store',
+          'Content-Type': 'application/json; charset=utf-8',
+        });
+        res.end(stdout);
+      }
+    );
+  });
+}
+
+// Showdown's staticRequestHandler drains req before calling customhttpresponse, so intercept POST /import-replay here.
+const origCreateServer = http.createServer;
+http.createServer = function (...args) {
+  const srv = origCreateServer.apply(this, args);
+  const origEmit = srv.emit;
+  srv.emit = function (event, req, res, ...rest) {
+    if (event === 'request' && req && req.url && req.url.split('?', 1)[0] === '/import-replay') {
+      handleImportReplay(req, res);
+      return true;
+    }
+    return origEmit.call(this, event, req, res, ...rest);
+  };
+  return srv;
+};
+
 require(path.join(server, 'dist/server/config-loader'));
 Object.assign(global.Config, {
   bindaddress: '127.0.0.1', port, ssl: null, lazysockets: false,

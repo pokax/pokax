@@ -11,6 +11,7 @@ from pokax.pkai.io import read_pkai_jsonl, write_pkai_jsonl
 from pokax.pkai.ps_adapter import pkai_action_to_showdown
 from pokax.pkai.replay import (
     extract_showdown_html_replay,
+    load_replay_for_playback,
     load_showdown_replay,
     pkai_to_showdown_lines,
     public_hp,
@@ -39,6 +40,7 @@ __all__ = [
     "action_switch",
     "action_team_select",
     "extract_showdown_html_replay",
+    "load_replay_for_playback",
     "load_showdown_replay",
     "pkai_action_to_showdown",
     "pkai_to_showdown_lines",

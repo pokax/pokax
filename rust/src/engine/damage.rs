@@ -11,6 +11,15 @@ use super::{
     pk_status, poke_round_4096, BattleCore,
 };
 
+pub(crate) const CRIT_DENOM: [u32; 5] = [0, 24, 8, 2, 1];
+
+/// Integer damage before weather, critical hit, random roll, STAB and typing.
+#[inline]
+pub(crate) fn base_damage(level: u8, power: u32, attack: u32, defense: u32) -> u32 {
+    let lv_term = (2 * level as u32) / 5 + 2;
+    ((lv_term * power * attack) / defense) / 50 + 2
+}
+
 impl<const TRACKERS: usize> BattleCore<TRACKERS> {
     pub(super) fn move_effectiveness(
         &self,
@@ -248,7 +257,6 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             crit_ratio = 4;
         }
         let crit_ratio = crit_ratio.clamp(0, 4) as usize;
-        const CRIT_DENOM: [u32; 5] = [0, 24, 8, 2, 1];
         let crit_blocked = (!mold_breaker
             && matches!(def_ab, AbilityRule::BattleArmor | AbilityRule::ShellArmor))
             || disguise_intact
@@ -756,9 +764,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         attack = poke_round_4096(attack, atk_mod).max(1);
         defense = poke_round_4096(defense, def_mod).max(1);
 
-        // Core base damage: int(int(int(2 * L / 5 + 2) * P * A / D) / 50) + 2
-        let lv_term = (2 * atk_mon.level as u32) / 5 + 2;
-        let mut dmg = ((lv_term * bp * attack) / defense) / 50 + 2;
+        let mut dmg = base_damage(atk_mon.level, bp, attack, defense);
 
         // Parental Bond second hit deals 0.25x (`modify(baseDamage, 0.25)`) BEFORE Weather/Crit/Randomizer!
         if hit_i == 1
@@ -1015,8 +1021,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         let def_raw = if wonder { mon.stats[4] } else { mon.stats[2] };
         let def_b = if wonder { mon.boosts[3] } else { mon.boosts[1] };
         let def = apply_boost(def_raw as u32, def_b).max(1);
-        let lv_term = (2 * mon.level as u32) / 5 + 2;
-        let base = ((lv_term * 40 * atk) / def) / 50 + 2;
+        let base = base_damage(mon.level, 40, atk, def);
         let roll = 100 - self.rng.random(16);
         ((base * roll) / 100).max(1) as u16
     }

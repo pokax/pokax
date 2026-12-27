@@ -9,7 +9,7 @@
 //! - `items`: berries, herbs, terrain seeds, and reactive item triggers
 //! - `residual`: end-of-turn residual phase in exact Pokémon Showdown priority order
 
-mod damage;
+pub(crate) mod damage;
 mod items;
 mod moves;
 mod residual;

@@ -467,6 +467,81 @@ impl PyBattleEngine {
         encoded_obs_to_pydict(py, &obs)
     }
 
+    /// Export the static part of a checked device matchup in stable member order.
+    /// Only for the restricted simulator. Never expose this to a player or tracker.
+    fn _device_tables<'py>(&self, py: Python<'py>, stages: bool) -> PyResult<Bound<'py, PyDict>> {
+        use crate::dex::{MoveCategory, TypeId};
+        use crate::dispatch::AbilityRule;
+        use crate::engine::apply_boost;
+        use crate::engine::damage::{base_damage, CRIT_DENOM};
+
+        let engine = &self.inner;
+        if engine.state.phase != Phase::TeamPreview {
+            return Err(PyValueError::new_err("device tables require team preview"));
+        }
+        let mut hp = Vec::new();
+        let mut speed = Vec::new();
+        let mut moves = Vec::new();
+        let mut effectiveness = Vec::new();
+        let mut damage = Vec::new();
+        let limit = if stages { 6 } else { 0 };
+        for (s, side) in engine.state.sides.iter().enumerate() {
+            for mon in &side.pokemon {
+                hp.push(mon.max_hp);
+                speed.push(mon.stats[5]);
+                for slot in mon.moves_slice() {
+                    let mv = &engine.dex.moves[slot.index()];
+                    let crit = CRIT_DENOM[usize::from(mv.crit_ratio.min(4))];
+                    moves.push([
+                        slot.max_pp as i32,
+                        mv.priority as i32,
+                        mv.accuracy as i32,
+                        crit as i32,
+                        mon.has_type(mv.move_type) as i32,
+                        mv.self_switch as i32,
+                        mv.contact as i32,
+                        mv.category as i32,
+                    ]);
+                    let (atk, def) = if mv.category == MoveCategory::Physical {
+                        (1, 2)
+                    } else {
+                        (3, 4)
+                    };
+                    for foe in &engine.state.sides[1 - s].pokemon {
+                        let exponent = engine.dex.type_effectiveness(
+                            mv.move_type,
+                            foe.types,
+                            foe.has_second_type,
+                        );
+                        let immune = mv.move_type == TypeId::Ground
+                            && engine.eff_ability_rule(foe) == AbilityRule::Levitate;
+                        effectiveness.push(if immune {
+                            0
+                        } else {
+                            exponent.map_or(0, |e| 1 << (e + 2))
+                        });
+                        for stage in -limit..=limit {
+                            let attack = apply_boost(mon.stats[atk] as u32, stage).max(1);
+                            damage.push(base_damage(
+                                mon.level,
+                                mv.base_power as u32,
+                                attack,
+                                u32::from(foe.stats[def]).max(1),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        let out = PyDict::new(py);
+        out.set_item("hp", hp)?;
+        out.set_item("speed", speed)?;
+        out.set_item("moves", moves)?;
+        out.set_item("effectiveness", effectiveness)?;
+        out.set_item("damage", damage)?;
+        Ok(out)
+    }
+
     /// Canonical ground-truth state projection (for Showdown differential parity tests).
     fn state_projection_json(&self) -> PyResult<String> {
         let sides: Vec<serde_json::Value> = self

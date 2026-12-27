@@ -2,10 +2,12 @@
 
 import json
 from enum import IntEnum
+from functools import cache
 from typing import NamedTuple
 
 import numpy as np
 
+import pokax
 from pokax.common.constants import format_json_path
 
 
@@ -119,29 +121,15 @@ def reference_team(team: tuple[Member, ...]) -> str:
     return "\n\n".join(sets)
 
 
-def _stats(member, base, natures):
-    """Level-50 Champions SP, matching rust/src/ruleset.rs compute_stats."""
-    if member.nature not in natures:
-        raise ValueError(f"unknown nature: {member.nature}")
-    if len(member.sp) != 6 or any(type(v) is not int or not 0 <= v <= 32 for v in member.sp) or sum(member.sp) > 66:
-        raise ValueError("expected six integer stat points in 0..32 totaling at most 66")
-    nature = natures[member.nature]
-    result = {}
-    for stat, points in zip(STAT_NAMES, member.sp, strict=True):
-        key = stat.lower()
-        if key == "hp":
-            result[key] = 1 if base[key] == 1 else base[key] + points + 75
-        else:
-            percent = 110 if nature["plus"] == key else 90 if nature["minus"] == key else 100
-            result[key] = (base[key] + points + 20) * percent // 100
-    return result
+@cache
+def _validation_data():
+    data = json.loads(format_json_path("gen9championsbssregmd").read_text())
+    return {s["id"]: s for s in data["species"]}, data["learnsets"], data["natures"]
 
 
 def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matchup:
     """Compile stats and damage tables on the host using canonical dex IDs."""
-    data = json.loads(format_json_path("gen9championsbssregmd").read_text())
-    species = {s["id"]: s for s in data["species"]}
-    moves = {m["id"]: m for m in data["moves"]}
+    species, learnsets, natures = _validation_data()
     teams = (left, right)
     for side, team in enumerate(teams):
         held = [m.item for m in team if m.item]
@@ -154,6 +142,10 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
         if len(team) != 6 or len({m.species for m in team}) != 6:
             raise ValueError("expected six distinct species per team")
         for m in team:
+            if m.nature not in natures:
+                raise ValueError(f"unknown nature: {m.nature}")
+            if len(m.sp) != 6 or any(type(v) is not int or not 0 <= v <= 32 for v in m.sp) or sum(m.sp) > 66:
+                raise ValueError("expected six integer stat points in 0..32 totaling at most 66")
             sp = species.get(m.species)
             if not sp or sp["forme"] or sp["battleOnly"] or sp["gender"] in ("F", "N"):
                 raise ValueError(f"unsupported species: {m.species}")
@@ -165,60 +157,34 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
             if len(m.moves) != 4 or len(set(m.moves)) != 4:
                 raise ValueError("expected four distinct moves per member")
             for move in m.moves:
-                if move not in _MOVES or move not in data["learnsets"][m.species]:
+                if move not in _MOVES or move not in learnsets[m.species]:
                     raise ValueError(f"unsupported move: {m.species}/{move}")
 
-    stats = [[_stats(m, species[m.species]["baseStats"], data["natures"]) for m in team] for team in teams]
-    hp = np.empty((2, 6), np.int32)
-    speed = np.empty_like(hp)
-    pp, priority, accuracy, crit, stab = (np.empty((2, 6, 4), np.int32) for _ in range(5))
-    base = np.empty((2, 6, 4, 6), np.int32)
+    # Use the full engine's team parser, level, nature, PP, damage and type
+    # calculations once, before tracing. JIT execution never calls the host.
+    env = pokax.make("champions_singles_regmd")
+    env.reset(reference_team(left), reference_team(right), seed=0)
     use_stages = any(m.ability == "intimidate" or "swordsdance" in m.moves for team in teams for m in team)
-    staged_base = np.empty((*base.shape, 13), np.int32) if use_stages else None
-    move_kind = np.empty_like(pp) if use_stages else None
-    entry_boosts = np.zeros((2, 6, 6, 2), np.int32) if use_stages else None
-    levels = np.arange(-6, 7, dtype=np.int32)
-    eff = np.empty_like(base)
-    pivot = np.zeros_like(pp, dtype=np.bool_)
-    contact = np.zeros_like(pivot)
-    for s, team in enumerate(teams):
-        for i, member in enumerate(team):
-            me = species[member.species]
-            hp[s, i] = stats[s][i]["hp"]
-            speed[s, i] = stats[s][i]["spe"]
-            if use_stages and member.ability != "innerfocus":
+    tables = env.engine._device_tables(use_stages)
+    hp = np.asarray(tables["hp"], np.int32).reshape(2, 6)
+    speed = np.asarray(tables["speed"], np.int32).reshape(2, 6)
+    moves = np.asarray(tables["moves"], np.int32).reshape(2, 6, 4, 8)
+    pp, priority, accuracy, crit, stab, pivot, contact, category = np.moveaxis(moves, -1, 0).copy()
+    pivot = pivot.astype(np.bool_)
+    eff = np.asarray(tables["effectiveness"], np.int32).reshape(2, 6, 4, 6)
+    damage = np.asarray(tables["damage"], np.int32)
+    staged_base = damage.reshape(*eff.shape, 13) if use_stages else None
+    base = staged_base[..., 6].copy() if use_stages else damage.reshape(eff.shape)
+    # Swords Dance is the only admitted status move.
+    move_kind = category if use_stages else None
+    entry_boosts = None
+    if use_stages:
+        entry_boosts = np.zeros((2, 6, 6, 2), np.int32)
+        for s, team in enumerate(teams):
+            for i, member in enumerate(team):
                 for j, entrant in enumerate(teams[1 - s]):
-                    if entrant.ability == "intimidate":
+                    if entrant.ability == "intimidate" and member.ability != "innerfocus":
                         entry_boosts[s, i, j] = (-1, 2 if member.ability == "competitive" else 0)
-            for slot, name in enumerate(member.moves):
-                mv = moves[name]
-                ix = (s, i, slot)
-                pp[ix] = (min(20, mv["pp"]) // 5 + 1) * 4
-                priority[ix] = mv["priority"]
-                pivot[ix] = mv.get("selfSwitch") is True
-                contact[ix] = bool(mv["flags"].get("contact"))
-                accuracy[ix] = 0 if mv["accuracy"] is True else mv["accuracy"]
-                crit[ix] = {1: 24, 2: 8}[mv["critRatio"]]
-                stab[ix] = mv["type"] in me["types"]
-                a, d = ("atk", "def") if mv["category"] == "Physical" else ("spa", "spd")
-                power = 22 * mv["basePower"] * stats[s][i][a]
-                if use_stages:
-                    move_kind[ix] = 2 if name == "swordsdance" else int(a == "spa")
-                    # Rust rounds the modified attack stat before applying move power.
-                    modified = stats[s][i][a] * (2 + np.maximum(levels, 0)) // (2 + np.maximum(-levels, 0))
-                    stage_power = 22 * mv["basePower"] * np.maximum(1, modified)
-                for j, target in enumerate(teams[1 - s]):
-                    foe = species[target.species]
-                    base[ix][j] = power // stats[1 - s][j][d] // 50 + 2
-                    if use_stages:
-                        staged_base[ix][j] = stage_power // stats[1 - s][j][d] // 50 + 2
-                    multiplier = 4
-                    for element in foe["types"]:
-                        code = data["typechart"][element].get(mv["type"], 0)
-                        multiplier = multiplier * (2, 4, 1, 0)[code] // 2
-                    if mv["type"] == "Ground" and target.ability == "levitate":
-                        multiplier = 0
-                    eff[ix][j] = multiplier
     if np.intersect1d(speed[0], speed[1]).size:
         raise ValueError("opposing speed ties require the full engine")
     items = np.array([[ITEM_NAMES.index(m.item) for m in team] for team in teams], np.int32)

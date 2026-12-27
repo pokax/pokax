@@ -23,6 +23,30 @@ from pokax.rl import (  # noqa: E402
     load_team_dir,
     rnad_update,
 )
+from pokax.rl.runner import _CTS_OBS_KEYS  # noqa: E402
+from pokax.rl.staging import pack_frame  # noqa: E402
+
+
+def transfer_probe(obs, staging):
+    # Separate synchronized probes. Exclude actor computation and device-side batch assembly.
+    if staging == "device":
+        inputs = pack_frame(obs)
+    else:
+        inputs = {k: obs[k] for k in (*_CTS_OBS_KEYS, "phase", "needs_action")}
+    actions = np.zeros(obs["needs_action"].shape, np.int32)
+    outputs = [actions] if staging == "device" else [actions, actions.copy(), actions.astype(np.float32)]
+    upload = download = 0.0
+    for i in range(21):
+        fresh = jax.block_until_ready(jax.device_put(outputs))
+        start = perf_counter()
+        jax.block_until_ready(jax.device_put(inputs))
+        mid = perf_counter()
+        jax.device_get(fresh)
+        end = perf_counter()
+        if i:
+            upload += mid - start
+            download += end - mid
+    return upload / 20, download / 20
 
 
 def main() -> None:
@@ -30,6 +54,7 @@ def main() -> None:
     parser.add_argument("--envs", type=int, default=16)
     parser.add_argument("--horizon", type=int, default=8)
     parser.add_argument("--updates", type=int, default=5)
+    parser.add_argument("--layers", type=int, default=1)
     parser.add_argument("--width", type=int, default=32)
     parser.add_argument("--buffers", type=int, choices=(1, 2), default=2)
     parser.add_argument(
@@ -42,7 +67,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.require_tpu and jax.default_backend() != "tpu":
         parser.error("TPU requested but JAX selected " + jax.default_backend())
-    if min(args.envs, args.horizon, args.width, args.updates) < 1 or args.width % 4:
+    if min(args.envs, args.horizon, args.width, args.layers, args.updates) < 1 or args.width % 4:
         parser.error("positive sizes and width divisible by four required")
     teams = load_team_dir(default_teams_dir("regmd_train"))
     vec = pokax.make("champions_singles_regmd", num_envs=args.envs, team_pool=teams, seed=42)
@@ -65,12 +90,13 @@ def main() -> None:
 
     tables, vocab = build_dex_tables(vec.dex)
     net = BattleNetConfig(
+        ordered_preview=True,
         d_model=args.width,
         num_heads=4,
-        num_layers=1,
+        num_layers=args.layers,
         critic_d_model=args.width,
         critic_num_heads=4,
-        critic_num_layers=1,
+        critic_num_layers=args.layers,
     )
     cfg = RNaDConfig()
     key, init = jax.random.split(jax.random.PRNGKey(42))
@@ -90,6 +116,7 @@ def main() -> None:
     try:
         # Isolate actor + staging on one buffer without advancing the simulation.
         slot = runner._slots[0]
+        upload, download = transfer_probe(slot.cur_cts, args.rollout_staging)
         for i in range(21):
             if i == 1:
                 actor_start = perf_counter()
@@ -111,6 +138,8 @@ def main() -> None:
             state, metrics = update(state, batch)
             jax.block_until_ready((state, metrics))
             end = perf_counter()
+            if not all(np.isfinite(np.asarray(x)).all() for x in jax.tree.leaves(metrics)):
+                raise FloatingPointError(f"non-finite metrics at update {i}")
             if i:
                 collect += mid - start
                 learn += end - mid
@@ -126,6 +155,12 @@ def main() -> None:
                     **vars(args),
                     "actual_buffers": runner.num_buffers,
                     "actor_output_arrays_to_host_per_step": 1 if args.rollout_staging == "device" else 3,
+                    "rollout_pct": 100 * collect / (collect + learn),
+                    "learner_pct": 100 * learn / (collect + learn),
+                    "isolated_step_ms_per_update": 1000 * step * args.horizon / 200,
+                    "isolated_encode_ms_per_update": 1000 * encode * args.horizon / 200,
+                    "isolated_upload_ms_per_slot": 1000 * upload,
+                    "isolated_download_ms_per_slot": 1000 * download,
                     "rollout_ms": 1000 * collect / args.updates,
                     "end_to_end_ms": 1000 * (collect + learn) / args.updates,
                     "loss": float(metrics["loss_total"]),

@@ -20,3 +20,4 @@
 /third_party/pokemon-showdown/
 /pokax/data/formats/*.json
 /data/*.pkai.jsonl*
+/battle-logs/

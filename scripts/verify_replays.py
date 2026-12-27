@@ -38,7 +38,13 @@ def _load_replay_source(path: Path) -> Tuple[str, str, List[str]]:
         fmt = str(obj.get("formatid") or obj.get("format") or "gen9championsbssregmd")
         log = str(obj.get("log") or "")
         return rid, fmt, log.splitlines()
-    return path.stem, "gen9championsbssregmd", raw.splitlines()
+    lines = raw.splitlines()
+    if lines and lines[0].startswith(">battle-"):
+        # A rejoin provides the entire history again. Exclude private decisions
+        # and room headers before replaying from both sides.
+        start = max((i for i, line in enumerate(lines) if line == "|init|battle"), default=0)
+        lines = [line for line in lines[start:] if not line.startswith((">", "|request|", "|sentchoice|"))]
+    return path.stem, "gen9championsbssregmd", lines
 
 
 def _fetch_replay_json(id_or_url: str) -> Tuple[str, str, List[str]]:

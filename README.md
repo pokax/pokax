@@ -58,8 +58,8 @@ python scripts/fuzz_parity.py --games 200 --seed 2000
 # 4. Verify real Pokémon Showdown replays and optionally export `.pkai.jsonl.zst`
 python scripts/verify_replays.py --inputs path/to/replays/ --export-dir pkai_replays/
 
-# 5. Run Colab GPU / JAX pure-JAX R-NaD self-play trainer (BattleNet + 2-Layer PreviewNet)
-python examples/train_jax_rnad.py --updates 10 --num-envs 16 --horizon 16 --eval-games 4
+# 5. Run Colab GPU / JAX pure-JAX R-NaD self-play trainer (BattleNet with ordered preview)
+python examples/train_jax_rnad.py --updates 10 --num-envs 16 --horizon 16 --eval-pairs 2
 ```
 
 ## Timed local Singles
@@ -156,3 +156,32 @@ See [`crates/pkai/README.md`](crates/pkai/README.md), [`crates/pkai/docs/pkai_sp
 ## License
 
 [MIT](LICENSE)
+
+## Reg M-D training and deployment
+
+The curated pool has 28 training and 10 held-out teams, including both Zoroark forms. These are hand-built strategies. Their frequencies do not estimate ladder usage. Run `python scripts/validate_teams.py` after edits.
+
+```sh
+python examples/train_jax_rnad.py --require-tpu --updates 2000 --num-envs 128 --horizon 16 \
+  --d-model 128 --num-layers 3 --rollout-staging device --num-buffers 2 \
+  --metrics-jsonl checkpoints/run1/metrics.jsonl --checkpoint-dir checkpoints/run1 \
+  --checkpoint-every 100 --eval-pairs 45 --eval-every 500
+python -m pokax.singles_63.play --checkpoint checkpoints/run1/step_002000.npz
+```
+
+Use the notebook timings to choose staging and buffer count. Set `use_drive = True` before benchmarking to write periodic checkpoints and metrics to Drive. Use a separate directory per experiment. With `--resume PATH`, updates are additional and intervals use the global step. The sampling key is restored for new checkpoints. Rust episodes and recurrent carries restart. JSONL elapsed time and episode counts restart with each process.
+
+### Showdown
+
+Set `PS_PASSWORD` outside the command line. Choose one of `--challenge-user NAME`, `--accept` (any incoming challenge for this format), or `--search`. The bot rotates directory entries in filename order. A single export also works.
+
+```sh
+python scripts/showdown_bot.py --username TestBot --checkpoint checkpoints/run1/step_002000.npz \
+  --team pokax/data/teams/regmd_eval --challenge-user TestOpponent --timer
+python scripts/verify_replays.py --inputs battle-logs/
+```
+
+Keep raw room logs private. They include player requests and may include chat. Login messages are excluded. Use separate log directories for different accounts.
+
+- [ ] TODO Public integration with two test accounts on `wss://sim3.psim.us/showdown/websocket`. Confirm the live format ID, challenges, timer, Mega, Imprison retries and Shadow Tag.
+- [ ] TODO After challenge verification, play 10–20 ladder games with a dedicated account and review saved logs.

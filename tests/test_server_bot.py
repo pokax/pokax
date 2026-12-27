@@ -113,3 +113,56 @@ def test_reconnect_exhaustion(monkeypatch):
     with pytest.raises(ConnectionError, match="offline"):
         asyncio.run(bot().run(reconnects=2))
     assert len(attempts) == 3
+
+
+def test_queue_ping_pong_and_dead_peer():
+    async def exercise():
+        reader = asyncio.StreamReader()
+        ws = bridge._AsyncWebSocketClient(reader, None)
+        pings = []
+
+        async def send(opcode, payload):
+            pings.append(opcode)
+            if len(pings) == 1:
+                reader.feed_data(b"\x8a\x05pokax\x81\x02ok")
+
+        ws._send_frame = send
+        assert await ws.recv_text(timeout=0.01) == "ok"
+        with pytest.raises(asyncio.TimeoutError):
+            await ws.recv_text(timeout=0.01)
+        assert pings == [9, 9]
+
+    asyncio.run(exercise())
+
+
+def test_noinit_requeues_rotates_and_logs(monkeypatch, tmp_path):
+    user = "|updateuser| TestBot|1|1|{}"
+    first = Socket(user, ">battle-old\n|player|p1|TestBot|1")
+    second = Socket(user, ">battle-old\n|noinit|nonexistent",
+                    ">battle-old\n|noinit|nonexistent", ">battle-new\n|player|p1|TestBot|1\n|tie|")
+    sockets = iter([first, second])
+
+    async def connect(url, timeout):
+        return next(sockets)
+
+    monkeypatch.setattr(bridge._AsyncWebSocketClient, "connect", connect)
+    teams = [p.read_text() for p in sorted((TEAMS / "regmd_train").glob("*.txt"))[:2]]
+    client = bridge.ShowdownServerBot("TestBot", lambda *_: 0, teams, log_dir=tmp_path)
+    results = asyncio.run(client.run(search=True, reconnects=1))
+    assert results[0].room_id == "battle-new"
+    assert second.sent.count("|/search gen9championsbssregmd") == 1
+    for ws, team in zip((first, second), teams):
+        assert "|/utm " + bridge.pack_showdown_team(team) in ws.sent
+    assert "|noinit|" in (tmp_path / "battle-old.log").read_text()
+    assert (tmp_path / "battle-new.log").read_text() == ">battle-new\n|player|p1|TestBot|1\n|tie|\n"
+
+
+def test_replay_uses_latest_history_and_excludes_requests(tmp_path):
+    from scripts.verify_replays import _load_replay_source
+
+    path = tmp_path / "battle-room.log"
+    path.write_text(
+        ">battle-room\n|init|battle\n|turn|1\n>battle-room\n|init|battle\n|turn|1\n"
+        '|request|{"side":{}}\n|sentchoice|move 1\n>battle-room\n|win|TestBot\n'
+    )
+    assert _load_replay_source(path)[2] == ["|init|battle", "|turn|1", "|win|TestBot"]

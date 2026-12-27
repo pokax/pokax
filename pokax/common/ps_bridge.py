@@ -25,6 +25,7 @@ import ssl
 import struct
 import subprocess
 from dataclasses import dataclass
+from itertools import cycle
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlencode, urlparse
@@ -532,22 +533,31 @@ class _AsyncWebSocketClient:
     async def recv_text(self, timeout: Optional[float] = None) -> Optional[str]:
         """Receive next text frame (auto-handling pings & fragmented frames). Returns None on close."""
         chunks: List[bytes] = []
+        awaiting_pong = False
         while True:
             try:
                 head = await asyncio.wait_for(self._reader.readexactly(2), timeout=timeout)
+            except asyncio.TimeoutError:
+                if awaiting_pong or chunks:
+                    raise
+                await asyncio.wait_for(self._send_frame(0x9, b"pokax"), timeout)
+                awaiting_pong = True
+                continue
             except (asyncio.IncompleteReadError, ConnectionError):
                 return None
+            awaiting_pong = False
             b0, b1 = head[0], head[1]
             fin = (b0 & 0x80) != 0
             opcode = b0 & 0x0F
             masked = (b1 & 0x80) != 0
             length = b1 & 0x7F
-            if length == 126:
-                length = struct.unpack("!H", await self._reader.readexactly(2))[0]
-            elif length == 127:
-                length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
-            mask_key = await self._reader.readexactly(4) if masked else b""
-            data = await self._reader.readexactly(length) if length > 0 else b""
+            async with asyncio.timeout(timeout):
+                if length == 126:
+                    length = struct.unpack("!H", await self._reader.readexactly(2))[0]
+                elif length == 127:
+                    length = struct.unpack("!Q", await self._reader.readexactly(8))[0]
+                mask_key = await self._reader.readexactly(4) if masked else b""
+                data = await self._reader.readexactly(length) if length > 0 else b""
             if masked:
                 data = bytes(b ^ mask_key[i & 3] for i, b in enumerate(data))
 
@@ -658,8 +668,9 @@ class ShowdownServerBot:
         self,
         username: str,
         actor: Actor,
-        team: str,
+        team: str | list[str],
         *,
+        log_dir: Optional[Path] = None,
         server_url: str = "ws://127.0.0.1:8000/showdown/websocket",
         format_id: str = "gen9championsbssregmd",
         dex: Optional[Dex] = None,
@@ -672,7 +683,13 @@ class ShowdownServerBot:
         self.username = username
         self.user_id = to_ps_id(username)
         self.actor = actor
-        self.packed_team = pack_showdown_team(team)
+        teams = [team] if isinstance(team, str) else team
+        if not teams or not all(t.strip() for t in teams):
+            raise ValueError("expected at least one nonempty team")
+        self._teams = cycle([pack_showdown_team(t) for t in teams])
+        self.log_dir = log_dir
+        if log_dir:
+            log_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.server_url = server_url
         self.format_id = format_id
         self.dex = dex if dex is not None else load_dex(format_id)
@@ -850,7 +867,7 @@ class ShowdownServerBot:
 
     async def _start_game(self, ws, challenge_user, search):
         if search or challenge_user:
-            await self._send_room(ws, "", f"/utm {self.packed_team}")
+            await self._send_room(ws, "", f"/utm {next(self._teams)}")
             command = f"/search {self.format_id}" if search else f"/challenge {challenge_user}, {self.format_id}"
             await self._send_room(ws, "", command)
 
@@ -882,7 +899,11 @@ class ShowdownServerBot:
                 logged_in = False
                 pending = False
                 while len(completed) < max_games:
-                    raw = await asyncio.wait_for(ws.recv_text(timeout=timeout), timeout)
+                    if logged_in and not active:
+                        # recv_text handles idle queue heartbeats without cancelling a partial frame.
+                        raw = await ws.recv_text(timeout=timeout)
+                    else:
+                        raw = await asyncio.wait_for(ws.recv_text(timeout=timeout), timeout)
                     if raw is None:
                         raise ConnectionError("Showdown disconnected before match completion")
                     lines = raw.splitlines()
@@ -890,6 +911,18 @@ class ShowdownServerBot:
                         continue
                     room_id = lines.pop(0)[1:].strip() if lines[0].startswith(">") else ""
                     if room_id.startswith("battle-"):
+                        if not re.fullmatch(r"battle-[a-zA-Z0-9-]+", room_id):
+                            raise ValueError("invalid battle room ID")
+                        if self.log_dir:
+                            path = self.log_dir / f"{room_id}.log"
+                            with path.open("a", encoding="utf-8") as stream:
+                                print(raw, file=stream)
+                        if any(line.startswith("|noinit|") for line in lines):
+                            rooms.pop(room_id, None)
+                            if active.pop(room_id, None) is not None and not active:
+                                pending = False
+                                await self._start_game(ws, challenge_user, search)
+                            continue
                         if any(r.room_id == room_id for r in completed):
                             continue
                         if room_id not in rooms:
@@ -938,7 +971,7 @@ class ShowdownServerBot:
                             info = json.loads(ln[len("|updatechallenges|"):] or "{}")
                             for challenger, fmt in (info.get("challengesFrom") or {}).items():
                                 if fmt == self.format_id:
-                                    await self._send_room(ws, "", f"/utm {self.packed_team}")
+                                    await self._send_room(ws, "", f"/utm {next(self._teams)}")
                                     await self._send_room(ws, "", f"/accept {to_ps_id(challenger)}")
                                     pending = True
                                     break

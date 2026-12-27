@@ -19,6 +19,8 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import json
+import math
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -103,7 +105,17 @@ def main() -> None:
     parser.add_argument("--rollout-staging", choices=("host", "device"), default="host",
                         help="Keep actor inputs and policy outputs on device across rollout steps")
     parser.add_argument("--require-tpu", action="store_true", help="Fail if JAX did not select a TPU")
+    parser.add_argument("--metrics-jsonl", type=Path, help="Append one record per update and evaluation")
+    parser.add_argument("--eval-every", type=int, default=0, help="Evaluate every N global steps plus the final step")
     args = parser.parse_args()
+    if args.updates < 1 or min(args.eval_pairs, args.eval_every, args.checkpoint_every) < 0:
+        parser.error("expected positive updates and nonnegative intervals and eval pairs")
+    if args.eval_every and not args.eval_pairs:
+        parser.error("--eval-every requires positive --eval-pairs")
+    if args.checkpoint_every and not args.checkpoint_dir:
+        parser.error("--checkpoint-every requires --checkpoint-dir")
+    if args.metrics_jsonl:
+        args.metrics_jsonl.parent.mkdir(parents=True, exist_ok=True)
     if args.require_tpu and jax.default_backend() != "tpu":
         parser.error("TPU requested but JAX selected " + jax.default_backend())
 
@@ -149,6 +161,8 @@ def main() -> None:
 
     if args.resume:
         state, resume_meta = load_rnad_checkpoint(args.resume, num_envs=args.num_envs)
+        if "sampling_key" in resume_meta:
+            key = jax.numpy.asarray(resume_meta["sampling_key"], dtype=jax.numpy.uint32)
         if "net_cfg" in resume_meta:
             net_cfg = BattleNetConfig(**resume_meta["net_cfg"])
         if "rnad_cfg" in resume_meta:
@@ -180,12 +194,40 @@ def main() -> None:
 
     def _meta() -> dict:
         return {
+            "sampling_key": key.tolist(),
             "format_id": rep["format_id"],
             "net_cfg": asdict(net_cfg),
             "rnad_cfg": asdict(rnad_cfg),
             "teams_dir": str(train_dir),
             "eval_teams_dir": str(eval_dir),
         }
+
+    def record(kind, step, **data):
+        if args.metrics_jsonl:
+            with args.metrics_jsonl.open("a", encoding="utf-8") as stream:
+                print(json.dumps(dict(kind=kind, step=step, **data), allow_nan=False), file=stream)
+
+    def evaluate(step):
+        eval_teams = load_team_dir(eval_dir)
+        rnad_agent = RNaDActor(state.params_target["actor"], dex_tables, net_cfg, greedy=False)
+        print(
+            f"[Eval] Running held-out eval on {eval_dir} "
+            f"({args.eval_pairs} pairs = {args.eval_pairs * 2} games/opp, seed={EVAL_BASE_SEED})"
+        )
+        eval_res = evaluate_agent(
+            env,
+            rnad_agent,
+            eval_teams,
+            historical_checkpoints=args.eval_checkpoints,
+            max_pairs=args.eval_pairs,
+            base_seed=EVAL_BASE_SEED,
+        )
+        record("eval", step, matchups=eval_res)
+        for label, stats in eval_res.items():
+            print(
+                f"[Arena Eval vs {label:16s}] wins={stats['p0_wins']}/{stats['total_games']} "
+                f"(wr={stats['win_rate']:.1%}, avg_turns={stats['avg_turns']:.1f})"
+            )
 
     try:
         t0 = time.perf_counter()
@@ -200,12 +242,21 @@ def main() -> None:
                 preview_explore_eps=rnad_cfg.preview_explore_eps,
             )
             state, metrics = jit_rnad_update(state, batch)
+            step = int(state.step)
+            values = {k: float(v) for k, v in jax.device_get(metrics).items()}
+            if not all(math.isfinite(v) for v in values.values()):
+                raise FloatingPointError(f"non-finite metrics at step {step}")
+            record("train", step, metrics=values, episodes=runner.episodes_completed,
+                   env_steps=args.num_envs * args.horizon, elapsed_s=time.perf_counter() - t0)
             total_env_steps += args.num_envs * args.horizon
 
-            if args.checkpoint_dir and args.checkpoint_every > 0 and upd % args.checkpoint_every == 0:
+            if args.checkpoint_dir and args.checkpoint_every > 0 and step % args.checkpoint_every == 0:
                 cpath = Path(args.checkpoint_dir) / f"step_{int(state.step):06d}.npz"
                 save_rnad_checkpoint(cpath, state, metadata=_meta())
                 print(f"[Checkpoint] saved periodic checkpoint to {cpath}")
+
+            if args.eval_every and step % args.eval_every == 0:
+                evaluate(step)
 
             if upd == 1 or upd == args.updates or upd % log_every == 0:
                 elapsed = max(time.perf_counter() - t0, 1e-6)
@@ -230,26 +281,8 @@ def main() -> None:
         out = save_rnad_checkpoint(args.save_checkpoint, state, metadata=_meta())
         print(f"[Checkpoint] saved full resumable state to {out} (step={int(state.step)})")
 
-    if args.eval_pairs > 0:
-        eval_teams = load_team_dir(eval_dir)
-        rnad_agent = RNaDActor(state.params_target["actor"], dex_tables, net_cfg, greedy=False)
-        print(
-            f"[Eval] Running held-out eval on {eval_dir} "
-            f"({args.eval_pairs} pairs = {args.eval_pairs * 2} games/opp, seed={EVAL_BASE_SEED})"
-        )
-        eval_res = evaluate_agent(
-            env,
-            rnad_agent,
-            eval_teams,
-            historical_checkpoints=args.eval_checkpoints,
-            max_pairs=args.eval_pairs,
-            base_seed=EVAL_BASE_SEED,
-        )
-        for label, stats in eval_res.items():
-            print(
-                f"[Arena Eval vs {label:16s}] wins={stats['p0_wins']}/{stats['total_games']} "
-                f"(wr={stats['win_rate']:.1%}, avg_turns={stats['avg_turns']:.1f})"
-            )
+    if args.eval_pairs and (not args.eval_every or step % args.eval_every):
+        evaluate(step)
 
 
 if __name__ == "__main__":

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Dict, NamedTuple, Optional, Tuple
 
 import jax
@@ -355,7 +356,17 @@ def save_checkpoint(
     arrays = _flatten_tree(payload)
     meta_bytes = np.frombuffer(json.dumps(metadata or {}).encode("utf-8"), dtype=np.uint8)
     arrays["__meta_json__"] = meta_bytes
-    np.savez(dst, **arrays)
+    if not dst.name.endswith(".npz"):
+        dst = dst.with_name(dst.name + ".npz")
+    # Interrupted saves must not replace the last usable checkpoint.
+    with NamedTemporaryFile(dir=dst.parent, delete=False) as stream:
+        tmp = Path(stream.name)
+        try:
+            np.savez(stream, **arrays)
+            stream.close()
+            tmp.replace(dst)
+        finally:
+            tmp.unlink(missing_ok=True)
     return dst
 
 

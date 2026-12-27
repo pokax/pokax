@@ -1,4 +1,4 @@
-"""Play a timed local Champions Singles match against the damage baseline."""
+"""Play a timed local Champions Singles match against a checkpoint or the damage baseline."""
 
 import argparse
 import select
@@ -30,10 +30,14 @@ def describe(event):
     return " ".join([kind, *(f"{k}={v}" for k, v in event.items() if k not in ("type", "slot"))])
 
 
-def play(env, seed):
+def play(env, seed, checkpoint=None):
     rng = np.random.default_rng(seed)
     preview = RandomPreviewActor(canonical_60_only=False)
     battle = MaxDamageBattleActor()
+    if checkpoint:
+        from pokax.rl.eval import make_actor_from_checkpoint
+
+        preview = battle = make_actor_from_checkpoint(checkpoint, env, use_target=True)
     own = []
     pp = []
     last = time.monotonic_ns() // 1_000_000
@@ -128,6 +132,7 @@ def main():
     parser.add_argument("--opponent", type=Path, default=TEAMS / "regmd_eval/01_eval_mega_gengar_core.txt")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--match-seconds", type=int)
+    parser.add_argument("--checkpoint", type=Path)
     args = parser.parse_args()
     env = Singles63Env()
     try:
@@ -138,7 +143,7 @@ def main():
             official=True,
             match_ms=None if args.match_seconds is None else args.match_seconds * 1000,
         )
-        play(env, args.seed)
+        play(env, args.seed, args.checkpoint)
     except (ValueError, OverflowError, OSError) as exc:
         parser.error(str(exc))
 

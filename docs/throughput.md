@@ -1,6 +1,6 @@
 # Complete battle throughput milestones
 
-The target is one million completed Reg M-D singles battles per second on the Ryzen 7 5800H laptop. The intermediate CPU target is 400,000. These are engineering targets. Measure elapsed time through termination, including preview, forced switches, replacement teams and policy draws. Use the 20 sorted training teams, seed 42 and game IDs 0 through 999999. Report outcome-only and tracker-enabled results separately.
+The target is one million completed Reg M-D singles battles per second on the Ryzen 7 5800H laptop. The intermediate CPU target is 400,000. These are engineering targets. Measure elapsed time through termination, including preview, forced switches, replacement teams and policy draws. For historical comparisons use the first 20 sorted training teams, seed 42 and game IDs 0 through 999999. Report outcome-only and tracker-enabled results separately.
 
 | Milestone | Deliverable | Acceptance check |
 | --- | --- | --- |
@@ -96,7 +96,7 @@ python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --l
 
 ### Remaining training coverage
 
-All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 38 of 120 ability slots and 106 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
+With Protect and Detect, the original 20 training teams match the device allowlists in 43/120 item slots, 38/120 ability slots and 119/480 move slots. The expanded 28-team pool matches 61/168 items, 55/168 abilities and 168/672 moves. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
 
 Protect and Detect share a consecutive-use counter. The kernel checks remaining opposing moves, draws only for repeated attempts, blocks contact and pivots, and preserves residual handler ordering. Shadow Ball still needs secondary effects and Special Defense stages. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
 

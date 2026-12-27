@@ -1,0 +1,59 @@
+Zoroark @ Life Orb
+Ability: Illusion
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Dark Pulse
+- Flamethrower
+- Focus Blast
+- Nasty Plot
+
+Swampert @ Swampertite
+Ability: Damp
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Waterfall
+- Earthquake
+- Ice Punch
+- Flip Turn
+
+Pelipper @ Damp Rock
+Ability: Drizzle
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Bold Nature
+- Hurricane
+- Surf
+- U-turn
+- Roost
+
+Archaludon @ Assault Vest
+Ability: Stamina
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Electro Shot
+- Draco Meteor
+- Flash Cannon
+- Aura Sphere
+
+Scizor @ Choice Band
+Ability: Technician
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Bullet Punch
+- U-turn
+- Close Combat
+- Knock Off
+
+Gengar @ Focus Sash
+Ability: Cursed Body
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Shadow Ball
+- Sludge Bomb
+- Destiny Bond
+- Icy Wind

@@ -229,11 +229,13 @@ def test_curated_team_pools_and_eval_baseline(tmp_path: Path) -> None:
     env = pokax.make("champions_singles_regmd")
     train_teams = load_team_dir(default_teams_dir("regmd_train"))
     eval_teams = load_team_dir(default_teams_dir("regmd_eval"))
-    assert len(train_teams) >= 20
-    assert len(eval_teams) >= 6
+    assert len(train_teams) >= 28
+    assert len(eval_teams) >= 10
+    assert set(train_teams).isdisjoint(eval_teams)
+    for pool in (train_teams, eval_teams):
+        assert any("Ability: Illusion" in tm for tm in pool)
 
     for tm in train_teams + eval_teams:
-        assert "zoroark" not in tm.lower()
         env.reset(tm, tm, seed=0)
 
     cand = SplitActor(RandomPreviewActor(canonical_60_only=True), MaxDamageBattleActor())

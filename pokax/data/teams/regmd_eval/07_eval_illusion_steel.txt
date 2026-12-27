@@ -1,0 +1,59 @@
+Zoroark-Hisui @ Choice Scarf
+Ability: Illusion
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Modest Nature
+- Shadow Ball
+- Hyper Voice
+- Flamethrower
+- U-turn
+
+Scizor @ Scizorite
+Ability: Technician
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Bullet Punch
+- Knock Off
+- Swords Dance
+- Roost
+
+Rillaboom @ Choice Band
+Ability: Grassy Surge
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Grassy Glide
+- Wood Hammer
+- Knock Off
+- U-turn
+
+Heatran @ Leftovers
+Ability: Flame Body
+Level: 50
+EVs: 32 HP / 2 SpA / 32 SpD
+Calm Nature
+- Magma Storm
+- Earth Power
+- Will-O-Wisp
+- Protect
+
+Garchomp @ Focus Sash
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Rock Slide
+- Swords Dance
+
+Dragonite @ Lum Berry
+Ability: Multiscale
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Extreme Speed
+- Earthquake
+- Fire Punch
+- Dragon Dance

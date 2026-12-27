@@ -5,8 +5,10 @@ import asyncio
 import hashlib
 import json
 import os
+import shutil
 import signal
 import subprocess
+import urllib.request
 import webbrowser
 from datetime import datetime
 from pathlib import Path
@@ -23,35 +25,90 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER = ROOT / "third_party/pokemon-showdown"
 FORMAT_JSON = ROOT / "pokax/data/formats/gen9championsbssregmd.json"
 DEFAULT_CHECKPOINT = ROOT / "dist/cpu-smoke/step_000500.npz"
-DEFAULT_CHECKPOINT_URL = "https://github.com/pokax/pokax/releases/download/demo-checkpoint-v1/step_000500.npz"
+WEIGHTS_REPO = "pokax/weights"
+WEIGHTS_TAG = "demo-checkpoint-v1"
+WEIGHTS_ASSET = "step_000500.npz"
 DEFAULT_CHECKPOINT_SHA256 = "fd4df35b5e65a8afc173b7cf0a84bef9c523e6846ca626462b8fa3fafe3e7a7b"
+
+
+def _download_private_release_asset(token: str, dest: Path) -> None:
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "pokax-local-battle",
+    }
+    meta_req = urllib.request.Request(
+        f"https://api.github.com/repos/{WEIGHTS_REPO}/releases/tags/{WEIGHTS_TAG}",
+        headers=headers,
+    )
+    with urllib.request.urlopen(meta_req, timeout=30) as resp:
+        release = json.loads(resp.read().decode("utf-8"))
+    asset_url = next((a["url"] for a in release.get("assets", []) if a.get("name") == WEIGHTS_ASSET), None)
+    if not asset_url:
+        raise RuntimeError(f"Asset {WEIGHTS_ASSET} not found in {WEIGHTS_REPO}@{WEIGHTS_TAG}")
+
+    class _StripAuthOnRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, hdrs, newurl):
+            redirected = super().redirect_request(req, fp, code, msg, hdrs, newurl)
+            if redirected is not None:
+                redirected.remove_header("Authorization")
+            return redirected
+
+    opener = urllib.request.build_opener(_StripAuthOnRedirect)
+    asset_req = urllib.request.Request(
+        asset_url,
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/octet-stream",
+            "User-Agent": "pokax-local-battle",
+        },
+    )
+    with opener.open(asset_req, timeout=600) as resp, dest.open("wb") as out:
+        shutil.copyfileobj(resp, out, length=1 << 20)
 
 
 def ensure_default_checkpoint(path: Path) -> None:
     if path.is_file() or path.resolve() != DEFAULT_CHECKPOINT.resolve():
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    print(f"Downloading default checkpoint to {path.relative_to(ROOT)} ...", flush=True)
+    print(f"Downloading checkpoint from private repo {WEIGHTS_REPO} ({WEIGHTS_TAG}) ...", flush=True)
     with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
         tmp = Path(stream.name)
     try:
-        subprocess.run(
-            [
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--retry",
-                "3",
-                "--retry-all-errors",
-                "--max-time",
-                "600",
-                DEFAULT_CHECKPOINT_URL,
-                "-o",
-                tmp,
-            ],
-            check=True,
-        )
+        token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+        if shutil.which("gh"):
+            res = subprocess.run(
+                [
+                    "gh",
+                    "release",
+                    "download",
+                    WEIGHTS_TAG,
+                    "--repo",
+                    WEIGHTS_REPO,
+                    "--pattern",
+                    WEIGHTS_ASSET,
+                    "--output",
+                    str(tmp),
+                    "--clobber",
+                ],
+                check=False,
+            )
+            if res.returncode != 0:
+                if token:
+                    _download_private_release_asset(token, tmp)
+                else:
+                    raise RuntimeError(
+                        f"Could not download {WEIGHTS_ASSET} from private repo {WEIGHTS_REPO}. "
+                        "Authenticate with `gh auth login` (or set GH_TOKEN), or pass `--checkpoint PATH`."
+                    )
+        elif token:
+            _download_private_release_asset(token, tmp)
+        else:
+            raise RuntimeError(
+                f"Default checkpoint missing: {path}. "
+                f"Weights are stored in private repo {WEIGHTS_REPO}; authenticate with `gh auth login` "
+                "(or set GH_TOKEN with repo access), or pass `--checkpoint PATH`."
+            )
         digest = hashlib.sha256()
         with tmp.open("rb") as f:
             for chunk in iter(lambda: f.read(1 << 20), b""):

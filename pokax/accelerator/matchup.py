@@ -33,6 +33,7 @@ class Member(NamedTuple):
     item: str = ""
     nature: str = "hardy"
     sp: tuple[int, ...] = (0, 0, 0, 0, 0, 0)
+    gender: str = "M"  # empty requests a battle RNG draw for variable-gender species
 
 
 class Matchup(NamedTuple):
@@ -56,6 +57,8 @@ class Matchup(NamedTuple):
     entry_boosts: np.ndarray | None  # [target side, target, entrant, Atk/SpA]
     move_kind: np.ndarray | None  # 0 physical, 1 special, 2 Swords Dance
     staged_base: np.ndarray | None  # base damage with an extra axis for -6..+6
+    genders: np.ndarray | None  # -1 random, 0 male, 1 female, 2 genderless
+    tie_buckets: np.ndarray | None  # residual handler bitmask, omitted when no speeds can tie
 
 
 class MatchupPool(NamedTuple):
@@ -63,6 +66,19 @@ class MatchupPool(NamedTuple):
 
     tables: Matchup
     ids: np.ndarray
+
+
+def sample_pool(teams: list[tuple[Member, ...]], games: int, seed: int) -> MatchupPool:
+    """Sample both seats independently with replacement, compiling only sampled pairs.
+
+    The schedule RNG is independent of the per-game battle and policy streams.
+    """
+    if not teams or games < 1:
+        raise ValueError("expected nonempty teams and a positive game count")
+    seats = np.random.default_rng(seed).integers(len(teams), size=(games, 2))
+    unique, ids = np.unique(seats, axis=0, return_inverse=True)
+    pairs = [(teams[a], teams[b]) for a, b in unique]
+    return compile_pool(pairs, ids.reshape(-1))
 
 
 def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids: np.ndarray) -> MatchupPool:
@@ -110,7 +126,8 @@ def reference_team(team: tuple[Member, ...]) -> str:
     """Showdown's Champions format reads stat points from the EVs line."""
     sets = []
     for m in team:
-        name = f"{m.species} (M)" + (f" @ {m.item}" if m.item else "")
+        suffix = f" ({m.gender})" if m.gender in ("M", "F") else ""
+        name = m.species + suffix + (f" @ {m.item}" if m.item else "")
         lines = [name, f"Ability: {m.ability}", "Level: 50"]
         spread = [f"{n} {stat}" for n, stat in zip(m.sp, STAT_NAMES, strict=True) if n]
         if spread:
@@ -147,15 +164,17 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
             if len(m.sp) != 6 or any(type(v) is not int or not 0 <= v <= 32 for v in m.sp) or sum(m.sp) > 66:
                 raise ValueError("expected six integer stat points in 0..32 totaling at most 66")
             sp = species.get(m.species)
-            if not sp or sp["forme"] or sp["battleOnly"] or sp["gender"] in ("F", "N"):
+            if not sp or sp["forme"] or sp["battleOnly"]:
                 raise ValueError(f"unsupported species: {m.species}")
+            if m.gender and m.gender not in ((sp["gender"],) if sp["gender"] else ("M", "F")):
+                raise ValueError(f"invalid gender for {m.species}")
             abilities = {a.lower().replace(" ", "") for a in sp["abilities"].values()}
             if m.ability not in _ABILITIES or m.ability not in abilities:
                 raise ValueError(f"unsupported ability: {m.ability}")
             if m.item not in ITEM_NAMES or (m.item in CONSUMABLES and m.ability == "unburden"):
                 raise ValueError(f"unsupported held item or interaction: {m.item}/{m.ability}")
-            if len(m.moves) != 4 or len(set(m.moves)) != 4:
-                raise ValueError("expected four distinct moves per member")
+            if not 1 <= len(m.moves) <= 4 or len(set(m.moves)) != len(m.moves):
+                raise ValueError("expected one to four distinct moves per member")
             for move in m.moves:
                 if move not in _MOVES or move not in learnsets[m.species]:
                     raise ValueError(f"unsupported move: {m.species}/{move}")
@@ -168,10 +187,11 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     tables = env.engine._device_tables(use_stages)
     hp = np.asarray(tables["hp"], np.int32).reshape(2, 6)
     speed = np.asarray(tables["speed"], np.int32).reshape(2, 6)
-    moves = np.asarray(tables["moves"], np.int32).reshape(2, 6, 4, 8)
+    moves = np.asarray(tables["moves"], np.int32).reshape(2, 6, 5, 8)
     pp, priority, accuracy, crit, stab, pivot, contact, category = np.moveaxis(moves, -1, 0).copy()
+    pp = pp[..., :4].copy()  # index 4 is the implicit Struggle attack
     pivot = pivot.astype(np.bool_)
-    eff = np.asarray(tables["effectiveness"], np.int32).reshape(2, 6, 4, 6)
+    eff = np.asarray(tables["effectiveness"], np.int32).reshape(2, 6, 5, 6)
     damage = np.asarray(tables["damage"], np.int32)
     staged_base = damage.reshape(*eff.shape, 13) if use_stages else None
     base = staged_base[..., 6].copy() if use_stages else damage.reshape(eff.shape)
@@ -185,8 +205,8 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
                 for j, entrant in enumerate(teams[1 - s]):
                     if entrant.ability == "intimidate" and member.ability != "innerfocus":
                         entry_boosts[s, i, j] = (-1, 2 if member.ability == "competitive" else 0)
-    if np.intersect1d(speed[0], speed[1]).size:
-        raise ValueError("opposing speed ties require the full engine")
+    genders = np.array([[{"": -1, "M": 0, "F": 1, "N": 2}[m.gender or species[m.species]["gender"]]
+                         for m in team] for team in teams], np.int32)
     items = np.array([[ITEM_NAMES.index(m.item) for m in team] for team in teams], np.int32)
     abilities = np.array([[m.ability for m in team] for team in teams])
     multiscale = abilities == "multiscale"
@@ -199,10 +219,13 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     contact_damage = contact[..., None] * recoil[:, :, None, :]
     shell_bell = items == Item.SHELL_BELL
     leftovers = (items == Item.LEFTOVERS) * np.maximum(1, hp // 16)
+    buckets = None
+    if np.intersect1d(speed[0], speed[1]).size:
+        buckets = (leftovers > 0).astype(np.int32) | ((abilities == "hydration").astype(np.int32) << 1)
     return Matchup(
         hp, speed, pp, priority, accuracy, crit, stab, base, pivot, eff,
         items if items.any() else None, contact_damage if contact_damage.any() else None,
         multiscale if multiscale.any() else None,
         shell_bell if shell_bell.any() else None, leftovers if leftovers.any() else None,
-        entry_boosts, move_kind, staged_base,
+        entry_boosts, move_kind, staged_base, genders if genders.any() else None, buckets,
     )

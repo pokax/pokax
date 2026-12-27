@@ -534,11 +534,15 @@ impl PyBattleEngine {
             for mon in &side.pokemon {
                 hp.push(mon.max_hp);
                 speed.push(mon.stats[5]);
-                for slot in mon.moves_slice() {
-                    let mv = &engine.dex.moves[slot.index()];
+                // Four PP-bearing slots and an implicit fifth attack for Struggle.
+                // Missing moves use a zero-PP placeholder and are never selectable.
+                for index in 0..=4 {
+                    let slot = mon.moves_slice().get(index);
+                    let move_idx = slot.map_or(engine.dex.struggle_move_idx, |m| m.index());
+                    let mv = &engine.dex.moves[move_idx];
                     let crit = CRIT_DENOM[usize::from(mv.crit_ratio.min(4))];
                     moves.push([
-                        slot.max_pp as i32,
+                        slot.map_or(0, |m| i32::from(m.max_pp)),
                         mv.priority as i32,
                         mv.accuracy as i32,
                         crit as i32,

@@ -16,9 +16,15 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 
 Keep full Reg M-D training on the Rust engine with JAX for the actor and learner. The device experiment covers seven restricted fixtures, each in both seat orders. It does not cover the 20-team training pool. The results below do not count toward the full-battle target.
 
+### Speed ties, gender and exhausted PP
+
+`sample_pool(teams, games, seed)` draws two independent team indices per game on the host and compiles each sampled pair once. Unsupported interactions still raise during compilation. A fixed default male gender preserves the existing benchmark seeds. Set `Member.gender=""` for species defaults and per-game random draws. Explicit `"F"` and `"N"` are accepted where applicable.
+
+The device kernel now resolves equal speeds during preview, switches, attack ordering, hit updates and residuals. It skips the extra sorting logic for tables with no possible opposing tie. Each member has one to four selectable moves. The compiler appends Struggle to attack tables while keeping the original four PP slots. Exhausted members can use action 14 or switch.
+
 ### What is shared
 
-- At preview the existing Rust team compiler and dex supply HP, speed, PP, move properties and type matchups. Damage tables use the engine's integer damage and boost functions. The Python compiler still checks which interactions are safe for the restricted kernel. All 14 matchups produced the same arrays and dtypes as commit `17e7d85`.
+- At preview the existing Rust team compiler and dex supply HP, speed, PP, move properties and type matchups. Damage tables use the engine's integer damage and boost functions. The Python compiler still checks which interactions are safe for the restricted kernel. The timing results below predate the addition of Struggle to attack tables.
 - The same JAX functions run via XLA on CPU or TPU, or via [IREE's Vulkan backend](https://iree.dev/guides/deployment-configurations/gpu-vulkan/) on a compatible GPU. The Vulkan path consumes exported StableHLO. No Python callback runs inside the device loop, and the TPU install does not need IREE.
 - The pinned Pokémon Showdown simulator remains the independent reference for Rust. [Chronoquazicalar](https://github.com/TurboRx/chronoquazicalar/blob/c6c636a9abbe8448bddb30ec4e2c66da03627026/engine/jax_battle_engine.py#L88) uses a level-80 damage factor and [resets active PP on switch](https://github.com/TurboRx/chronoquazicalar/blob/c6c636a9abbe8448bddb30ec4e2c66da03627026/engine/jax_battle_engine.py#L242). [Ninjask](https://github.com/dcabatin/Ninjask) targets M-C doubles. [Jaxcalibur](https://jaxcalibur.github.io/) describes its approach without distributing the engine on the project page. None was used as a substitute for Reg M-D singles.
 
@@ -80,7 +86,7 @@ python scripts/benchmark_device_battles.py --abilities --verify 512 --games 8192
 
 ## M5 Champions stat builds
 
-The host compiler accepts a nature ID and six stat points in HP, Atk, Def, SpA, SpD, Spe order. It applies the level-50 Champions formula and integer nature rounding before computing speed, damage and item effects. Each stat accepts 0–32 points, with at most 66 overall. Opposing speed ties are checked after these adjustments and still require the full engine. The per-step JAX state and tensor shapes stay unchanged.
+The host compiler accepts a nature ID and six stat points in HP, Atk, Def, SpA, SpD, Spe order. It applies the level-50 Champions formula and integer nature rounding before computing speed, damage and item effects. Each stat accepts 0–32 points, with at most 66 overall. Opposing speed ties are checked after these adjustments.
 
 `--stats` uses the held-item teams with 66 points per member and non-neutral natures. The device replay matched Rust across 512 games and 9,746 decisions. Separately, 100 Rust games starting at seed 3700 matched Showdown with these builds. On 8,192 seeds all three schedules agreed on 157,285 decisions, 3,722 player-one wins and 4,470 player-two wins. Seven synchronized CPU calls gave median times of 60.39 ms resident, 91.69 ms in waves and 61.59 ms with refill at 512 lanes. A mixed batch containing neutral, invested and item-free teams exported to TPU StableHLO. Hardware timing remains open.
 
@@ -92,7 +98,7 @@ python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --l
 
 All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 38 of 120 ability slots and 106 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
 
-The next candidates are Protect (13 slots), including repeated-use RNG and expiry, and Shadow Ball (12 slots), which needs secondary effects and Special Defense stages. Speed ties remain separate work. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
+The next candidates are Protect (13 slots), including repeated-use RNG and expiry, and Shadow Ball (12 slots), which needs secondary effects and Special Defense stages. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
 
 ## M5 permanent held items
 

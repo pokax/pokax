@@ -28,9 +28,10 @@ class State(NamedTuple):
     steps: jax.Array
     pivot_side: jax.Array  # -1 or the only side currently choosing a pivot replacement
     pending: jax.Array  # move slot per player, -1 for no suspended attack
-    invalid: jax.Array  # illegal choice or unsupported Struggle
+    invalid: jax.Array  # illegal choice
     items: jax.Array | None  # held item by stable mon ID
     boosts: jax.Array | None  # [side, Atk/SpA] of the two active members
+    genders: jax.Array | None
 
 
 def prepare_seeds(first: int, count: int) -> np.ndarray:
@@ -72,7 +73,12 @@ def _scale(word, n):
     return ((((word >> 16) * n) + (((word & 65535) * n) >> 16)) >> 16).astype(jnp.int32)
 
 
-def _on_entry(match, pair, boosts, hp, active, entering, sequential=False, old=None):
+def _skip(rng, count):
+    """Advance through speed-sort draws whose permutations have no gameplay effect."""
+    return jax.lax.fori_loop(0, count, lambda _, r: _draw(r)[0], rng)
+
+
+def _on_entry(match, pair, boosts, hp, active, entering, sequential=False, switch_first=None):
     # Leads and KO replacements enter together. Voluntary switches resolve
     # one at a time, so the faster entry's drop leaves with its old target.
     side = jnp.arange(2, dtype=jnp.int32)
@@ -80,9 +86,8 @@ def _on_entry(match, pair, boosts, hp, active, entering, sequential=False, old=N
     change = match.entry_boosts[(*pair, side, active, active[::-1])]
     # Competitive needs a successful drop, including the check at -6.
     trigger = entering[::-1] & (hp[side, active] > 0) & (boosts[:, 0] > -6)
-    if old is not None:
-        speed = match.speed[(*pair, side, old)]
-        trigger &= ~(sequential & entering.all() & (speed < speed[::-1]))
+    if switch_first is not None:
+        trigger &= ~(sequential & entering.all() & (side != switch_first))
     return jnp.where(trigger[:, None], (boosts + change).clip(-6, 6), boosts)
 
 
@@ -91,12 +96,25 @@ def _initial(match, seed, pair=()):
     policy, b = _draw(policy)
     preview = _scale(jnp.stack((a, b)), 120)
     party = jnp.asarray(PREVIEW_ORDERS, jnp.int32)[preview]
+    rng = seed[0]
+    genders = None
+    if match.genders is not None:
+        def sample_gender(r, gender):
+            r, draw = _draw(r, gender < 0)
+            return r, jnp.where(gender < 0, _scale(draw, 2), gender)
+        rng, genders = jax.lax.scan(sample_gender, rng, match.genders[pair].reshape(-1))
+        genders = genders.reshape(2, 6)
+    if match.tie_buckets is not None:
+        speeds = match.speed[(*pair, jnp.arange(2)[:, None], party)]
+        ties = speeds[0] == speeds[1]
+        # Preview sort, runSwitch insertion, switch-in ordering and Update.
+        rng = _skip(rng, ties.sum() + 3 * ties[0])
     boosts = None
     if match.entry_boosts is not None:
         boosts = _on_entry(match, pair, jnp.zeros((2, 2), jnp.int32), match.hp[pair], party[:, 0], jnp.ones(2, bool))
-    state = State(match.hp[pair], match.pp[pair], party, seed[0], policy, jnp.int32(1),
+    state = State(match.hp[pair], match.pp[pair], party, rng, policy, jnp.int32(1),
                   jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.int32(-1), jnp.full(2, -1, jnp.int32),
-                  jnp.bool_(False), None if match.items is None else match.items[pair], boosts)
+                  jnp.bool_(False), None if match.items is None else match.items[pair], boosts, genders)
     return state, preview
 
 
@@ -126,9 +144,9 @@ def _choose(state):
     return rng, actions
 
 
-def _after_damage(before, damage, maximum, item):
+def _after_damage(before, damage, maximum, item, *, direct=True):
     """Return HP, item and actual damage dealt before berry healing."""
-    sash = (item == Item.FOCUS_SASH) & (before == maximum) & (damage >= before)
+    sash = direct & (item == Item.FOCUS_SASH) & (before == maximum) & (damage >= before)
     dealt = jnp.minimum(damage, before - sash.astype(jnp.int32))
     remaining = before - dealt
     berry = (damage > 0) & (remaining > 0) & (remaining * 2 <= maximum)
@@ -144,7 +162,8 @@ def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
     attacker, defender = active[side], active[foe]
     ix = (side, attacker, slot[side])
     use = moving[side] & (hp[side, attacker] > 0)
-    pp = pp.at[ix].add(-use.astype(jnp.int32))
+    struggle = slot[side] == 4
+    pp = pp.at[side, attacker, jnp.minimum(slot[side], 3)].add(-(use & ~struggle).astype(jnp.int32))
     # Gather only the requested entries. Selecting a whole damage table
     # per lane would replicate the largest tensors for every game.
     key = (*pair, *ix)
@@ -152,14 +171,14 @@ def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
     acc = match.accuracy[key]
     # A slower move against a slot emptied by contact damage costs PP but
     # has no target and consumes no battle RNG.
-    eligible = use & (mult != 0)
+    eligible = use & (mult != 0) & (hp[foe, defender] > 0)
+    status_hit = jnp.bool_(False)
     if boosts is not None:
         kind = match.move_kind[key]
         dance = (kind == 2) & use
+        status_hit = dance & (boosts[side, 0] < 6)
         boosts = boosts.at[side, 0].set(jnp.minimum(6, boosts[side, 0] + 2 * dance.astype(jnp.int32)))
         eligible &= ~dance
-    if match.contact_damage is not None:
-        eligible &= hp[foe, defender] > 0
     rng, check = _draw(rng, eligible & (acc != 0))
     hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
     rng, crit = _draw(rng, hit)
@@ -186,22 +205,28 @@ def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
     else:
         remaining, held, dealt = _after_damage(hp[target], damage, match.hp[(*pair, *target)], items[target])
         items = items.at[target].set(held)
+    # Struggle bypasses type immunity, consumes no PP and recoils after contact effects.
+    maximum = match.hp[(*pair, *source)]
+    recoil = jnp.where(hit & struggle, (maximum + 2) // 4, 0)
     if match.contact_damage is not None:
-        # Contact retaliation still applies if this hit knocked the target out.
-        recoil = jnp.where(hit, match.contact_damage[(*key, defender)], 0)
-        if items is None:
-            hp = hp.at[source].set(jnp.maximum(0, hp[source] - recoil))
-        else:
-            current, retained, _ = _after_damage(hp[source], recoil, match.hp[(*pair, *source)], items[source])
-            hp = hp.at[source].set(current)
-            items = items.at[source].set(retained)
+        recoil += jnp.where(hit, match.contact_damage[(*key, defender)], 0)
+    if items is None:
+        current = jnp.maximum(0, hp[source] - recoil)
+    else:
+        current, held, _ = _after_damage(hp[source], recoil, maximum, items[source], direct=False)
+        items = items.at[source].set(held)
+    hp = hp.at[source].set(current)
     if match.shell_bell is not None:
         bell = match.shell_bell[(*pair, *source)] & (dealt > 0) & (hp[source] > 0)
         heal = jnp.where(bell, jnp.maximum(1, dealt // 8), 0)
         hp = hp.at[source].set(jnp.minimum(match.hp[(*pair, *source)], hp[source] + heal))
-    pivot = hit & match.pivot[key]
-    if match.contact_damage is not None:
-        pivot &= hp[side, attacker] > 0
+    pivot = hit & match.pivot[key] & (hp[source] > 0)
+    if match.tie_buckets is not None:
+        tie = match.speed[(*pair, *source)] == match.speed[(*pair, *target)]
+        alive = (hp[source] > 0) & (remaining > 0)
+        # Hit-loop update precedes fainting. Post-recoil and end-of-action updates require both alive.
+        landed = hit | status_hit
+        rng = _skip(rng, tie * (landed.astype(jnp.int32) + alive * (use.astype(jnp.int32) + landed)))
     return rng, hp.at[target].set(remaining), pp, items, boosts, pivot
 
 
@@ -209,36 +234,52 @@ def _step(match, state, actions, pair=()):
     side = jnp.arange(2, dtype=jnp.int32)
     mask = _mask(state)
     valid = (actions >= 0) & (actions < 16) & mask[side, actions.clip(0, 15)]
-    invalid = ~valid.all() | mask[:, 14].any()
+    invalid = ~valid.all()
     # Switches precede attacks. Swap party positions while preserving stable mon IDs.
     old = state.party[:, 0]
     switching = (actions >= 8) & (actions < 14)
     active = jnp.where(switching, actions - 8, old)
     party = jnp.where(state.party == active[:, None], old[:, None], state.party)
     party = party.at[:, 0].set(active)
-    boosts = state.boosts
-    if boosts is not None:
-        boosts = _on_entry(match, pair, boosts, state.hp, active, switching, state.phase == Phase.TURN, old)
-    # The waiting player chose this move before the pivot. Only resolve it
-    # against the incoming target, without resampling or spending PP twice.
-    moving = (actions < 4) | (state.pending >= 0)
-    slot = jnp.where(state.pending >= 0, state.pending, actions.clip(0, 3))
+    moving = (actions < 4) | (actions == 14) | (state.pending >= 0)
+    slot = jnp.where(state.pending >= 0, state.pending, jnp.where(actions == 14, 4, actions.clip(0, 3)))
     priority = match.priority[(*pair, side, active, slot)]
     speed = match.speed[(*pair, side, active)]
+    outgoing = match.speed[(*pair, side, old)]
     first = ((priority[1] > priority[0]) |
              ((priority[1] == priority[0]) & (speed[1] > speed[0]))).astype(jnp.int32)
+    switch_first = (outgoing[1] > outgoing[0]).astype(jnp.int32)
+    rng = state.battle_rng
+    turn_request = state.phase == Phase.TURN
+    if match.tie_buckets is not None:
+        before = outgoing[0] == outgoing[1]
+        after = speed[0] == speed[1]
+        tied_moves = before & turn_request & moving.all() & (priority[0] == priority[1])
+        # The queue is sorted twice for moves. The second shuffle permutes the first.
+        rng, a = _draw(rng, tied_moves | (before & switching.all()))
+        rng = _skip(rng, 2 * (turn_request & before))
+        rng, b = _draw(rng, tied_moves)
+        first = jnp.where(tied_moves, _scale(a ^ b, 2), first)
+        switch_first = jnp.where(before, _scale(a, 2), switch_first)
+        # Voluntary switches run sequentially. Forced replacements enter together.
+        middle = speed[switch_first] == outgoing[1-switch_first]
+        voluntary = before.astype(jnp.int32) + 4 * (switching.all() & middle) + 3 * after
+        both_live = (state.hp[side, active] > 0).all()
+        forced = after * (1 + 2 * both_live + switching.all())
+        rng = _skip(rng, switching.any() * jnp.where(turn_request, voluntary, forced))
+    boosts = state.boosts
+    if boosts is not None:
+        boosts = _on_entry(match, pair, boosts, state.hp, active, switching, turn_request, switch_first)
     second = 1 - first
     bench = (state.hp[side[:, None], party[:, 1:]] > 0).any(axis=1)
     rng, hp, pp, items, boosts, pivot_a = _hit(
-        match, state.battle_rng, state.hp, state.pp, state.items, boosts, active, slot, first, moving, pair
+        match, rng, state.hp, state.pp, state.items, boosts, active, slot, first, moving, pair
     )
     pause = pivot_a & bench[first]
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
     pending = jnp.where(queued, slot, -1)
-    stop = pause
-    if match.contact_damage is not None:
-        first_fainted = hp[first, active[first]] == 0
-        stop |= first_fainted & ~bench[first]
+    first_fainted = hp[first, active[first]] == 0
+    stop = pause | (first_fainted & ~bench[first])
     rng, hp, pp, items, boosts, pivot_b = _hit(
         match, rng, hp, pp, items, boosts, active, slot, second, moving & ~stop, pair
     )
@@ -248,10 +289,16 @@ def _step(match, state, actions, pair=()):
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
     ko = (left == 0).any()
+    resolving = turn_request | (state.pivot_side >= 0)
+    if match.tie_buckets is not None:
+        # Update before a pivot request or after residuals, plus shared residual handler sorting.
+        live_tie = after & (hp[side, active] > 0).all()
+        buckets = match.tie_buckets[(*pair, side, active)]
+        shared = (buckets[0] & buckets[1]) != 0
+        rng = _skip(rng, (live_tie & resolving) * (1 + (shared & (pivot < 0))))
     if match.leftovers is not None:
         # A KO replacement follows residuals. A pivot replacement precedes
         # them and can itself trigger a second pivot in the same turn.
-        resolving = (state.phase == Phase.TURN) | (state.pivot_side >= 0)
         end_turn = resolving & (pivot < 0) & ~ko
         current = hp[side, active]
         maximum_hp = match.hp[(*pair, side, active)]
@@ -271,11 +318,10 @@ def _step(match, state, actions, pair=()):
     winner = jnp.where(done & (diff != 0), (diff < 0).astype(jnp.int32), -1)
     # On a simultaneous last-mon KO the defender faints before the
     # contact attacker. Rust awards the game to the last side to faint.
-    if match.contact_damage is not None:
-        winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
+    winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)
-    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items, boosts)
+    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items, boosts, state.genders)
     return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
 
 

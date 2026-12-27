@@ -65,6 +65,9 @@ def main():
     check("ability_refill", jax.jit(partial(play_queue, lanes=128)), abilities, seeds)
     stages = compile_pool([(PIVOT_LEFT, PIVOT_RIGHT), (STAGE_LEFT, STAGE_RIGHT)], np.arange(len(seeds)) % 2)
     check("stage_refill", jax.jit(partial(play_queue, lanes=128)), stages, seeds)
+    random_team = tuple(member._replace(gender="") for member in STAGE_LEFT)
+    mirror = compile_matchup(random_team, random_team)
+    check("mirror_refill", jax.jit(partial(play_queue, lanes=128)), mirror, seeds)
     suite = mixed_schedule(0, len(seeds), SUITE_PAIRS)
     state, _ = jax.eval_shape(battle.initial, suite, seeds)
     check("suite_preview", jax.jit(_preview), suite, seeds)
@@ -75,7 +78,7 @@ def main():
     check("compaction", jax.jit(partial(replay_schedule, lanes=128)), state.steps)
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
-    net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)
+    net = BattleNetConfig(ordered_preview=True, d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)
     key = jax.random.PRNGKey(42)
     state = init_rnad_state(key, vocab, net, num_envs=8)
     runner = DoubleBufferedVecRunner(

@@ -28,7 +28,7 @@ from pokax.accelerator.fixtures import (
     STAT_RIGHT,
     SUITE_PAIRS,
 )
-from pokax.accelerator.matchup import Item, compile_matchup, compile_pool, reference_team
+from pokax.accelerator.matchup import Item, compile_matchup, compile_pool, reference_team, sample_pool
 from pokax.accelerator.queue import play_queue, replay_schedule
 from pokax.common.constants import Phase, default_teams_dir
 from pokax.rl import BattleNetConfig, DoubleBufferedVecRunner, build_dex_tables, init_rnad_state, load_team_dir
@@ -325,12 +325,54 @@ def test_invalid_stat_spreads_are_rejected(sp):
         compile_matchup((LEFT[0]._replace(sp=sp), *LEFT[1:]), RIGHT)
 
 
-def test_unknown_nature_and_invested_speed_ties_are_rejected():
+def test_unknown_nature_rejected_and_invested_speed_ties_replayed():
     with pytest.raises(ValueError, match="nature"):
         compile_matchup((LEFT[0]._replace(nature="unknown"), *LEFT[1:]), RIGHT)
     tie = STAT_LEFT[0]._replace(nature="modest", sp=(0, 0, 0, 0, 0, 17))
-    with pytest.raises(ValueError, match="speed ties"):
-        compile_matchup((tie, *STAT_LEFT[1:]), STAT_RIGHT)
+    left = (tie, *STAT_LEFT[1:])
+    assert compile_matchup(left, STAT_RIGHT).tie_buckets is not None
+    assert verify(12, left=left, right=STAT_RIGHT) > 12
+
+
+def test_independent_team_sampling_and_refill():
+    pool = sample_pool([LEFT, RIGHT], 24, seed=123)
+    seats = np.random.default_rng(123).integers(2, size=(24, 2))
+    assert len(set(pool.ids)) == 4
+    np.testing.assert_array_equal(pool.ids, seats[:, 0] * 2 + seats[:, 1])
+    seeds = battle.prepare_seeds(23, 24)
+    result = play_queue(pool, seeds, lanes=5)
+    direct = battle.play(pool, seeds)
+    assert not result.invalid.any()
+    for field in ("winner", "steps"):
+        np.testing.assert_array_equal(getattr(result, field), getattr(direct, field))
+
+
+def test_mirror_speed_ties_across_pivots_and_boosts():
+    assert verify(32, left=STAGE_LEFT, right=STAGE_LEFT) > 32
+
+
+def test_random_gender_and_struggle_after_exhausting_pp():
+    team = tuple(m._replace(moves=("swordsdance",), gender="") for m in
+                 (LEFT[0], LEFT[3], LEFT[4], LEFT[5], RIGHT[1], RIGHT[2]))
+    match = compile_matchup(team, team)
+    state, preview = battle.initial(match, battle.prepare_seeds(43, 1))
+    env = pokax.make("champions_singles_regmd")
+    env.reset(reference_team(team), reference_team(team), seed=43)
+    teams = env.drain_pkai_events()[1]["teams"]
+    expected = [[int(mon["gender"] == "F") for mon in side] for side in teams]
+    np.testing.assert_array_equal(state.genders[0], expected)
+    env.step(tuple(map(int, preview[0])))
+    for _ in range(20):
+        env.step((0, 0))
+        state = battle.step(match, state, np.array([[0, 0]], np.int32))
+    assert battle.legal_mask(state)[0, :, 14].all()
+    env.step((14, 14))
+    state = battle.step(match, state, np.array([[14, 14]], np.int32))
+    assert not state.invalid[0]
+    for i, side in enumerate(env.state_projection()["sides"]):
+        np.testing.assert_array_equal(state.hp[0, i], [mon["hp"] for mon in side["pokemon"]])
+        assert not state.pp[0, i, state.party[0, i, 0]].any()
+    assert [int(a) | (int(b) << 32) for a,b in state.battle_rng[0]] == list(env.engine._xoshiro_state)
 
 
 def test_leftovers_runs_after_final_pivot_and_before_ko_replacement():

@@ -93,7 +93,7 @@ def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False, p
                     "winner": -1 if env.engine.winner is None else env.engine.winner,
                     "order": side["partyOrder"],
                     "hp": [m["hp"] for m in mons],
-                    "pp": [[v["pp"] for v in m["moves"]] for m in mons],
+                    "pp": [[v["pp"] for v in m["moves"]] + [0] * (4 - len(m["moves"])) for m in mons],
                     "stages": [[m["boosts"]["atk"], m["boosts"]["spa"]] for m in mons],
                     "items": [m["item"] for m in mons],
                 }

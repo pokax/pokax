@@ -98,7 +98,7 @@ python scripts/benchmark_device_battles.py --stats --verify 512 --games 8192 --l
 
 All 120 members in the 20 bundled training teams have stat investments and non-neutral natures. Counting normalized names against the device allowlists gives 43 of 120 item slots, 38 of 120 ability slots and 106 of 480 move slots. These are individual name counts before interaction and speed checks. No complete training team is supported yet. Keep full Reg M-D rollouts on Rust.
 
-The next candidates are Protect (13 slots), including repeated-use RNG and expiry, and Shadow Ball (12 slots), which needs secondary effects and Special Defense stages. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
+Protect and Detect share a consecutive-use counter. The kernel checks remaining opposing moves, draws only for repeated attempts, blocks contact and pivots, and preserves residual handler ordering. Shadow Ball still needs secondary effects and Special Defense stages. Recheck Rust replay and the single-chip Colab benchmark after each expansion.
 
 ## M5 permanent held items
 

@@ -65,7 +65,7 @@ def main():
     check("ability_refill", jax.jit(partial(play_queue, lanes=128)), abilities, seeds)
     stages = compile_pool([(PIVOT_LEFT, PIVOT_RIGHT), (STAGE_LEFT, STAGE_RIGHT)], np.arange(len(seeds)) % 2)
     check("stage_refill", jax.jit(partial(play_queue, lanes=128)), stages, seeds)
-    random_team = tuple(member._replace(gender="") for member in STAGE_LEFT)
+    random_team = tuple(member._replace(gender="", moves=(*member.moves[:3], "protect")) for member in STAGE_LEFT)
     mirror = compile_matchup(random_team, random_team)
     check("mirror_refill", jax.jit(partial(play_queue, lanes=128)), mirror, seeds)
     suite = mixed_schedule(0, len(seeds), SUITE_PAIRS)

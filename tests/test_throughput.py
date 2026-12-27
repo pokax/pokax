@@ -531,3 +531,34 @@ def test_device_staging_matches_host_across_rollouts(buffers):
     finally:
         for runner in runners:
             runner.close()
+
+
+def test_guard_blocks_pivot_spends_pp_and_expires():
+    lucario = STAGE_RIGHT[1]._replace(moves=("detect", "protect", "swordsdance", "bulletpunch"))
+    right = (STAGE_RIGHT[0], lucario, *STAGE_RIGHT[2:])
+    match = compile_matchup(STAGE_LEFT, right)
+    state, _ = battle.initial(match, battle.prepare_seeds(55, 1))
+    state = state._replace(
+        party=jax.numpy.array([[[4, 0, 1], [1, 0, 2]]], dtype=np.int32),
+        boosts=jax.numpy.zeros_like(state.boosts),
+    )
+    # Scizor uses U-turn into Detect. The guard consumes PP on both sides and prevents the pivot.
+    guarded = battle.step(match, state, np.array([[0, 0]], np.int32))
+    np.testing.assert_array_equal(guarded.hp, state.hp)
+    assert guarded.phase[0] == Phase.TURN and guarded.pivot_side[0] == -1
+    assert guarded.pp[0, 0, 4, 0] == state.pp[0, 0, 4, 0] - 1
+    assert guarded.pp[0, 1, 1, 0] == state.pp[0, 1, 1, 0] - 1
+    np.testing.assert_array_equal(guarded.guard_chain, [[0, 1]])
+    # Protect has no opposing move left if Scizor switches.
+    failed = battle.step(match, guarded, np.array([[8, 1]], np.int32))
+    np.testing.assert_array_equal(failed.guard_chain, [[0, 0]])
+    np.testing.assert_array_equal(failed.battle_rng, guarded.battle_rng)
+    pivot = battle.step(match, guarded, np.array([[0, 2]], np.int32))
+    assert pivot.phase[0] == Phase.FORCE_SWITCH and pivot.pivot_side[0] == 0
+    np.testing.assert_array_equal(pivot.guard_chain, [[0, 0]])
+
+
+def test_protect_detect_shared_chain_matches_rust():
+    team = tuple(m._replace(moves=(*m.moves[:2], "detect" if m.species == "lucario" else m.moves[3], "protect"))
+                 for m in STAGE_RIGHT)
+    assert verify(32, first=11, left=team, right=team) > 32

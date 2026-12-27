@@ -58,6 +58,7 @@ class Matchup(NamedTuple):
     move_kind: np.ndarray | None  # 0 physical, 1 special, 2 Swords Dance
     staged_base: np.ndarray | None  # base damage with an extra axis for -6..+6
     genders: np.ndarray | None  # -1 random, 0 male, 1 female, 2 genderless
+    guards: np.ndarray | None  # Protect and Detect share the same success counter
     tie_buckets: np.ndarray | None  # residual handler bitmask, omitted when no speeds can tie
 
 
@@ -118,7 +119,7 @@ _MOVES = set("""
 aerialace aquajet brickbreak bulletpunch crosschop dragonclaw dragonpulse
 drillrun earthquake extremespeed hypervoice iceshard leafblade megahorn
 nightslash powergem psychocut quickattack seedbomb shadowclaw slash
-smartstrike stoneedge surf xscissor uturn voltswitch flipturn swordsdance
+smartstrike stoneedge surf xscissor uturn voltswitch flipturn swordsdance protect detect
 """.split())
 
 
@@ -195,7 +196,11 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
     damage = np.asarray(tables["damage"], np.int32)
     staged_base = damage.reshape(*eff.shape, 13) if use_stages else None
     base = staged_base[..., 6].copy() if use_stages else damage.reshape(eff.shape)
-    # Swords Dance is the only admitted status move.
+    guards = np.zeros_like(pivot)
+    for s, team in enumerate(teams):
+        for i, member in enumerate(team):
+            for slot, move in enumerate(member.moves):
+                guards[s, i, slot] = move in ("protect", "detect")
     move_kind = category if use_stages else None
     entry_boosts = None
     if use_stages:
@@ -227,5 +232,6 @@ def compile_matchup(left: tuple[Member, ...], right: tuple[Member, ...]) -> Matc
         items if items.any() else None, contact_damage if contact_damage.any() else None,
         multiscale if multiscale.any() else None,
         shell_bell if shell_bell.any() else None, leftovers if leftovers.any() else None,
-        entry_boosts, move_kind, staged_base, genders if genders.any() else None, buckets,
+        entry_boosts, move_kind, staged_base, genders if genders.any() else None,
+        guards if guards.any() else None, buckets,
     )

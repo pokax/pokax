@@ -32,6 +32,7 @@ class State(NamedTuple):
     items: jax.Array | None  # held item by stable mon ID
     boosts: jax.Array | None  # [side, Atk/SpA] of the two active members
     genders: jax.Array | None
+    guard_chain: jax.Array | None  # consecutive successful Protect/Detect uses by active member
 
 
 def prepare_seeds(first: int, count: int) -> np.ndarray:
@@ -68,7 +69,7 @@ def _draw(state, enabled=True):
 
 
 def _scale(word, n):
-    # High half of word * n. n <= 120, so both intermediate products fit.
+    # High half of word * n. n <= 729, so both intermediate products fit.
     n = jnp.asarray(n, jnp.uint32)
     return ((((word >> 16) * n) + (((word & 65535) * n) >> 16)) >> 16).astype(jnp.int32)
 
@@ -114,7 +115,8 @@ def _initial(match, seed, pair=()):
         boosts = _on_entry(match, pair, jnp.zeros((2, 2), jnp.int32), match.hp[pair], party[:, 0], jnp.ones(2, bool))
     state = State(match.hp[pair], match.pp[pair], party, rng, policy, jnp.int32(1),
                   jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.int32(-1), jnp.full(2, -1, jnp.int32),
-                  jnp.bool_(False), None if match.items is None else match.items[pair], boosts, genders)
+                  jnp.bool_(False), None if match.items is None else match.items[pair], boosts, genders,
+                  None if match.guards is None else jnp.zeros(2, jnp.int32))
     return state, preview
 
 
@@ -157,7 +159,28 @@ def _after_damage(before, damage, maximum, item, *, direct=True):
     return hp, jnp.where(sash | sitrus | oran, Item.NONE, item), dealt
 
 
-def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
+def _guard(match, pair, state, rng, active, slot, moving, switching, first):
+    # Both guards have priority +4. Only the first mover can have an opposing move left.
+    side = jnp.arange(2, dtype=jnp.int32)
+    attempt = moving & match.guards[(*pair, side, active, slot)]
+    can_guard = attempt[first] & moving.all()
+    previous = state.guard_chain[first]
+    rng, roll = _draw(rng, can_guard & (previous > 0))
+    denominator = jnp.asarray([1, 3, 9, 27, 81, 243, 729], jnp.int32)[previous]
+    success = can_guard & (_scale(roll, denominator) == 0)
+    protected = (side == first) & success
+    # A replacement clears its own counter. KO replacement requests are outside the turn.
+    old = jnp.where(switching, 0, state.guard_chain)
+    chain = jnp.where(state.phase == Phase.TURN, jnp.where(protected, jnp.minimum(6, old + 1), 0), old)
+    # Residual speed sort sees two handlers on success (Protect + stall) and
+    # may also see the opposing stall left over from the preceding turn.
+    lingering = (old > 0) & ~attempt
+    tied = match.speed[(*pair, 0, active[0])] == match.speed[(*pair, 1, active[1])]
+    extra = success.astype(jnp.int32) + (success & tied & lingering.any())
+    return rng, protected, chain, extra
+
+
+def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair, protected):
     foe = 1 - side
     attacker, defender = active[side], active[foe]
     ix = (side, attacker, slot[side])
@@ -173,10 +196,15 @@ def _hit(match, rng, hp, pp, items, boosts, active, slot, side, moving, pair):
     # has no target and consumes no battle RNG.
     eligible = use & (mult != 0) & (hp[foe, defender] > 0)
     status_hit = jnp.bool_(False)
+    guard = jnp.bool_(False)
+    if protected is not None:
+        guard = match.guards[key]
+        eligible &= ~guard & ~protected[foe]
+        status_hit = protected[side]
     if boosts is not None:
         kind = match.move_kind[key]
-        dance = (kind == 2) & use
-        status_hit = dance & (boosts[side, 0] < 6)
+        dance = (kind == 2) & use & ~guard
+        status_hit |= dance & (boosts[side, 0] < 6)
         boosts = boosts.at[side, 0].set(jnp.minimum(6, boosts[side, 0] + 2 * dance.astype(jnp.int32)))
         eligible &= ~dance
     rng, check = _draw(rng, eligible & (acc != 0))
@@ -270,10 +298,13 @@ def _step(match, state, actions, pair=()):
     boosts = state.boosts
     if boosts is not None:
         boosts = _on_entry(match, pair, boosts, state.hp, active, switching, turn_request, switch_first)
+    protected = chain = None
+    if match.guards is not None:
+        rng, protected, chain, guard_draws = _guard(match, pair, state, rng, active, slot, moving, switching, first)
     second = 1 - first
     bench = (state.hp[side[:, None], party[:, 1:]] > 0).any(axis=1)
     rng, hp, pp, items, boosts, pivot_a = _hit(
-        match, rng, state.hp, state.pp, state.items, boosts, active, slot, first, moving, pair
+        match, rng, state.hp, state.pp, state.items, boosts, active, slot, first, moving, pair, protected
     )
     pause = pivot_a & bench[first]
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
@@ -281,7 +312,7 @@ def _step(match, state, actions, pair=()):
     first_fainted = hp[first, active[first]] == 0
     stop = pause | (first_fainted & ~bench[first])
     rng, hp, pp, items, boosts, pivot_b = _hit(
-        match, rng, hp, pp, items, boosts, active, slot, second, moving & ~stop, pair
+        match, rng, hp, pp, items, boosts, active, slot, second, moving & ~stop, pair, protected
     )
     if boosts is not None:
         boosts = jnp.where((hp[side, active] > 0)[:, None], boosts, 0)
@@ -289,6 +320,8 @@ def _step(match, state, actions, pair=()):
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
     ko = (left == 0).any()
+    if match.guards is not None:
+        rng = _skip(rng, guard_draws)
     resolving = turn_request | (state.pivot_side >= 0)
     if match.tie_buckets is not None:
         # Update before a pivot request or after residuals, plus shared residual handler sorting.
@@ -321,7 +354,7 @@ def _step(match, state, actions, pair=()):
     winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)
-    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items, boosts, state.genders)
+    new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items, boosts, state.genders, chain)
     return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
 
 

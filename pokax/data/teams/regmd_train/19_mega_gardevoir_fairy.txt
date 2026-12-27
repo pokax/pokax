@@ -1,0 +1,59 @@
+Gardevoir @ Gardevoirite
+Ability: Trace
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Hyper Voice
+- Psyshock
+- Mystical Fire
+- Healing Wish
+
+Heatran @ Leftovers
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 2 SpA / 32 SpD
+Calm Nature
+- Flamethrower
+- Earth Power
+- Flash Cannon
+- Protect
+
+Garchomp @ Life Orb
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Outrage
+- Fire Fang
+- Swords Dance
+
+Cinderace @ Focus Sash
+Ability: Libero
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Pyro Ball
+- High Jump Kick
+- Sucker Punch
+- U-turn
+
+Rotom-Wash @ Sitrus Berry
+Ability: Levitate
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Bold Nature
+- Hydro Pump
+- Volt Switch
+- Will-O-Wisp
+- Protect
+
+Kingambit @ Assault Vest
+Ability: Supreme Overlord
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Def
+Adamant Nature
+- Kowtow Cleave
+- Sucker Punch
+- Iron Head
+- Low Kick

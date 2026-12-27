@@ -1,0 +1,59 @@
+Tyranitar @ Smooth Rock
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 2 Atk / 32 SpD
+Careful Nature
+- Knock Off
+- Rock Slide
+- Stealth Rock
+- Thunder Wave
+
+Excadrill @ Life Orb
+Ability: Sand Rush
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Adamant Nature
+- Earthquake
+- Iron Head
+- Rock Slide
+- Swords Dance
+
+Dragonite @ Choice Band
+Ability: Multiscale
+Level: 50
+EVs: 32 HP / 32 Atk / 2 Spe
+Adamant Nature
+- Outrage
+- Extreme Speed
+- Earthquake
+- Ice Spinner
+
+Gholdengo @ Choice Scarf
+Ability: Good as Gold
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Make It Rain
+- Shadow Ball
+- Focus Blast
+- Trick
+
+Rotom-Wash @ Sitrus Berry
+Ability: Levitate
+Level: 50
+EVs: 32 HP / 2 SpA / 32 SpD
+Calm Nature
+- Hydro Pump
+- Volt Switch
+- Thunder Wave
+- Pain Split
+
+Heatran @ Heatranite
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 32 SpA / 2 SpD
+Modest Nature
+- Flamethrower
+- Flash Cannon
+- Earth Power
+- Dark Pulse

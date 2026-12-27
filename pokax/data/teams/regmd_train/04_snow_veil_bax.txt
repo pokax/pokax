@@ -1,0 +1,59 @@
+Ninetales-Alola @ Icy Rock
+Ability: Snow Warning
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Aurora Veil
+- Blizzard
+- Moonblast
+- Encore
+
+Baxcalibur @ Life Orb
+Ability: Thermal Exchange
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Icicle Crash
+- Glaive Rush
+- Ice Shard
+- Dragon Dance
+
+Gholdengo @ Leftovers
+Ability: Good as Gold
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Shadow Ball
+- Make It Rain
+- Nasty Plot
+- Recover
+
+Garchomp @ Choice Scarf
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Outrage
+- Iron Head
+- Stone Edge
+
+Incineroar @ Assault Vest
+Ability: Intimidate
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Flare Blitz
+- Darkest Lariat
+- Fake Out
+- Earthquake
+
+Archaludon @ Sitrus Berry
+Ability: Stamina
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Aura Sphere
+- Flash Cannon
+- Draco Meteor
+- Protect

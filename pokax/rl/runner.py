@@ -292,7 +292,7 @@ class DoubleBufferedVecRunner:
         phase = slot.cur_cts["phase"]
         needs = slot.cur_cts["needs_action"]
         is_preview = phase == 0
-        is_battle_mask = jnp.broadcast_to(jnp.asarray((~is_preview)[:, None]), (slot.size, 2))
+        update_carry_mask = jnp.asarray((~is_preview)[:, None] & needs)
 
         for k in _CTS_OBS_KEYS:
             self._buf_cts[k][t, s:e] = slot.cur_cts[k]
@@ -309,7 +309,7 @@ class DoubleBufferedVecRunner:
             jax_obs_t,
             k_bat,
             jnp.asarray(explore_eps, dtype=jnp.float32),
-            is_battle_mask,
+            update_carry_mask,
         )
         acts_i64 = np.array(b_acts_j, dtype=np.int64, copy=True)
         lp_f32 = np.asarray(b_lp_j, dtype=np.float32)
@@ -349,8 +349,6 @@ class DoubleBufferedVecRunner:
         preview_params: Optional[Dict[str, Any]] = None,
     ) -> Tuple[RolloutBatch, jax.Array]:
         """Collect one `(T, B, 2)` on-policy rollout overlapping Rust stepping with JAX JIT."""
-        init_h = jnp.concatenate([slot.carry for slot in self._slots], axis=0)
-
         if self._executor is None:
             slot = self._slots[0]
             for t in range(self.horizon):
@@ -391,7 +389,6 @@ class DoubleBufferedVecRunner:
             obs={k: jnp.asarray(v) for k, v in self._buf_cts.items()},
             priv_obs={k: jnp.asarray(v) for k, v in self._buf_priv.items()},
             last_priv_obs={k: jnp.asarray(v) for k, v in self._last_priv.items()},
-            init_carry=init_h,
             actions=jnp.asarray(self._buf_actions),
             behav_log_probs=jnp.asarray(self._buf_behav_lp),
             rewards=jnp.asarray(self._buf_rewards),
@@ -410,9 +407,9 @@ class DoubleBufferedVecRunner:
 class RNaDBattleActor:
     """In-battle `Actor` powered by a trained R-NaD Entity-Transformer + GRU checkpoint.
 
-    Compatible with `SplitActor`, `Arena`, and `ShowdownServerBot`. Automatically resets
-    its recurrent GRU carry whenever a new battle begins (`turn` decreases or `turn <= 1`
-    with empty event history, or explicit `.reset()`).
+    Compatible with `SplitActor`, `Arena`, and `ShowdownServerBot`. Supports `.reset()`,
+    `.clone()` (sharing compiled JIT callable & immutable params with isolated carry), and
+    `.snapshot_state()` / `.restore_state()` for rollback on rejected PS choices.
     """
 
     def __init__(
@@ -423,6 +420,7 @@ class RNaDBattleActor:
         *,
         greedy: bool = False,
         temperature: float = 1.0,
+        _jit_step: Any = None,
     ):
         self.actor_params = actor_params
         self.dex_tables = dex_tables
@@ -431,20 +429,52 @@ class RNaDBattleActor:
         self.temperature = float(max(temperature, 1e-4))
         self.carry = init_carry((), config)
         self._last_turn = -1
+        self._last_ev_count = 0
 
-        self._jit_step = jax.jit(
-            lambda p, h, ob: actor_step(p, h, ob, self.dex_tables, self.config)
+        self._jit_step = (
+            _jit_step
+            if _jit_step is not None
+            else jax.jit(lambda p, h, ob: actor_step(p, h, ob, self.dex_tables, self.config))
+        )
+
+    def clone(self) -> "RNaDBattleActor":
+        """Return an independent sibling with fresh GRU carry sharing immutable params & JIT fn."""
+        return RNaDBattleActor(
+            self.actor_params,
+            self.dex_tables,
+            self.config,
+            greedy=self.greedy,
+            temperature=self.temperature,
+            _jit_step=self._jit_step,
         )
 
     def reset(self) -> None:
         self.carry = init_carry((), self.config)
         self._last_turn = -1
+        self._last_ev_count = 0
+
+    def snapshot_state(self) -> Tuple[jnp.ndarray, int, int]:
+        """Snapshot recurrent state so a rejected Showdown choice can roll back cleanly."""
+        return (self.carry, self._last_turn, self._last_ev_count)
+
+    def restore_state(self, state: Tuple[jnp.ndarray, int, int]) -> None:
+        carry, last_turn, last_ev_count = state
+        self.carry = carry
+        self._last_turn = last_turn
+        self._last_ev_count = last_ev_count
 
     def __call__(self, obs: Dict[str, Any], rng: np.random.Generator) -> int:
         turn_est = int(round(float(obs["global"][0]) * 50.0))
-        if turn_est < self._last_turn or (turn_est <= 1 and float(obs["event_history"][0, 0]) == 0.0):
+        ev_count = int(np.sum(np.asarray(obs["event_history"])[:, 0] > 0.0))
+        if turn_est < self._last_turn or (
+            turn_est <= 1
+            and self._last_turn >= 1
+            and ev_count <= self._last_ev_count
+            and self._last_ev_count > 0
+        ):
             self.carry = init_carry((), self.config)
         self._last_turn = turn_est
+        self._last_ev_count = ev_count
 
         jax_obs = {k: jnp.asarray(obs[k]) for k in _CTS_OBS_KEYS}
         _, masked_logits, new_carry, _ = self._jit_step(self.actor_params, self.carry, jax_obs)
@@ -463,8 +493,70 @@ class RNaDBattleActor:
         return int(rng.choice(legal, p=probs))
 
 
+class PreviewPolicyActor:
+    """Canonical-60 Team Preview `Actor` sampling directly from `PreviewNet` policy logits.
+
+    Matches training rollout sampling (used in Batch 0/1 eval to eliminate train/eval mismatch).
+    """
+
+    def __init__(
+        self,
+        preview_params: Dict[str, Any],
+        dex_tables: DexStaticTables,
+        config: PreviewNetConfig,
+        *,
+        greedy: bool = False,
+        temperature: float = 1.0,
+        _jit_logits: Any = None,
+    ):
+        self.preview_params = preview_params
+        self.dex_tables = dex_tables
+        self.config = config
+        self.greedy = bool(greedy)
+        self.temperature = float(max(temperature, 1e-4))
+        self._jit_logits = (
+            _jit_logits
+            if _jit_logits is not None
+            else jax.jit(
+                lambda p, ob: preview_forward(p, ob, self.dex_tables, self.config)[1]
+            )
+        )
+
+    def clone(self) -> "PreviewPolicyActor":
+        return PreviewPolicyActor(
+            self.preview_params,
+            self.dex_tables,
+            self.config,
+            greedy=self.greedy,
+            temperature=self.temperature,
+            _jit_logits=self._jit_logits,
+        )
+
+    def reset(self) -> None:
+        pass
+
+    def __call__(self, obs: Dict[str, Any], rng: np.random.Generator) -> int:
+        jax_obs = {
+            k: jnp.asarray(obs[k])
+            for k in ("pokemon_entities", "pokemon_ids", "move_entities", "move_ids")
+        }
+        logits = np.asarray(self._jit_logits(self.preview_params, jax_obs), dtype=np.float64)
+        logits = logits / self.temperature
+        if self.greedy:
+            c_idx = int(np.argmax(logits))
+        else:
+            shifted = logits - np.max(logits)
+            probs = np.exp(shifted)
+            probs /= probs.sum()
+            c_idx = int(rng.choice(len(probs), p=probs))
+        return int(_CANONICAL_TO_FULL_120[c_idx])
+
+
 class PreviewQREActor:
-    """Standalone 6-choose-3 Team Preview `Actor` backed by 2-layer `PreviewNet` + QRE solver."""
+    """Standalone 6-choose-3 Team Preview `Actor` backed by 2-layer `PreviewNet` + QRE solver.
+
+    Retained as an analysis tool (not used in default Batch 1 training/evaluation).
+    """
 
     def __init__(
         self,
@@ -499,6 +591,7 @@ class PreviewQREActor:
 __all__ = [
     "DoubleBufferedVecRunner",
     "PreviewExperienceBuffer",
+    "PreviewPolicyActor",
     "PreviewQREActor",
     "RNaDBattleActor",
 ]

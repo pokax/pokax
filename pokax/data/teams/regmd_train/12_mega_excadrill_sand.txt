@@ -1,0 +1,59 @@
+Excadrill @ Excadrite
+Ability: Mold Breaker
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Iron Head
+- Rock Slide
+- Swords Dance
+
+Hippowdon @ Smooth Rock
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Earthquake
+- Stealth Rock
+- Slack Off
+- Yawn
+
+Sylveon @ Choice Specs
+Ability: Pixilate
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Hyper Voice
+- Psyshock
+- Shadow Ball
+- Quick Attack
+
+Gyarados @ Sitrus Berry
+Ability: Intimidate
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Waterfall
+- Earthquake
+- Dragon Dance
+- Taunt
+
+Corviknight @ Rocky Helmet
+Ability: Mirror Armor
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Body Press
+- Brave Bird
+- U-turn
+- Roost
+
+Greninja @ Life Orb
+Ability: Protean
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Dark Pulse
+- Ice Beam
+- Hydro Pump
+- U-turn

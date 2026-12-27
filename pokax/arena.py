@@ -29,6 +29,26 @@ class SplitActor:
         self.preview_actor = preview_actor
         self.battle_actor = battle_actor
 
+    def reset(self) -> None:
+        if hasattr(self.preview_actor, "reset"):
+            self.preview_actor.reset()
+        if hasattr(self.battle_actor, "reset"):
+            self.battle_actor.reset()
+
+    def clone(self) -> "SplitActor":
+        p_copy = self.preview_actor.clone() if hasattr(self.preview_actor, "clone") else self.preview_actor
+        b_copy = self.battle_actor.clone() if hasattr(self.battle_actor, "clone") else self.battle_actor
+        return SplitActor(p_copy, b_copy)
+
+    def snapshot_state(self) -> Any:
+        if hasattr(self.battle_actor, "snapshot_state"):
+            return self.battle_actor.snapshot_state()
+        return None
+
+    def restore_state(self, state: Any) -> None:
+        if state is not None and hasattr(self.battle_actor, "restore_state"):
+            self.battle_actor.restore_state(state)
+
     def __call__(self, obs: Dict[str, Any], rng: np.random.Generator) -> int:
         if obs.get("phase") == int(Phase.TEAM_PREVIEW):
             return int(self.preview_actor(obs, rng))
@@ -75,6 +95,15 @@ class Arena:
     ) -> MatchResult:
         rng0 = np.random.default_rng(seed * 2 + 1)
         rng1 = np.random.default_rng(seed * 2 + 2)
+        a0_actor = actors[0]
+        a1_actor = actors[1]
+        if a0_actor is a1_actor and hasattr(a1_actor, "clone"):
+            a1_actor = a1_actor.clone()
+        if hasattr(a0_actor, "reset"):
+            a0_actor.reset()
+        if hasattr(a1_actor, "reset"):
+            a1_actor.reset()
+
         res = self.env.reset(
             teams[0],
             teams[1],
@@ -85,8 +114,8 @@ class Arena:
         while not res.terminated and steps < max_steps:
             obs0 = self.env.observe(0)
             obs1 = self.env.observe(1)
-            a0 = int(actors[0](obs0, rng0)) if res.needs_action[0] else 15
-            a1 = int(actors[1](obs1, rng1)) if res.needs_action[1] else 15
+            a0 = int(a0_actor(obs0, rng0)) if res.needs_action[0] else 15
+            a1 = int(a1_actor(obs1, rng1)) if res.needs_action[1] else 15
             res = self.env.step((a0, a1))
             steps += 1
 

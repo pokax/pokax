@@ -1,0 +1,59 @@
+Farigiraf @ Rocky Helmet
+Ability: Armor Tail
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Psychic
+- Hyper Voice
+- Imprison
+- Protect
+
+Clefable @ Life Orb
+Ability: Magic Guard
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Moonblast
+- Flamethrower
+- Thunderbolt
+- Moonlight
+
+Heatran @ Leftovers
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 2 SpA / 32 SpD
+Calm Nature
+- Flamethrower
+- Earth Power
+- Stealth Rock
+- Taunt
+
+Corviknight @ Sitrus Berry
+Ability: Mirror Armor
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Brave Bird
+- Iron Head
+- Roost
+- U-turn
+
+Garchomp @ Focus Sash
+Ability: Rough Skin
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Earthquake
+- Dragon Claw
+- Rock Slide
+- Protect
+
+Dragapult @ Choice Band
+Ability: Clear Body
+Level: 50
+EVs: 2 HP / 32 Atk / 32 Spe
+Jolly Nature
+- Dragon Darts
+- Phantom Force
+- U-turn
+- Sucker Punch

@@ -17,6 +17,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import ssl
@@ -24,7 +25,7 @@ import struct
 import subprocess
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 from urllib.parse import urlparse
 
 import numpy as np
@@ -32,8 +33,129 @@ import numpy as np
 from pokax._core import Dex, Tracker
 from pokax._core.pkai import ShowdownAdapter
 from pokax.arena import Actor
+from pokax.common.constants import format_json_path
 from pokax.common.env import load_dex
 from pokax.singles_63.observation import decode_single_obs
+
+logger = logging.getLogger(__name__)
+
+_MAX_CHOICE_RETRIES = 8
+_TRAPPING_META_CACHE: Dict[str, Dict[str, Any]] = {}
+
+
+def _get_trapping_metadata(format_id: str) -> Dict[str, Any]:
+    """Load 1-based Dex ID metadata needed for public Shadow Tag mask alignment."""
+    if format_id in _TRAPPING_META_CACHE:
+        return _TRAPPING_META_CACHE[format_id]
+    try:
+        raw = json.loads(format_json_path(format_id).read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        meta: Dict[str, Any] = {
+            "shadowtag_ab_id": -1,
+            "runaway_ab_id": -1,
+            "shedshell_it_id": -1,
+            "shadowtag_species_ids": set(),
+            "ghost_species_ids": set(),
+        }
+        _TRAPPING_META_CACHE[format_id] = meta
+        return meta
+
+    shadowtag_ab_id = -1
+    runaway_ab_id = -1
+    for i, ab in enumerate(raw.get("abilities") or ()):
+        ab_id = ab.get("id")
+        if ab_id == "shadowtag":
+            shadowtag_ab_id = i + 1
+        elif ab_id == "runaway":
+            runaway_ab_id = i + 1
+
+    shedshell_it_id = -1
+    for i, it in enumerate(raw.get("items") or ()):
+        if it.get("id") == "shedshell":
+            shedshell_it_id = i + 1
+            break
+
+    shadowtag_species_ids: Set[int] = set()
+    ghost_species_ids: Set[int] = set()
+    for i, sp in enumerate(raw.get("species") or ()):
+        sp_idx = i + 1
+        types = sp.get("types") or ()
+        if "Ghost" in types:
+            ghost_species_ids.add(sp_idx)
+        # Only mark species where Shadow Tag is the sole unrevealed ability (e.g., Gengar-Mega).
+        ab_vals = {to_ps_id(v) for v in (sp.get("abilities") or {}).values()}
+        if ab_vals == {"shadowtag"}:
+            shadowtag_species_ids.add(sp_idx)
+
+    meta = {
+        "shadowtag_ab_id": shadowtag_ab_id,
+        "runaway_ab_id": runaway_ab_id,
+        "shedshell_it_id": shedshell_it_id,
+        "shadowtag_species_ids": shadowtag_species_ids,
+        "ghost_species_ids": ghost_species_ids,
+    }
+    _TRAPPING_META_CACHE[format_id] = meta
+    return meta
+
+
+def _align_deployment_mask(
+    obs: Dict[str, Any],
+    format_id: str,
+    rejected_actions: Optional[Set[int]] = None,
+) -> Dict[str, Any]:
+    """Return a copy of `obs` with deployment Shadow Tag alignment and rejected actions masked.
+
+    1. Shadow Tag alignment: Showdown only sends `maybeTrapped: true` for Shadow Tag (never
+       `trapped: true`). In Reg M-D only `Gengar-Mega` has Shadow Tag (single ability, publicly
+       broadcast Mega Evolution). Mask out switches `8..13` when the opponent's active mon has
+       revealed or publicly-inferable Shadow Tag, unless our active mon is Ghost-type, holds
+       `Shed Shell`, or has `Shadow Tag` / `Run Away`.
+    2. Rejected actions mask: masks out any action previously rejected by Showdown on this
+       decision step (plus its paired Mega/non-Mega move slot for moves `0..3` <-> `4..7`).
+    """
+    phase = int(obs.get("phase", 1))
+    if phase == 0:
+        return obs
+
+    mask = np.asarray(obs["battle_mask"], dtype=np.bool_).copy()
+    meta = _get_trapping_metadata(format_id)
+
+    mon_ent = np.asarray(obs["pokemon_entities"])
+    mon_ids = np.asarray(obs["pokemon_ids"])
+    opp_active = np.flatnonzero((mon_ent[1, :, 0] > 0.5) & (mon_ent[1, :, 1] > 0.5))
+    own_active = np.flatnonzero((mon_ent[0, :, 0] > 0.5) & (mon_ent[0, :, 1] > 0.5))
+
+    if phase == 1 and len(opp_active) > 0 and len(own_active) > 0 and meta["shadowtag_ab_id"] > 0:
+        o_sp, o_ab, _ = [int(x) for x in mon_ids[1, int(opp_active[0])]]
+        opp_has_shadowtag = (o_ab == meta["shadowtag_ab_id"]) or (
+            o_ab == 0 and o_sp in meta["shadowtag_species_ids"]
+        )
+        if opp_has_shadowtag:
+            m_sp, m_ab, m_it = [int(x) for x in mon_ids[0, int(own_active[0])]]
+            own_immune = (
+                m_sp in meta["ghost_species_ids"]
+                or m_ab == meta["shadowtag_ab_id"]
+                or m_ab == meta["runaway_ab_id"]
+                or (meta["shedshell_it_id"] > 0 and m_it == meta["shedshell_it_id"])
+            )
+            if not own_immune:
+                mask[8:14] = False
+
+    if rejected_actions:
+        for rej in rejected_actions:
+            if 0 <= rej < len(mask):
+                mask[rej] = False
+            if 0 <= rej < 4:
+                mask[rej + 4] = False
+            elif 4 <= rej < 8:
+                mask[rej - 4] = False
+        if phase == 1 and not np.any(mask):
+            # If all moves & switches are disabled/rejected in Turn phase, Struggle is mandatory.
+            mask[14] = True
+
+    out = dict(obs)
+    out["battle_mask"] = mask
+    return out
 
 
 def to_ps_id(text: str) -> str:
@@ -205,6 +327,14 @@ def run_pkai_match_on_showdown(
     trackers = [Tracker(dex, 0), Tracker(dex, 1)]
     rngs = [np.random.default_rng(seed * 2 + 1), np.random.default_rng(seed * 2 + 2)]
 
+    seat_actors: List[Actor] = [
+        actors[0],
+        actors[1].clone() if (actors[0] is actors[1] and hasattr(actors[1], "clone")) else actors[1],
+    ]
+    for act in seat_actors:
+        if hasattr(act, "reset"):
+            act.reset()
+
     resp = client.call(
         {
             "cmd": "start",
@@ -233,23 +363,67 @@ def run_pkai_match_on_showdown(
             req = pending_reqs[side]
             if req is None or not cand.can_act:
                 continue
-            obs = decode_single_obs(trackers[side].observe_raw())
-            act_idx = int(actors[side](obs, rngs[side]))
-            choice_txt = adapters[side].index_to_showdown(cand.phase, act_idx)
+
+            rejected: Set[int] = set()
             pending_reqs[side] = None
-            resp = client.call(
-                {"cmd": "choose", "id": battle_id, "side": side_name, "choice": choice_txt}
-            )
-            obs_ps = resp["obs"]
-            if obs_ps["errors"]["p1"] or obs_ps["errors"]["p2"]:
-                raise RuntimeError(f"Showdown rejected choice '{choice_txt}': {obs_ps['errors']}")
-            if obs_ps["requests"]["p1"] is not None:
-                pending_reqs[0] = obs_ps["requests"]["p1"]
-            if obs_ps["requests"]["p2"] is not None:
-                pending_reqs[1] = obs_ps["requests"]["p2"]
-            _feed(0, obs_ps["logs"]["p1"], obs_ps["requests"]["p1"])
-            _feed(1, obs_ps["logs"]["p2"], obs_ps["requests"]["p2"])
-            if obs_ps["ended"]:
+            accepted = False
+            for attempt in range(_MAX_CHOICE_RETRIES + 1):
+                cand = trackers[side].action_candidate()
+                obs = decode_single_obs(trackers[side].observe_raw())
+                obs = _align_deployment_mask(obs, format_id, rejected)
+                snap = (
+                    seat_actors[side].snapshot_state()
+                    if hasattr(seat_actors[side], "snapshot_state")
+                    else None
+                )
+                act_idx = int(seat_actors[side](obs, rngs[side]))
+                choice_txt = adapters[side].index_to_showdown(cand.phase, act_idx)
+                resp = client.call(
+                    {"cmd": "choose", "id": battle_id, "side": side_name, "choice": choice_txt}
+                )
+                obs_ps = resp["obs"]
+                if obs_ps["requests"]["p1"] is not None:
+                    pending_reqs[0] = obs_ps["requests"]["p1"]
+                if obs_ps["requests"]["p2"] is not None:
+                    pending_reqs[1] = obs_ps["requests"]["p2"]
+                _feed(0, obs_ps["logs"]["p1"], obs_ps["requests"]["p1"])
+                _feed(1, obs_ps["logs"]["p2"], obs_ps["requests"]["p2"])
+
+                own_err = obs_ps["errors"][side_name]
+                opp_name = "p2" if side == 0 else "p1"
+                if obs_ps["errors"][opp_name]:
+                    logger.warning(
+                        "[%s] Showdown error for %s: %s", battle_id, opp_name, obs_ps["errors"][opp_name]
+                    )
+                if not own_err:
+                    accepted = True
+                    break
+
+                logger.warning(
+                    "[%s] Showdown rejected choice '%s' (act=%d, attempt=%d) for %s: %s",
+                    battle_id,
+                    choice_txt,
+                    act_idx,
+                    attempt + 1,
+                    side_name,
+                    own_err,
+                )
+                if "[Unavailable choice]" in own_err or "[Invalid choice]" in own_err:
+                    if snap is not None and hasattr(seat_actors[side], "restore_state"):
+                        seat_actors[side].restore_state(snap)
+                    rejected.add(act_idx)
+                    if obs_ps["requests"][side_name] is not None:
+                        pending_reqs[side] = None
+                    if attempt >= _MAX_CHOICE_RETRIES:
+                        raise RuntimeError(
+                            f"Exceeded max retries ({_MAX_CHOICE_RETRIES}) for {side_name} after: {own_err}"
+                        )
+                    continue
+                # Non-choice error: log and continue without crashing.
+                accepted = True
+                break
+
+            if not accepted or obs_ps["ended"]:
                 break
 
     client.call({"cmd": "close", "id": battle_id})
@@ -416,13 +590,16 @@ class ServerMatchResult:
 
 
 class _LiveRoomSession:
-    """Per-room native Rust `ShowdownAdapter` + `Tracker` state."""
+    """Per-room native Rust `ShowdownAdapter` + `Tracker` + isolated actor state."""
 
-    def __init__(self, room_id: str, format_id: str, dex: Dex, bot_user_id: str):
+    def __init__(self, room_id: str, format_id: str, dex: Dex, bot_user_id: str, actor: Actor):
         self.room_id = room_id
         self.format_id = format_id
         self.dex = dex
         self.bot_user_id = bot_user_id
+        self.actor: Actor = actor.clone() if hasattr(actor, "clone") else actor
+        if hasattr(self.actor, "reset"):
+            self.actor.reset()
         self.side: Optional[int] = None
         self.adapter: Optional[ShowdownAdapter] = None
         self.tracker: Optional[Tracker] = None
@@ -433,6 +610,11 @@ class _LiveRoomSession:
         self.steps: int = 0
         self.ended: bool = False
         self.winner_name: Optional[str] = None
+        self.last_action_idx: Optional[int] = None
+        self.pre_action_actor_state: Any = None
+        self.rejected_actions: Set[int] = set()
+        self.awaiting_retry_request: bool = False
+        self.retry_count: int = 0
 
     def ensure_initialized(self, side: int) -> None:
         if self.side is not None:
@@ -488,11 +670,15 @@ class ShowdownServerBot:
     ) -> None:
         sess = rooms.get(room_id)
         if sess is None:
-            sess = _LiveRoomSession(room_id, self.format_id, self.dex, self.user_id)
+            sess = _LiveRoomSession(room_id, self.format_id, self.dex, self.user_id, self.actor)
             rooms[room_id] = sess
 
         log_lines: List[str] = []
         req_json: Optional[str] = None
+        saw_unavailable_error = False
+        saw_invalid_choice_error = False
+        prev_rqid = sess.last_rqid
+        new_rqid: Optional[int] = None
         for ln in lines:
             if not ln:
                 continue
@@ -509,7 +695,8 @@ class ShowdownServerBot:
                     side_id = (req_obj.get("side") or {}).get("id")
                     if side_id in ("p1", "p2"):
                         sess.ensure_initialized(0 if side_id == "p1" else 1)
-                    sess.last_rqid = req_obj.get("rqid")
+                    new_rqid = req_obj.get("rqid")
+                    sess.last_rqid = new_rqid
                     req_json = payload
             elif ln.startswith("|turn|"):
                 try:
@@ -527,7 +714,26 @@ class ShowdownServerBot:
                 sess.ended = True
                 log_lines.append(ln)
             elif ln.startswith("|error|"):
-                raise RuntimeError(f"[{self.username}] Showdown error in {room_id}: {ln}")
+                logger.warning("[%s] Showdown error in %s: %s", self.username, room_id, ln)
+                if "[Unavailable choice]" in ln:
+                    saw_unavailable_error = True
+                    if sess.last_action_idx is not None:
+                        sess.rejected_actions.add(sess.last_action_idx)
+                    if sess.pre_action_actor_state is not None and hasattr(
+                        sess.actor, "restore_state"
+                    ):
+                        sess.actor.restore_state(sess.pre_action_actor_state)
+                        sess.pre_action_actor_state = None
+                    sess.awaiting_retry_request = True
+                elif "[Invalid choice]" in ln:
+                    saw_invalid_choice_error = True
+                    if sess.last_action_idx is not None:
+                        sess.rejected_actions.add(sess.last_action_idx)
+                    if sess.pre_action_actor_state is not None and hasattr(
+                        sess.actor, "restore_state"
+                    ):
+                        sess.actor.restore_state(sess.pre_action_actor_state)
+                        sess.pre_action_actor_state = None
             else:
                 log_lines.append(ln)
 
@@ -536,6 +742,20 @@ class ShowdownServerBot:
             if req_json is not None:
                 sess.pending_request_json = req_json
             return
+
+        # Clear rejection state only when advancing to a fresh decision request (not an error retry).
+        is_fresh_request = (
+            req_json is not None
+            and not saw_unavailable_error
+            and not saw_invalid_choice_error
+            and not sess.awaiting_retry_request
+            and (new_rqid != prev_rqid or new_rqid is None)
+        )
+        if is_fresh_request:
+            sess.rejected_actions.clear()
+            sess.retry_count = 0
+            sess.last_action_idx = None
+            sess.pre_action_actor_state = None
 
         assert sess.adapter is not None and sess.tracker is not None
         active_req = req_json or sess.pending_request_json
@@ -561,10 +781,38 @@ class ShowdownServerBot:
             rooms.pop(room_id, None)
             return
 
+        should_retry_invalid = (
+            saw_invalid_choice_error
+            and not saw_unavailable_error
+            and sess.last_action_idx is not None
+            and sess.retry_count < _MAX_CHOICE_RETRIES
+        )
+        should_retry_unavailable = (
+            sess.awaiting_retry_request
+            and active_req is not None
+            and sess.retry_count < _MAX_CHOICE_RETRIES
+        )
+
         cand = sess.tracker.action_candidate()
-        if active_req is not None and cand.can_act:
+        if ((active_req is not None and not sess.awaiting_retry_request) or should_retry_unavailable or should_retry_invalid) and cand.can_act:
+            if should_retry_unavailable or should_retry_invalid:
+                sess.retry_count += 1
+            sess.awaiting_retry_request = False
             obs = decode_single_obs(sess.tracker.observe_raw())
-            act_idx = int(self.actor(obs, self.rng))
+            obs = _align_deployment_mask(obs, self.format_id, sess.rejected_actions)
+            if cand.phase != 0 and not np.any(obs["battle_mask"]):
+                logger.warning(
+                    "[%s] No legal battle actions left in %s after masking rejected=%s; skipping send",
+                    self.username,
+                    room_id,
+                    sorted(sess.rejected_actions),
+                )
+                return
+            sess.pre_action_actor_state = (
+                sess.actor.snapshot_state() if hasattr(sess.actor, "snapshot_state") else None
+            )
+            act_idx = int(sess.actor(obs, self.rng))
+            sess.last_action_idx = act_idx
             choice = sess.adapter.index_to_showdown(cand.phase, act_idx)
             sess.steps += 1
             if sess.last_rqid is not None:
@@ -638,6 +886,7 @@ __all__ = [
     "ServerMatchResult",
     "ShowdownRefClient",
     "ShowdownServerBot",
+    "_align_deployment_mask",
     "pack_showdown_team",
     "run_pkai_match_on_showdown",
     "to_ps_id",

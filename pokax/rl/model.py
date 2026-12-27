@@ -369,30 +369,36 @@ def actor_scan(
     traj_obs: Dict[str, jnp.ndarray],
     traj_done: jnp.ndarray,
     traj_phase: jnp.ndarray,
+    traj_needs_action: jnp.ndarray,
     dex: DexStaticTables,
     config: BattleNetConfig,
 ) -> Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray], jnp.ndarray]:
     """Scan the recurrent CTS Actor over trajectory horizon `T` with exact episode carry resets.
 
+    Updates the GRU carry strictly when `(phase != 0) & needs_action` (matching deployment),
+    and resets carry to `0.0` for any environment whose episode ended on transition `t -> t+1`.
+
     Args:
-        init_h:     `(B, 2, d_model)` GRU state entering step `t = 0`.
-        traj_obs:   dict of `(T, B, 2, ...)` observations.
-        traj_done:  `(T, B)` bool — `True` if stepping at `t` terminated the episode.
-        traj_phase: `(T, B)` int32 — phase at step `t` (`0` = TeamPreview).
+        init_h:            `(B, 2, d_model)` GRU state entering step `t = 0`.
+        traj_obs:          dict of `(T, B, 2, ...)` observations.
+        traj_done:         `(T, B)` bool — `True` if stepping at `t` terminated the episode.
+        traj_phase:        `(T, B)` int32 — phase at step `t` (`0` = TeamPreview).
+        traj_needs_action: `(T, B, 2)` bool — `True` if player `p` acts at step `t`.
     """
 
     def _scan_body(
-        carry: jnp.ndarray, inputs: Tuple[Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray]
+        carry: jnp.ndarray,
+        inputs: Tuple[Dict[str, jnp.ndarray], jnp.ndarray, jnp.ndarray, jnp.ndarray],
     ) -> Tuple[jnp.ndarray, Tuple[jnp.ndarray, jnp.ndarray, Dict[str, jnp.ndarray]]]:
-        obs_t, done_t, phase_t = inputs
-        is_battle = (phase_t != 0)[:, None]  # (B, 1) broadcast to (B, 2)
+        obs_t, done_t, phase_t, needs_t = inputs
+        update_mask = (phase_t != 0)[:, None] & needs_t  # (B, 2)
         raw_logits, masked_logits, next_carry, belief = actor_step(
             actor_params,
             carry,
             obs_t,
             dex,
             config,
-            update_carry_mask=jnp.broadcast_to(is_battle, carry.shape[:-1]),
+            update_carry_mask=update_mask,
         )
         # Reset GRU carry to 0.0 for any environment whose episode ended on transition t -> t+1
         reset_mask = done_t[:, None, None]  # (B, 1, 1)
@@ -402,7 +408,7 @@ def actor_scan(
     final_carry, (raw_logits, masked_logits, beliefs) = jax.lax.scan(
         _scan_body,
         init_h,
-        (traj_obs, traj_done, traj_phase),
+        (traj_obs, traj_done, traj_phase, traj_needs_action),
     )
     return raw_logits, masked_logits, beliefs, final_carry
 

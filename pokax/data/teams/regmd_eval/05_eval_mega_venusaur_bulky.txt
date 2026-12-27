@@ -1,0 +1,59 @@
+Venusaur @ Venusaurite
+Ability: Overgrow
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpA
+Bold Nature
+- Giga Drain
+- Sludge Bomb
+- Leech Seed
+- Synthesis
+
+Heatran @ Air Balloon
+Ability: Flash Fire
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Spe
+Modest Nature
+- Flamethrower
+- Earth Power
+- Flash Cannon
+- Protect
+
+Tyranitar @ Assault Vest
+Ability: Sand Stream
+Level: 50
+EVs: 32 HP / 32 Atk / 2 SpD
+Adamant Nature
+- Crunch
+- Rock Slide
+- Earthquake
+- Ice Punch
+
+Corviknight @ Leftovers
+Ability: Mirror Armor
+Level: 50
+EVs: 32 HP / 32 Def / 2 SpD
+Impish Nature
+- Brave Bird
+- Iron Head
+- Roost
+- U-turn
+
+Blastoise @ Sitrus Berry
+Ability: Torrent
+Level: 50
+EVs: 32 HP / 32 SpA / 2 Def
+Modest Nature
+- Surf
+- Ice Beam
+- Flash Cannon
+- Shell Smash
+
+Porygon-Z @ Choice Scarf
+Ability: Adaptability
+Level: 50
+EVs: 2 HP / 32 SpA / 32 Spe
+Timid Nature
+- Ice Beam
+- Thunderbolt
+- Shadow Ball
+- Dark Pulse

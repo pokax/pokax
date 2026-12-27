@@ -277,9 +277,12 @@ def check_battle_mask_vs_showdown_request(
         return None
 
     if not np.array_equal(pk_mask, ps_mask):
-        # Showdown hides opponent-induced Imprison disables in CTS `|request|` via `maybeDisabled: true`
-        # (and rejects those moves with `[Unavailable choice]` if selected), so `pk_mask` is a valid subset
-        # of `ps_mask` on move slots 0..8 (or falls back to Struggle 14 if all 4 moves are imprisoned).
+        # Known CTS parity caveat (NOT covered by strict mask equality):
+        # 1. Showdown hides opponent-induced Imprison disables in CTS `|request|` via `maybeDisabled: true`
+        #    (and rejects those moves with `[Unavailable choice]` if selected). Deployment handles this in
+        #    `pokax/common/ps_bridge.py` by masking rejected actions and retrying on the updated `|request|`.
+        # 2. Showdown reports Shadow Tag as `maybeTrapped: true`; in Reg M-D only `Gengar-Mega` has Shadow Tag
+        #    (publicly inferable after Mega Evolution), so `ps_mask` treats `maybeTrapped` as trapped above.
         act0 = (ps_req.get("active") or [{}])[0] if ps_req.get("active") else {}
         if act0.get("maybeDisabled"):
             switches_ok = np.array_equal(pk_mask[8:14], ps_mask[8:14])

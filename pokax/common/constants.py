@@ -43,3 +43,12 @@ def format_json_path(format_id: str) -> Path:
             f"Bundled format data not found: {path}. Run scripts/bundle_data.sh first."
         )
     return path
+
+
+def default_teams_dir(split: str = "regmd_train") -> Path:
+    """Resolve bundled Showdown-export team pool directory inside `pokax/data/teams/`."""
+    pkg_root = Path(__file__).resolve().parent.parent
+    path = pkg_root / "data" / "teams" / split
+    if not path.exists():
+        raise FileNotFoundError(f"Bundled teams directory not found: {path}")
+    return path

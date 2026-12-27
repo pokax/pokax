@@ -6,7 +6,17 @@ import pytest
 
 import pokax
 from pokax.accelerator import battle
-from pokax.accelerator.fixtures import ITEM_LEFT, ITEM_RIGHT, LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
+from pokax.accelerator.fixtures import (
+    HELD_LEFT,
+    HELD_RIGHT,
+    ITEM_LEFT,
+    ITEM_RIGHT,
+    LEFT,
+    MIXED_PAIRS,
+    PIVOT_LEFT,
+    PIVOT_RIGHT,
+    RIGHT,
+)
 from pokax.accelerator.matchup import Item, compile_matchup, compile_pool
 from pokax.accelerator.queue import play_queue
 from pokax.common.constants import Phase, default_teams_dir
@@ -79,10 +89,11 @@ def test_consumable_thresholds_and_survival():
     damage = np.array([130, 100, 101, 51, 50, 51, 0], np.int32)
     sash, sitrus, oran = Item.FOCUS_SASH, Item.SITRUS_BERRY, Item.ORAN_BERRY
     held = np.array([sash, sash, sitrus, sitrus, sitrus, oran, oran], np.int32)
-    hp, items = jax.jit(battle._after_damage)(before, damage, 101, held)
+    hp, items, dealt = jax.jit(battle._after_damage)(before, damage, 101, held)
+    np.testing.assert_array_equal(dealt, [100, 100, 101, 51, 50, 51, 0])
     np.testing.assert_array_equal(hp, [1, 0, 0, 75, 51, 60, 50])
     np.testing.assert_array_equal(items, [0, sash, sitrus, 0, sitrus, 0, oran])
-    hp, _ = battle._after_damage(hp, 30, 101, items)
+    hp, _, _ = battle._after_damage(hp, 30, 101, items)
     assert hp[0] == 0 and hp[3] == 45 and hp[5] == 30
 
 
@@ -94,7 +105,7 @@ def test_item_state_survives_pivots_and_resets_on_refill():
     final = jax.device_get(battle.play(pool, seeds))
     assert not final.invalid.any() and not final.items[ids == 0].any()
     consumed = np.where(final.items[ids == 1] == 0, pool.tables.items[1], 0)
-    assert set(np.unique(consumed)) == set(Item)
+    assert set(np.unique(consumed)) == {Item.NONE, Item.FOCUS_SASH, Item.SITRUS_BERRY, Item.ORAN_BERRY}
     result = play_queue(pool, seeds, lanes=5)
     for field in ("winner", "steps", "invalid"):
         np.testing.assert_array_equal(getattr(result, field), getattr(final, field))
@@ -107,8 +118,76 @@ def test_unsupported_item_interactions_are_rejected():
         compile_matchup((*LEFT[:-1], LEFT[-1]._replace(item="focussash")), RIGHT)
     with pytest.raises(ValueError, match="duplicate"):
         compile_matchup((ITEM_LEFT[0], LEFT[1]._replace(item="focussash"), *LEFT[2:]), ITEM_RIGHT)
-    with pytest.raises(ValueError, match="leftovers"):
-        compile_matchup((LEFT[0]._replace(item="leftovers"), *LEFT[1:]), RIGHT)
+    with pytest.raises(ValueError, match="lifeorb"):
+        compile_matchup((LEFT[0]._replace(item="lifeorb"), *LEFT[1:]), RIGHT)
+
+
+def test_held_item_mixed_queue_matches_independent_games():
+    assert verify(21, first=47, left=HELD_LEFT, right=HELD_RIGHT) > 21
+    pairs = [(LEFT, RIGHT), (HELD_LEFT, HELD_RIGHT), (ITEM_LEFT, ITEM_RIGHT)]
+    ids = np.arange(45) % len(pairs)
+    seeds = battle.prepare_seeds(107, len(ids))
+    results = play_queue(compile_pool(pairs, ids), seeds, lanes=7)
+    assert not results.invalid.any()
+    for index, pair in enumerate(pairs):
+        chosen = ids == index
+        direct = battle.play(compile_matchup(*pair), seeds[chosen])
+        np.testing.assert_array_equal(results.winner[chosen], direct.winner)
+        np.testing.assert_array_equal(results.steps[chosen], direct.steps)
+
+
+def test_leftovers_runs_after_final_pivot_and_before_ko_replacement():
+    match = compile_matchup(HELD_LEFT, HELD_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(
+        party=jax.numpy.array([[[4, 5, 1], [0, 3, 1]]], dtype=np.int32),
+        hp=start.hp.at[0, 0, 5].set(40),
+    )
+    # Volt Switch, then U-turn on the incoming Excadrill, then Sceptile enters.
+    first = battle.step(match, start, np.array([[0, 0]], np.int32))
+    second = battle.step(match, first, np.array([[15, 11]], np.int32))
+    assert first.pivot_side[0] == 1 and second.pivot_side[0] == 0
+    assert second.hp[0, 0, 5] == 40
+    end = battle.step(match, second, np.array([[13, 15]], np.int32))
+    assert end.turn[0] == 2 and not end.invalid[0]
+    assert end.hp[0, 0, 5] == 40 + match.hp[0, 5] // 16
+    assert end.hp[0, 1, 3] == second.hp[0, 1, 3] + match.hp[1, 3] // 16
+
+    # Quick Attack KOs Excadrill. Heal before replacing it and never revive it.
+    ko = battle.step(match, end._replace(hp=end.hp.at[0, 1, 3].set(1)), np.array([[2, 0]], np.int32))
+    assert ko.phase[0] == Phase.FORCE_SWITCH and ko.hp[0, 1, 3] == 0
+    assert ko.hp[0, 0, 5] == end.hp[0, 0, 5] + match.hp[0, 5] // 16
+    replaced = battle.step(match, ko, np.array([[15, 9]], np.int32))
+    assert replaced.turn[0] == 3 and not replaced.invalid[0]
+    np.testing.assert_array_equal(replaced.hp, ko.hp)
+
+
+def test_helmet_precedes_shell_bell_and_can_cancel_pivot():
+    match = compile_matchup(HELD_LEFT, HELD_RIGHT)
+    start, _ = battle.initial(match, battle.prepare_seeds(0, 1))
+    start = start._replace(party=jax.numpy.array([[[4, 5, 1], [0, 4, 1]]], dtype=np.int32))
+    # Goodra switches into U-turn. Only 9 HP of damage can count for Shell Bell.
+    actions = np.array([[0, 12]], np.int32)
+    before = start.hp.at[0, 1, 4].set(9)
+    recoil = match.hp[0, 4] // 6
+    live = battle.step(match, start._replace(hp=before), actions)
+    assert live.pivot_side[0] == 0 and live.hp[0, 1, 4] == 0
+    assert live.hp[0, 0, 4] == match.hp[0, 4] - recoil + 1
+    both = battle.step(match, start._replace(hp=before.at[0, 0, 4].set(recoil)), actions)
+    assert both.phase[0] == Phase.FORCE_SWITCH and both.pivot_side[0] == -1
+    np.testing.assert_array_equal(both.hp[0, :, 4], [0, 0])
+    replaced = battle.step(match, both, np.array([[13, 9]], np.int32))
+    assert replaced.turn[0] == 2 and not replaced.invalid[0]
+
+    # With no reserves, Bullet Punch moves before Goodra. Helmet retaliation
+    # knocks Scizor out last and ends the game before Goodra can spend PP.
+    final = start._replace(
+        party=jax.numpy.array([[[4, 5, 1], [4, 0, 1]]], dtype=np.int32),
+        hp=jax.numpy.zeros_like(before).at[0, :, 4].set(1),
+    )
+    double_ko = battle.step(match, final, np.array([[1, 0]], np.int32))
+    assert not double_ko.invalid[0] and double_ko.phase[0] == Phase.TERMINAL
+    assert double_ko.winner[0] == 0 and double_ko.pp[0, 1, 4, 0] == start.pp[0, 1, 4, 0]
 
 
 def test_pivot_order_waits_for_replacement_and_resumes_once():

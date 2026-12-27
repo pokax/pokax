@@ -15,7 +15,17 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import ITEM_LEFT, ITEM_RIGHT, LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
+from pokax.accelerator.fixtures import (  # noqa: E402
+    HELD_LEFT,
+    HELD_RIGHT,
+    ITEM_LEFT,
+    ITEM_RIGHT,
+    LEFT,
+    MIXED_PAIRS,
+    PIVOT_LEFT,
+    PIVOT_RIGHT,
+    RIGHT,
+)
 from pokax.accelerator.matchup import ITEM_NAMES, compile_matchup, compile_pool, reference_team  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import Phase  # noqa: E402
@@ -100,6 +110,7 @@ def main() -> None:
     mode.add_argument("--pivots", action="store_true", help="Include U-turn, Volt Switch and Flip Turn")
     mode.add_argument("--mixed", action="store_true", help="Interleave direct and pivot pairs in both orientations")
     mode.add_argument("--items", action="store_true", help="Test Focus Sash and HP berries with pivots")
+    mode.add_argument("--held", action="store_true", help="Add Leftovers, Rocky Helmet and Shell Bell to the item fixture")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -112,6 +123,8 @@ def main() -> None:
     left, right = (PIVOT_LEFT, PIVOT_RIGHT) if opt.pivots else (LEFT, RIGHT)
     if opt.items:
         left, right = ITEM_LEFT, ITEM_RIGHT
+    if opt.held:
+        left, right = HELD_LEFT, HELD_RIGHT
     checked = verify(opt.verify, left=left, right=right, mixed=opt.mixed)
     tables = mixed_schedule(0, opt.games) if opt.mixed else compile_matchup(left, right)
     host = tables, battle.prepare_seeds(0, opt.games)
@@ -150,8 +163,9 @@ def main() -> None:
     report = {
         "scope": "restricted matchups, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
-        "pivots": opt.pivots or opt.mixed or opt.items,
-        "items": opt.items,
+        "pivots": opt.pivots or opt.mixed or opt.items or opt.held,
+        "items": opt.items or opt.held,
+        "persistent_items": opt.held,
         "matchups": len(MIXED_PAIRS) if opt.mixed else 1,
         "games": opt.games,
         "lanes": opt.lanes,

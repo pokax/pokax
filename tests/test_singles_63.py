@@ -638,6 +638,15 @@ def _assert_showdown_parity_games(
             client.call({"cmd": "close", "id": bid})
 
 
+def test_device_held_item_teams_against_showdown() -> None:
+    from pokax.accelerator.fixtures import HELD_LEFT, HELD_RIGHT
+    from pokax.accelerator.matchup import reference_team
+
+    _assert_showdown_parity_games(
+        reference_team(HELD_LEFT), reference_team(HELD_RIGHT), num_games=25, seed_base=3400, tag="held"
+    )
+
+
 def test_m21_pivot_fang_mega_parity_against_showdown() -> None:
     _assert_showdown_parity_games(TEAM_PIVOT_1, TEAM_PIVOT_2, num_games=40, seed_base=501, tag="m21")
 

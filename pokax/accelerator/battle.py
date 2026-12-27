@@ -107,15 +107,16 @@ def _choose(state):
 
 
 def _after_damage(before, damage, maximum, item):
-    """Resolve the survival check before testing a surviving target's healing threshold."""
-    remaining = jnp.maximum(0, before - damage)
-    sash = (item == Item.FOCUS_SASH) & (before == maximum) & (remaining == 0)
+    """Return HP, item and actual damage dealt before berry healing."""
+    sash = (item == Item.FOCUS_SASH) & (before == maximum) & (damage >= before)
+    dealt = jnp.minimum(damage, before - sash.astype(jnp.int32))
+    remaining = before - dealt
     berry = (damage > 0) & (remaining > 0) & (remaining * 2 <= maximum)
     sitrus = berry & (item == Item.SITRUS_BERRY)
     oran = berry & (item == Item.ORAN_BERRY)
     heal = jnp.where(sitrus, jnp.maximum(1, maximum // 4), jnp.where(oran, 10, 0))
-    hp = jnp.where(sash, 1, jnp.minimum(remaining + heal, maximum))
-    return hp, jnp.where(sash | sitrus | oran, Item.NONE, item)
+    hp = jnp.minimum(remaining + heal, maximum)
+    return hp, jnp.where(sash | sitrus | oran, Item.NONE, item), dealt
 
 
 def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
@@ -129,7 +130,11 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     key = (*pair, *ix)
     mult = match.effectiveness[(*key, defender)]
     acc = match.accuracy[key]
+    # A slower move against a slot emptied by contact damage costs PP but
+    # has no target and consumes no battle RNG.
     eligible = use & (mult != 0)
+    if match.helmet_damage is not None:
+        eligible &= hp[foe, defender] > 0
     rng, check = _draw(rng, eligible & (acc != 0))
     hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
     rng, crit = _draw(rng, hit)
@@ -143,9 +148,24 @@ def _hit(match, rng, hp, pp, items, active, slot, side, moving, pair):
     if items is None:
         remaining = jnp.maximum(0, hp[target] - damage)
     else:
-        remaining, held = _after_damage(hp[target], damage, match.hp[(*pair, *target)], items[target])
+        source = (side, attacker)
+        remaining, held, dealt = _after_damage(hp[target], damage, match.hp[(*pair, *target)], items[target])
         items = items.at[target].set(held)
-    return rng, hp.at[target].set(remaining), pp, items, hit & match.pivot[key]
+        if match.helmet_damage is not None:
+            # Contact retaliation still applies if this hit knocked the target out.
+            helmet = (dealt > 0) & (held == Item.ROCKY_HELMET)
+            recoil = jnp.where(helmet, match.helmet_damage[key], 0)
+            current, retained, _ = _after_damage(hp[source], recoil, match.hp[(*pair, *source)], items[source])
+            hp = hp.at[source].set(current)
+            items = items.at[source].set(retained)
+        if match.shell_bell is not None:
+            bell = match.shell_bell[(*pair, *source)] & (dealt > 0) & (hp[source] > 0)
+            heal = jnp.where(bell, jnp.maximum(1, dealt // 8), 0)
+            hp = hp.at[source].set(jnp.minimum(match.hp[(*pair, *source)], hp[source] + heal))
+    pivot = hit & match.pivot[key]
+    if match.helmet_damage is not None:
+        pivot &= hp[side, attacker] > 0
+    return rng, hp.at[target].set(remaining), pp, items, pivot
 
 
 def _step(match, state, actions, pair=()):
@@ -175,11 +195,25 @@ def _step(match, state, actions, pair=()):
     pause = pivot_a & bench[first]
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
     pending = jnp.where(queued, slot, -1)
-    rng, hp, pp, items, pivot_b = _hit(match, rng, hp, pp, items, active, slot, second, moving & ~pause, pair)
+    stop = pause
+    if match.helmet_damage is not None:
+        first_fainted = hp[first, active[first]] == 0
+        stop |= first_fainted & ~bench[first]
+    rng, hp, pp, items, pivot_b = _hit(match, rng, hp, pp, items, active, slot, second, moving & ~stop, pair)
     pivot = jnp.where(pause, first, jnp.where(pivot_b & bench[second], second, -1))
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
     ko = (left == 0).any()
+    if match.leftovers is not None:
+        # A KO replacement follows residuals. A pivot replacement precedes
+        # them and can itself trigger a second pivot in the same turn.
+        resolving = (state.phase == Phase.TURN) | (state.pivot_side >= 0)
+        end_turn = resolving & (pivot < 0) & ~ko
+        current = hp[side, active]
+        maximum_hp = match.hp[(*pair, side, active)]
+        heal = end_turn & (current > 0)
+        restored = jnp.minimum(maximum_hp, current + match.leftovers[(*pair, side, active)])
+        hp = hp.at[side, active].set(jnp.where(heal, restored, current))
     pivot = jnp.where(ko, -1, pivot)
     force = ((hp[side, active] == 0).any() | (pivot >= 0)) & ~ko
     limit = (state.turn >= 200) & ~force
@@ -191,6 +225,10 @@ def _step(match, state, actions, pair=()):
     diff = jnp.where(left[0] != left[1], left[0] - left[1],
                      jnp.where(ratio != 0, ratio, cur[0] - cur[1]))
     winner = jnp.where(done & (diff != 0), (diff < 0).astype(jnp.int32), -1)
+    # On a simultaneous last-mon KO the helmet user faints before the
+    # contact attacker. Rust awards the game to the last side to faint.
+    if match.helmet_damage is not None:
+        winner = jnp.where((left == 0).all(), jnp.where(first_fainted, first, second), winner)
     phase = jnp.where(done | invalid, Phase.TERMINAL, jnp.where(force, Phase.FORCE_SWITCH, Phase.TURN))
     turn = state.turn + (~(force | done)).astype(jnp.int32)
     new = State(hp, pp, party, rng, state.policy_rng, turn, phase, winner, state.steps+1, pivot, pending, invalid, items)

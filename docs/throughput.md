@@ -12,6 +12,16 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 permanent held items
+
+The `--held` fixture adds Rocky Helmet, Shell Bell and Leftovers to the consumable and pivot teams. The kernel uses actual damage before berry healing for Shell Bell. Helmet retaliation can cancel a pivot, trigger an attacker berry or cause a double KO. Leftovers applies once after the final pivot and before ordinary KO replacement, unless the game has ended. These effects use per-member tables and assume items cannot be removed or exchanged. Batches without the relevant items omit each new path at compile time.
+
+The 512-game Rust replay matched on all 10,115 decisions. Independently, the same teams passed 100 Rust versus Showdown games starting at seed 3400. The teams use Hardy to declare intentional zero stat points. Across 8,192 games, all three schedules agreed on 4,190 player-one wins, 4,002 player-two wins and 164,151 decisions. On the development CPU, seven timed repetitions gave medians of 63.49 ms resident, 97.24 ms in waves and 65.30 ms for refill at width 512. The separate consumable-only control took 50.86 ms for refill. The mixed held-item queue exported to TPU StableHLO.
+
+```sh
+python scripts/benchmark_device_battles.py --held --verify 512 --games 8192 --lanes 512 --repeats 7
+```
+
 ## M5 consumables
 
 The optional `--items` pair combines pivots with Focus Sash, Sitrus Berry and Oran Berry. Full-HP survival resolves before deciding whether an attack is still pending. Healing requires a surviving target at or below half HP. Items stay with their original team member through switches and reset on lane refill. Item-free batches omit the held-item array at compile time. The prototype rejects unsupported held items, duplicate items, consumables on Unburden users and berry matchups against Unnerve.

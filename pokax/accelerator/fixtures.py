@@ -50,3 +50,18 @@ ITEM_RIGHT = (
     Member("goodra", "hydration", ("dragonclaw", "dragonpulse", "earthquake", "surf")),
     PIVOT_RIGHT[5],
 )
+
+# Give each team both reactive and end-of-turn effects. The pivot users
+# can strike a helmet before switching or hand the field to a healer.
+HELD_LEFT = (
+    *ITEM_LEFT[:3],
+    ITEM_LEFT[3]._replace(item="rockyhelmet"),
+    ITEM_LEFT[4]._replace(item="shellbell"),
+    ITEM_LEFT[5]._replace(item="leftovers"),
+)
+HELD_RIGHT = (
+    *ITEM_RIGHT[:3],
+    ITEM_RIGHT[3]._replace(item="leftovers"),
+    ITEM_RIGHT[4]._replace(item="rockyhelmet"),
+    ITEM_RIGHT[5]._replace(item="shellbell"),
+)

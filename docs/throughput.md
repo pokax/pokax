@@ -12,6 +12,27 @@ The target is one million completed Reg M-D singles battles per second on the Ry
 | M5 | GPU and TPU feasibility | Prototype a device-resident batch, verify per-step parity and measure transfer, compaction and kernel time before porting further rules |
 | M6 | Integrated training | Recheck samples/s and full R-NaD updates/s at fixed model and batch sizes, including the cost of observation encoding |
 
+## M5 mixed matchups and on-demand preview
+
+The queue now initializes preview, HP, PP and both random streams only for the current batch of lanes. Seeds, matchup IDs and output records still scale with game count. The per-game ID indexes shared matchup tables even after lanes refill. The host rejects invalid schedules before XLA gathers. The default benchmark still compares both queue schedules with a resident batch. Use `--queue-only` for large runs to avoid allocating that full reference batch.
+
+For the pivot fixture with 512 lanes and 131,072 seeds, the CPU compiler's temporary memory estimate for refill fell from 48,925,520 bytes at `ab4cea2` to 1,869,536 bytes. These figures exclude input and output buffers. On 8,192 pivot games the new refill median was 50.69 ms over seven calls, close to the previous 49.60 ms. The main gain here is memory use.
+
+The mixed schedule rotates direct and pivot teams through both orientations. Rust matched all 4,962 decisions on seeds 0–255, including battle RNG and PP. All three schedules agreed across 8,192 games. The two queues also agreed game by game across one million seeds (501,312 player-one wins, 498,688 player-two wins, 19,149,731 decisions). Only the smaller replay sample is compared directly with Rust.
+
+| Mixed pairs, 512 lanes, JAX CPU | Synchronized median | Games/s | Active lanes after preview |
+| --- | ---: | ---: | ---: |
+| 1,000,000 games, wait for each wave | 8.704 s | 114,896 | 60.61% |
+| 1,000,000 games, refill on completion | 6.006 s | 166,512 | 99.95% |
+
+The million-game run used three timed calls per schedule after warm-up on a Ryzen 7 9700X. Refill used an estimated 12,300,776 temporary bytes, 68,015,072 input bytes and 9,000,036 output bytes. These restricted battles are excluded from the full Reg M-D target. Mixed refill also exported to TPU StableHLO. Use the notebook's optional experiments to measure actual single-chip behavior.
+
+```sh
+python scripts/benchmark_device_battles.py --mixed --verify 256 --games 8192 --lanes 512 --repeats 7
+python scripts/benchmark_device_battles.py --mixed --queue-only --verify 64 --games 1000000 --lanes 512 --repeats 3
+python scripts/benchmark_device_battles.py --pivots --queue-only --verify 32 --games 131072 --lanes 512 --repeats 3
+```
+
 ## M5 and Showdown parity follow-up to dd96751
 
 ### Full engine

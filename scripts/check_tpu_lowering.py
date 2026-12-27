@@ -25,6 +25,7 @@ from pokax.rl import (  # noqa: E402
     rnad_update,
 )
 from pokax.rl.staging import assemble_frames, pack_frame  # noqa: E402
+from scripts.benchmark_device_battles import mixed_schedule  # noqa: E402
 from scripts.benchmark_lanes import select  # noqa: E402
 
 
@@ -39,6 +40,7 @@ def main():
     seeds = battle.prepare_seeds(0, 257)
     check("resident", battle.play, match, seeds)
     check("refill", jax.jit(partial(play_queue, lanes=128)), match, seeds)
+    check("mixed_refill", jax.jit(partial(play_queue, lanes=128)), mixed_schedule(0, len(seeds)), seeds)
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
     net = BattleNetConfig(d_model=32, num_layers=1, critic_d_model=32, critic_num_layers=1)

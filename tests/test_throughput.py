@@ -6,8 +6,8 @@ import pytest
 
 import pokax
 from pokax.accelerator import battle
-from pokax.accelerator.fixtures import LEFT, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
-from pokax.accelerator.matchup import compile_matchup
+from pokax.accelerator.fixtures import LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT
+from pokax.accelerator.matchup import compile_matchup, compile_pool
 from pokax.accelerator.queue import play_queue
 from pokax.common.constants import Phase, default_teams_dir
 from pokax.rl import BattleNetConfig, DoubleBufferedVecRunner, build_dex_tables, init_rnad_state, load_team_dir
@@ -44,6 +44,33 @@ def test_queue_preserves_game_ids_and_partial_tail(left, right):
         for name in ("winner", "steps", "invalid"):
             np.testing.assert_array_equal(getattr(result, name), getattr(ref, name))
         assert int(result.rounds) * 7 >= int(ref.steps.sum()) - 37
+
+
+def test_mixed_queue_preserves_arbitrary_schedule_and_rng():
+    assert verify(11, first=29, mixed=True) > 11
+    ids = np.array([2, 0, 2, 3, 0, 3, 1, 1, 3, 1, 2, 0], np.int32)
+    seeds = battle.prepare_seeds(79, len(ids))
+    pool = compile_pool(MIXED_PAIRS, ids)
+    ref = jax.device_get(battle.play(pool, seeds))
+    assert not ref.invalid.any()
+    # Compare every terminal field with independently compiled single-pair games.
+    for i, pair in enumerate(MIXED_PAIRS):
+        subset = ids == i
+        actual = jax.device_get(battle.play(compile_matchup(*pair), seeds[subset]))
+        for expected, field in zip(ref, actual, strict=True):
+            np.testing.assert_array_equal(expected[subset], field)
+    for lanes, refill in ((1, True), (5, True), (5, False), (len(ids), True)):
+        output = play_queue(pool, seeds, lanes=lanes, refill=refill)
+        for field in ("winner", "steps", "invalid"):
+            np.testing.assert_array_equal(getattr(output, field), getattr(ref, field))
+    with pytest.raises(ValueError, match="one matchup ID"):
+        play_queue(pool, seeds[:-1], lanes=5)
+
+
+@pytest.mark.parametrize("bad", [[], [-1], [4], [1.2], [[0, 1]]])
+def test_reject_invalid_matchup_schedule(bad):
+    with pytest.raises(ValueError, match="matchup"):
+        compile_pool(MIXED_PAIRS, np.asarray(bad))
 
 
 def test_pivot_order_waits_for_replacement_and_resumes_once():

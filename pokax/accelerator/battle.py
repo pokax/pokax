@@ -1,7 +1,7 @@
 """Direct-damage singles on XLA. All per-step operations use 32-bit arrays.
 
-The leading axis is independent games. Teams are shared across the batch.
-Only prepare_seeds and compile_matchup run on the host. Done lanes freeze.
+The leading axis is independent games. Matchup tables are shared by ID.
+Only seed and matchup preparation run on the host. Done lanes freeze.
 """
 
 from typing import NamedTuple
@@ -13,7 +13,7 @@ import numpy as np
 from pokax.common.constants import Phase
 from pokax.singles_63.constants import PREVIEW_ORDERS
 
-from .matchup import Matchup
+from .matchup import Matchup, MatchupPool
 
 
 class State(NamedTuple):
@@ -68,12 +68,12 @@ def _scale(word, n):
     return ((((word >> 16) * n) + (((word & 65535) * n) >> 16)) >> 16).astype(jnp.int32)
 
 
-def _initial(match, seed):
+def _initial(match, seed, pair=()):
     policy, a = _draw(seed[1])
     policy, b = _draw(policy)
     preview = _scale(jnp.stack((a, b)), 120)
     party = jnp.asarray(PREVIEW_ORDERS, jnp.int32)[preview]
-    state = State(match.hp, match.pp, party, seed[0], policy, jnp.int32(1),
+    state = State(match.hp[pair], match.pp[pair], party, seed[0], policy, jnp.int32(1),
                   jnp.int32(Phase.TURN), jnp.int32(-1), jnp.int32(1), jnp.int32(-1), jnp.full(2, -1, jnp.int32), jnp.bool_(False))
     return state, preview
 
@@ -104,29 +104,32 @@ def _choose(state):
     return rng, actions
 
 
-def _hit(match, rng, hp, pp, active, slot, side, moving):
+def _hit(match, rng, hp, pp, active, slot, side, moving, pair):
     foe = 1 - side
     attacker, defender = active[side], active[foe]
     ix = (side, attacker, slot[side])
     use = moving[side] & (hp[side, attacker] > 0)
     pp = pp.at[ix].add(-use.astype(jnp.int32))
-    mult = match.effectiveness[(*ix, defender)]
-    acc = match.accuracy[ix]
+    # Gather only the requested entries. Selecting a whole damage table
+    # per lane would replicate the largest tensors for every game.
+    key = (*pair, *ix)
+    mult = match.effectiveness[(*key, defender)]
+    acc = match.accuracy[key]
     eligible = use & (mult != 0)
     rng, check = _draw(rng, eligible & (acc != 0))
     hit = eligible & ((acc == 0) | (_scale(check, 100) < acc))
     rng, crit = _draw(rng, hit)
     rng, roll = _draw(rng, hit)
-    damage = match.base[(*ix, defender)]
-    damage = jnp.where(_scale(crit, match.crit[ix]) == 0, (3 * damage) // 2, damage)
+    damage = match.base[(*key, defender)]
+    damage = jnp.where(_scale(crit, match.crit[key]) == 0, (3 * damage) // 2, damage)
     damage = damage * (100 - _scale(roll, 16)) // 100
-    damage = damage * (2 + match.stab[ix]) // 2
+    damage = damage * (2 + match.stab[key]) // 2
     damage = jnp.where(hit, jnp.maximum(1, damage * mult // 4), 0)
     hp = hp.at[foe, defender].set(jnp.maximum(0, hp[foe, defender] - damage))
-    return rng, hp, pp, hit & match.pivot[ix]
+    return rng, hp, pp, hit & match.pivot[key]
 
 
-def _step(match, state, actions):
+def _step(match, state, actions, pair=()):
     side = jnp.arange(2, dtype=jnp.int32)
     mask = _mask(state)
     valid = (actions >= 0) & (actions < 16) & mask[side, actions.clip(0, 15)]
@@ -141,17 +144,17 @@ def _step(match, state, actions):
     # against the incoming target, without resampling or spending PP twice.
     moving = (actions < 4) | (state.pending >= 0)
     slot = jnp.where(state.pending >= 0, state.pending, actions.clip(0, 3))
-    priority = match.priority[side, active, slot]
-    speed = match.speed[side, active]
+    priority = match.priority[(*pair, side, active, slot)]
+    speed = match.speed[(*pair, side, active)]
     first = ((priority[1] > priority[0]) |
              ((priority[1] == priority[0]) & (speed[1] > speed[0]))).astype(jnp.int32)
     second = 1 - first
     bench = (state.hp[side[:, None], party[:, 1:]] > 0).any(axis=1)
-    rng, hp, pp, pivot_a = _hit(match, state.battle_rng, state.hp, state.pp, active, slot, first, moving)
+    rng, hp, pp, pivot_a = _hit(match, state.battle_rng, state.hp, state.pp, active, slot, first, moving, pair)
     pause = pivot_a & bench[first]
     queued = pause & (side == second) & moving & (hp[side, active] > 0)
     pending = jnp.where(queued, slot, -1)
-    rng, hp, pp, pivot_b = _hit(match, rng, hp, pp, active, slot, second, moving & ~pause)
+    rng, hp, pp, pivot_b = _hit(match, rng, hp, pp, active, slot, second, moving & ~pause, pair)
     pivot = jnp.where(pause, first, jnp.where(pivot_b & bench[second], second, -1))
     brought = (side[:, None], party)
     left = (hp[brought] > 0).sum(axis=1)
@@ -161,7 +164,7 @@ def _step(match, state, actions):
     limit = (state.turn >= 200) & ~force
     done = ko | limit
     cur = hp[brought].sum(axis=1)
-    maximum = match.hp[brought].sum(axis=1)
+    maximum = match.hp[(*pair, *brought)].sum(axis=1)
     # The judge compares counts, then exact combined HP ratio, then raw HP.
     ratio = cur[0] * maximum[1] - cur[1] * maximum[0]
     diff = jnp.where(left[0] != left[1], left[0] - left[1],
@@ -173,20 +176,31 @@ def _step(match, state, actions):
     return jax.tree.map(lambda after, before: jnp.where(state.phase == Phase.TERMINAL, before, after), new, state)
 
 
-def _random_step(match, state):
+def _random_step(match, state, pair=()):
     rng, actions = _choose(state)
     state = state._replace(policy_rng=jnp.where(state.phase == Phase.TERMINAL, state.policy_rng, rng))
-    return _step(match, state, actions), actions
+    return _step(match, state, actions, pair), actions
 
 
-initial = jax.jit(jax.vmap(_initial, (None, 0)))
+def _batch(fn):
+    """Keep single-pair calls free of the optional matchup index."""
+    @jax.jit
+    def run(match, *args):
+        if isinstance(match, MatchupPool):
+            return jax.vmap(lambda i, *lane: fn(match.tables, *lane, pair=(i,)))(match.ids, *args)
+        return jax.vmap(lambda *lane: fn(match, *lane))(*args)
+
+    return run
+
+
+initial = _batch(_initial)
 legal_mask = jax.jit(jax.vmap(_mask))
-step = jax.jit(jax.vmap(_step, (None, 0, 0)))
-random_step = jax.jit(jax.vmap(_random_step, (None, 0)))
+step = _batch(_step)
+random_step = _batch(_random_step)
 
 
 @jax.jit
-def play(match: Matchup, seeds: jax.Array) -> State:
+def play(match: Matchup | MatchupPool, seeds: jax.Array) -> State:
     """Run every lane on device through terminal. Check invalid before scoring."""
     state, _ = initial(match, seeds)
     return jax.lax.while_loop(

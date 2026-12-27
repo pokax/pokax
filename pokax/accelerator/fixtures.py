@@ -32,3 +32,6 @@ PIVOT_RIGHT = (
     Member("heliolisk", "solarpower", ("voltswitch", "dragonpulse", "surf", "quickattack")),
     *RIGHT[1:],
 )
+
+# Distinct tables and both orientations exercise matchup selection after refill.
+MIXED_PAIRS = [(LEFT, RIGHT), (PIVOT_LEFT, PIVOT_RIGHT), (RIGHT, LEFT), (PIVOT_RIGHT, PIVOT_LEFT)]

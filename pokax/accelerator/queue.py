@@ -1,4 +1,4 @@
-"""Fixed-width XLA queue for the restricted direct-damage matchup."""
+"""Fixed-width XLA queue with on-demand preview and per-game matchup IDs."""
 
 from functools import partial
 from typing import NamedTuple
@@ -7,7 +7,7 @@ import jax
 import jax.numpy as jnp
 
 from pokax.accelerator.battle import initial, random_step
-from pokax.accelerator.matchup import Matchup
+from pokax.accelerator.matchup import Matchup, MatchupPool
 from pokax.common.constants import Phase
 
 
@@ -19,7 +19,7 @@ class Results(NamedTuple):
 
 
 @partial(jax.jit, static_argnames=("lanes", "refill"))
-def play_queue(match: Matchup, seeds: jax.Array, *, lanes: int, refill: bool = True) -> Results:
+def play_queue(match: Matchup | MatchupPool, seeds: jax.Array, *, lanes: int, refill: bool = True) -> Results:
     """Replace completed lanes by prefix rank, keeping game IDs and both RNG streams intact.
 
     With refill disabled a whole wave waits for the slowest game. Both modes
@@ -28,15 +28,22 @@ def play_queue(match: Matchup, seeds: jax.Array, *, lanes: int, refill: bool = T
     n = seeds.shape[0]
     if not 1 <= lanes <= n:
         raise ValueError("lanes must be between one and the number of games")
-    previews, _ = initial(match, seeds)
-    batch = jax.tree.map(lambda a: a[:lanes], previews)
+    if isinstance(match, MatchupPool) and match.ids.shape != (n,):
+        raise ValueError("expected one matchup ID per seed")
+
+    def select(game_ids):
+        if isinstance(match, MatchupPool):
+            return MatchupPool(match.tables, match.ids[jnp.minimum(game_ids, n - 1)])
+        return match
+
     ids = jnp.arange(lanes, dtype=jnp.int32)
+    batch, _ = initial(select(ids), seeds[:lanes])
     # n is a sentinel. Drop inactive writes instead of updating game zero.
     records = jnp.zeros((n, 3), dtype=jnp.int32)
 
     def advance(args):
         state, game_ids, cursor, out, rounds = args
-        state, _ = random_step(match, state)
+        state, _ = random_step(select(game_ids), state)
         done = state.phase == Phase.TERMINAL
         finished = done & (game_ids < n)
         rows = jnp.stack((state.winner, state.steps, state.invalid.astype(jnp.int32)), axis=1)
@@ -47,11 +54,18 @@ def play_queue(match: Matchup, seeds: jax.Array, *, lanes: int, refill: bool = T
         next_ids = cursor + ranks - 1
         replace = free & (next_ids < n)
 
-        def reset(current, pool):
-            mask = replace.reshape((lanes,) + (1,) * (current.ndim - 1))
-            return jnp.where(mask, pool[jnp.minimum(next_ids, n - 1)], current)
+        def reset(current):
+            # Build at most one lane batch, even for a million-game seed range.
+            safe = jnp.minimum(next_ids, n - 1)
+            fresh, _ = initial(select(safe), seeds[safe])
 
-        state = jax.tree.map(reset, state, previews)
+            def merge(old, new):
+                mask = replace.reshape((lanes,) + (1,) * (old.ndim - 1))
+                return jnp.where(mask, new, old)
+
+            return jax.tree.map(merge, current, fresh)
+
+        state = jax.lax.cond(replace.any(), reset, lambda current: current, state)
         game_ids = jnp.where(replace, next_ids, game_ids)
         return state, game_ids, jnp.minimum(n, cursor + ranks[-1]), out, rounds + 1
 

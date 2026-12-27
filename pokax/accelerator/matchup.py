@@ -27,6 +27,25 @@ class Matchup(NamedTuple):
     effectiveness: np.ndarray  # quarter units, 0 = immune
 
 
+class MatchupPool(NamedTuple):
+    """One leading table axis for unique matchups, one integer per game."""
+
+    tables: Matchup
+    ids: np.ndarray
+
+
+def compile_pool(pairs: list[tuple[tuple[Member, ...], tuple[Member, ...]]], ids: np.ndarray) -> MatchupPool:
+    """Validate the schedule on the host before device gathers can clamp bad indices."""
+    ids = np.asarray(ids)
+    if not pairs or ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu":
+        raise ValueError("expected matchups and a nonempty vector of integer matchup IDs")
+    if ids.min() < 0 or ids.max() >= len(pairs):
+        raise ValueError("matchup ID out of range")
+    matches = [compile_matchup(*pair) for pair in pairs]
+    tables = Matchup(*(np.stack(values) for values in zip(*matches, strict=True)))
+    return MatchupPool(tables, ids.astype(np.int32))
+
+
 # In this subset there are no weather, terrain, items, status or stat changes.
 # No incoming ability may react to damage, new targets, or switches.
 _ABILITIES = set("""

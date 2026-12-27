@@ -15,21 +15,26 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pokax  # noqa: E402
 from pokax.accelerator import battle  # noqa: E402
-from pokax.accelerator.fixtures import LEFT, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
-from pokax.accelerator.matchup import compile_matchup, reference_team  # noqa: E402
+from pokax.accelerator.fixtures import LEFT, MIXED_PAIRS, PIVOT_LEFT, PIVOT_RIGHT, RIGHT  # noqa: E402
+from pokax.accelerator.matchup import compile_matchup, compile_pool, reference_team  # noqa: E402
 from pokax.accelerator.queue import play_queue  # noqa: E402
 from pokax.common.constants import Phase  # noqa: E402
 
 
-def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT) -> int:
+def mixed_schedule(first: int, count: int):
+    return compile_pool(MIXED_PAIRS, (np.arange(count) + first % len(MIXED_PAIRS)) % len(MIXED_PAIRS))
+
+
+def verify(count: int, first: int = 0, *, left=LEFT, right=RIGHT, mixed=False) -> int:
     """Replay device actions in Rust, comparing all lanes on every decision."""
-    match = compile_matchup(left, right)
+    match = mixed_schedule(first, count) if mixed else compile_matchup(left, right)
     seeds = battle.prepare_seeds(first, count)
     state, actions = battle.initial(match, seeds)
-    teams = reference_team(left), reference_team(right)
+    pairs = MIXED_PAIRS if mixed else [(left, right)]
+    teams = [(reference_team(a), reference_team(b)) for a, b in pairs]
     refs = [pokax.make("champions_singles_regmd") for _ in range(count)]
     for i, env in enumerate(refs):
-        env.reset(*teams, seed=first + i)
+        env.reset(*teams[(first + i) % len(teams)], seed=first + i)
     steps = 0
     # Preview, up to two pivot requests per turn, and KO replacements.
     for _ in range(605):
@@ -88,7 +93,10 @@ def main() -> None:
     args.add_argument("--games", type=int, default=8192)
     args.add_argument("--lanes", type=int, help="queue width (default: up to 1024)")
     args.add_argument("--repeats", type=int, default=5)
-    args.add_argument("--pivots", action="store_true", help="Include U-turn, Volt Switch and Flip Turn")
+    args.add_argument("--queue-only", action="store_true", help="Skip the full-size resident batch for large runs")
+    mode = args.add_mutually_exclusive_group()
+    mode.add_argument("--pivots", action="store_true", help="Include U-turn, Volt Switch and Flip Turn")
+    mode.add_argument("--mixed", action="store_true", help="Interleave direct and pivot pairs in both orientations")
     args.add_argument("--require-tpu", action="store_true")
     opt = args.parse_args()
     if opt.lanes is None:
@@ -99,17 +107,20 @@ def main() -> None:
         args.error("TPU requested but JAX selected " + jax.default_backend())
 
     left, right = (PIVOT_LEFT, PIVOT_RIGHT) if opt.pivots else (LEFT, RIGHT)
-    checked = verify(opt.verify, left=left, right=right)
-    host = compile_matchup(left, right), battle.prepare_seeds(0, opt.games)
+    checked = verify(opt.verify, left=left, right=right, mixed=opt.mixed)
+    tables = mixed_schedule(0, opt.games) if opt.mixed else compile_matchup(left, right)
+    host = tables, battle.prepare_seeds(0, opt.games)
     match, seeds = jax.block_until_ready(jax.device_put(host))
     methods = {
         "resident": lambda: battle.play(match, seeds),
         "waves": lambda: play_queue(match, seeds, lanes=opt.lanes, refill=False),
         "refill": lambda: play_queue(match, seeds, lanes=opt.lanes),
     }
+    if opt.queue_only:
+        del methods["resident"]
     warm = {name: jax.device_get(run()) for name, run in methods.items()}
-    ref = warm["resident"]
-    if ref.invalid.any() or not (ref.phase == Phase.TERMINAL).all():
+    ref = warm["waves" if opt.queue_only else "resident"]
+    if ref.invalid.any() or (ref.steps < 2).any() or (not opt.queue_only and not (ref.phase == Phase.TERMINAL).all()):
         raise ValueError("unsupported or incomplete games")
     for output in (warm["waves"], warm["refill"]):
         for field in ("winner", "steps", "invalid"):
@@ -132,9 +143,10 @@ def main() -> None:
 
     decisions = int(ref.steps.sum())
     report = {
-        "scope": "restricted fixed pair, synchronized resident calls include dispatch",
+        "scope": "restricted matchups, synchronized resident calls include dispatch",
         "device": jax.devices()[0].device_kind,
-        "pivots": opt.pivots,
+        "pivots": opt.pivots or opt.mixed,
+        "matchups": len(MIXED_PAIRS) if opt.mixed else 1,
         "games": opt.games,
         "lanes": opt.lanes,
         "verified": opt.verify,
@@ -160,11 +172,24 @@ def main() -> None:
             "active_fraction_after_preview": (decisions - opt.games) / (rounds * width),
         }
     report["refill_minus_waves_ms"] = report["refill"]["median_ms"] - report["waves"]["median_ms"]
+    primary = "refill" if opt.queue_only else "resident"
+    width = opt.lanes if opt.queue_only else opt.games
     report.update(
-        games_s=report["resident"]["games_s"],
-        decisions_s=report["resident"]["decisions_s"],
-        lane_utilization=float(ref.steps.mean() / ref.steps.max()),
+        primary=primary,
+        games_s=report[primary]["games_s"],
+        decisions_s=report[primary]["decisions_s"],
+        lane_utilization=decisions / (opt.games + report[primary]["rounds_after_preview"] * width),
     )
+    if opt.queue_only:
+        executable = play_queue.lower(match, seeds, lanes=opt.lanes).compile()
+        try:
+            memory = executable.memory_analysis()
+        except NotImplementedError:
+            memory = None
+        if memory is not None:
+            report["refill"]["compiler_temp_bytes"] = memory.temp_size_in_bytes
+            report["refill"]["compiler_input_bytes"] = memory.argument_size_in_bytes
+            report["refill"]["compiler_output_bytes"] = memory.output_size_in_bytes
     print(json.dumps(report, indent=2))
 
 

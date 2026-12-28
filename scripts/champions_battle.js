@@ -9,6 +9,18 @@
 
   const h = preact.h;
   const Fragment = preact.Fragment;
+  const I18N = window.PokaxI18n || {
+    t: (k) => k,
+    speciesName: (m) => (m && (m.name || m.speciesForme)) || '',
+    moveName: (m) => (m && m.name) || String(m || ''),
+    abilityName: (a) => a || '',
+    itemName: (i) => i || '',
+    typeName: (t) => t || '',
+    statusName: (s) => (s || '').toUpperCase(),
+    statShort: (s) => s || '',
+    effectName: (e) => e || '',
+    moveShortDesc: (m) => (m && m.shortDesc) || '',
+  };
 
   // ---------- Crisp SVG Type Icons (18 Types + Stellar) ----------
   const TYPE_SVGS = {
@@ -175,14 +187,14 @@
 
   function formatBoostChips(pokemon) {
     if (!pokemon || !pokemon.boosts) return [];
-    const labels = {atk: 'Atk', def: 'Def', spa: 'SpA', spd: 'SpD', spe: 'Spe', accuracy: 'Acc', evasion: 'Eva'};
+    const stats = ['atk', 'def', 'spa', 'spd', 'spe', 'accuracy', 'evasion'];
     const out = [];
-    for (const stat of Object.keys(labels)) {
+    for (const stat of stats) {
       const val = pokemon.boosts[stat];
       if (!val) continue;
       out.push({
         key: stat,
-        text: labels[stat] + ' ' + (val > 0 ? '+' + val : String(val)),
+        text: I18N.statShort(stat) + ' ' + (val > 0 ? '+' + val : String(val)),
         cls: val > 0 ? 'pc-boost-up' : 'pc-boost-down',
       });
     }
@@ -193,16 +205,16 @@
     if (!battle || !battle.weather) return null;
     const w = battle.weather;
     const map = {
-      sunnyday: ['Harsh Sunlight', 'pc-chip-sun', 'weather-sun'],
-      desolateland: ['Extremely Harsh Sunlight', 'pc-chip-sun', 'weather-sun'],
-      raindance: ['Rain', 'pc-chip-rain', 'weather-rain'],
-      primordialsea: ['Heavy Rain', 'pc-chip-rain', 'weather-rain'],
-      sandstorm: ['Sandstorm', 'pc-chip-sand', 'weather-sand'],
-      snowscape: ['Snow', 'pc-chip-snow', 'weather-snow'],
-      hail: ['Hail', 'pc-chip-snow', 'weather-snow'],
-      deltastream: ['Strong Winds', 'pc-chip-rain', 'weather-rain'],
+      sunnyday: [I18N.t('weatherSun'), 'pc-chip-sun', 'weather-sun'],
+      desolateland: [I18N.t('weatherDesolate'), 'pc-chip-sun', 'weather-sun'],
+      raindance: [I18N.t('weatherRain'), 'pc-chip-rain', 'weather-rain'],
+      primordialsea: [I18N.t('weatherPrimordial'), 'pc-chip-rain', 'weather-rain'],
+      sandstorm: [I18N.t('weatherSand'), 'pc-chip-sand', 'weather-sand'],
+      snowscape: [I18N.t('weatherSnow'), 'pc-chip-snow', 'weather-snow'],
+      hail: [I18N.t('weatherHail'), 'pc-chip-snow', 'weather-snow'],
+      deltastream: [I18N.t('weatherWinds'), 'pc-chip-rain', 'weather-rain'],
     };
-    const info = map[w] || [w, '', ''];
+    const info = map[w] || [I18N.effectName(w), '', ''];
     let turns = '';
     if (battle.weatherMinTimeLeft && battle.weatherTimeLeft) {
       turns = ' (' + battle.weatherMinTimeLeft + (battle.weatherTimeLeft !== battle.weatherMinTimeLeft ? '–' + battle.weatherTimeLeft : '') + 't)';
@@ -234,7 +246,7 @@
       else if (id === 'trickroom') tintCls = 'pw-trickroom';
       out.push({
         id,
-        label: name + turns,
+        label: I18N.effectName(name) + turns,
         chipCls: isTerrain ? 'pc-chip-terrain' : 'pc-chip-room',
         tintCls,
       });
@@ -248,7 +260,7 @@
     for (const key of Object.keys(side.sideConditions)) {
       const entry = side.sideConditions[key];
       if (!entry) continue;
-      const name = entry[0] || key;
+      const name = I18N.effectName(entry[0] || key);
       const layers = entry[1] || 1;
       const minT = entry[2] || 0;
       const maxT = entry[3] || 0;
@@ -278,27 +290,27 @@
 
   function computeEffectivenessMeta(battle, move, moveType, valueTracker, activeIndex) {
     if (!move || move.category === 'Status') {
-      return {icon: '◆', label: 'Status', cls: 'pc-eff-1x'};
+      return {icon: '◆', label: I18N.t('effStatus'), cls: 'pc-eff-1x'};
     }
     const tooltips = battle && battle.scene && battle.scene.tooltips;
     const pokemon = battle && battle.nearSide && battle.nearSide.active && battle.nearSide.active[activeIndex];
     const foes = (battle && battle.farSide && battle.farSide.active || []).filter(p => p && !p.fainted);
     if (!tooltips || !pokemon || foes.length !== 1) {
-      return {icon: '○', label: moveType || 'Move', cls: 'pc-eff-1x'};
+      return {icon: '○', label: I18N.typeName(moveType) || I18N.t('effMove'), cls: 'pc-eff-1x'};
     }
     try {
       const eff = tooltips.getMoveEffectiveness(pokemon, move, moveType, move.category, foes[0]);
       if (eff === null || eff === undefined) {
-        return {icon: '○', label: 'Effective', cls: 'pc-eff-1x'};
+        return {icon: '○', label: I18N.t('effNormal'), cls: 'pc-eff-1x'};
       }
-      if (eff === 0) return {icon: '✕', label: 'Has no effect', cls: 'pc-eff-zero'};
-      if (eff < 0.5) return {icon: '▼', label: 'Barely effective', cls: 'pc-eff-half'};
-      if (eff < 1) return {icon: '△', label: 'Not very effective', cls: 'pc-eff-half'};
-      if (eff > 2) return {icon: '★', label: 'Extremely effective', cls: 'pc-eff-4x'};
-      if (eff > 1) return {icon: '◎', label: 'Super effective', cls: 'pc-eff-2x'};
-      return {icon: '○', label: 'Effective', cls: 'pc-eff-1x'};
+      if (eff === 0) return {icon: '✕', label: I18N.t('effZero'), cls: 'pc-eff-zero'};
+      if (eff < 0.5) return {icon: '▼', label: I18N.t('effBarely'), cls: 'pc-eff-half'};
+      if (eff < 1) return {icon: '△', label: I18N.t('effNotVery'), cls: 'pc-eff-half'};
+      if (eff > 2) return {icon: '★', label: I18N.t('eff4x'), cls: 'pc-eff-4x'};
+      if (eff > 1) return {icon: '◎', label: I18N.t('eff2x'), cls: 'pc-eff-2x'};
+      return {icon: '○', label: I18N.t('effNormal'), cls: 'pc-eff-1x'};
     } catch (_e) {
-      return {icon: '○', label: moveType || 'Move', cls: 'pc-eff-1x'};
+      return {icon: '○', label: I18N.typeName(moveType) || I18N.t('effMove'), cls: 'pc-eff-1x'};
     }
   }
 
@@ -525,11 +537,11 @@
         if (i < aliveList.length) {
           const m = aliveList[i];
           const cls = m.status ? 'pc-ball pc-ball-status' : 'pc-ball pc-ball-alive';
-          balls.push(h('span', {key: 'b' + i, class: cls, title: m.name || 'Active'}));
+          balls.push(h('span', {key: 'b' + i, class: cls, title: I18N.speciesName(m) || I18N.t('active')}));
         } else if (i < aliveList.length + faintedList.length) {
-          balls.push(h('span', {key: 'b' + i, class: 'pc-ball pc-ball-fainted', title: 'Fainted'}));
+          balls.push(h('span', {key: 'b' + i, class: 'pc-ball pc-ball-fainted', title: I18N.t('fainted')}));
         } else {
-          balls.push(h('span', {key: 'b' + i, class: 'pc-ball pc-ball-alive', title: 'Unrevealed'}));
+          balls.push(h('span', {key: 'b' + i, class: 'pc-ball pc-ball-alive', title: I18N.t('unrevealed')}));
         }
       } else {
         balls.push(h('span', {key: 'b' + i, class: 'pc-ball pc-ball-empty'}));
@@ -583,7 +595,7 @@
           h(
             'div',
             {class: 'pc-mon-name-row'},
-            h('span', {class: 'pc-mon-name'}, pokemon.name || pokemon.speciesForme),
+            h('span', {class: 'pc-mon-name'}, I18N.speciesName(pokemon)),
             h(
               'span',
               {class: 'pc-mon-badges'},
@@ -603,9 +615,9 @@
         h(
           'div',
           {class: 'pc-mon-subchips'},
-          pokemon.status && h('span', {class: 'pc-status-pill pc-status-' + pokemon.status}, pokemon.status.toUpperCase()),
+          pokemon.status && h('span', {class: 'pc-status-pill pc-status-' + pokemon.status}, I18N.statusName(pokemon.status)),
           isMega && h('span', {class: 'pc-boost-chip pc-mega-chip'}, 'MEGA'),
-          pokemon.terastallized && h('span', {class: 'pc-boost-chip pc-mega-chip'}, 'TERA ' + pokemon.terastallized),
+          pokemon.terastallized && h('span', {class: 'pc-boost-chip pc-mega-chip'}, 'TERA ' + I18N.typeName(pokemon.terastallized)),
           boosts.map(b => h('span', {key: b.key, class: 'pc-boost-chip ' + b.cls}, b.text))
         )
     );
@@ -649,7 +661,7 @@
       room.send('/choose team ' + state.previewOrder.join(sep));
     };
 
-    const formatTitle = (battle.tier || 'Champions Battle') + ' · ' + (battle.gameType === 'doubles' ? 'Double Battle' : 'Single Battle');
+    const formatTitle = (battle.tier || 'Champions Battle') + ' · ' + (battle.gameType === 'doubles' ? I18N.t('doubleBattle') : I18N.t('singleBattle'));
 
     return h(
       'div',
@@ -660,7 +672,7 @@
         h('div', {class: 'pc-preview-title'}, formatTitle),
         h(
           'div',
-          {class: 'pc-preview-timer pc-interactive', 'data-href': 'battletimer', title: 'Battle Timer'},
+          {class: 'pc-preview-timer pc-interactive', 'data-href': 'battletimer', title: I18N.t('battleTimer')},
           ClockSvg(15),
           ' ',
           formatClock(timerSec)
@@ -673,13 +685,13 @@
         h(
           'div',
           {class: 'pc-preview-col'},
-          h('div', {class: 'pc-preview-nameplate'}, (battle.nearSide && battle.nearSide.name) || 'Player'),
+          h('div', {class: 'pc-preview-nameplate'}, (battle.nearSide && battle.nearSide.name) || I18N.t('playerDefault')),
           myMons.map((mon, idx) => {
             const slot = idx + 1;
             const pickIdx = activeOrder.indexOf(slot);
             const isPicked = pickIdx >= 0;
             const isLatest = slot === latestSlot;
-            const itemName = mon.item ? Dex.items.get(mon.item).name || mon.item : '';
+            const itemName = mon.item ? I18N.itemName(mon.item) : '';
             const genderEl = mon.gender === 'M'
               ? h('span', {class: 'pc-gender pc-gender-m'}, '♂')
               : mon.gender === 'F'
@@ -705,7 +717,7 @@
                 h(
                   'div',
                   {class: 'pc-preview-mon-meta'},
-                  h('span', {class: 'pc-preview-mon-name'}, mon.name || mon.speciesForme),
+                  h('span', {class: 'pc-preview-mon-name'}, I18N.speciesName(mon)),
                   itemName && h('span', {class: 'pc-preview-mon-item'}, '@ ' + itemName)
                 )
               ),
@@ -722,10 +734,10 @@
             ? h(
                 'div',
                 {class: 'pc-preview-done-bar'},
-                h('div', {class: 'pc-preview-counter'}, PokeballIconSvg(18), ' Waiting...'),
+                h('div', {class: 'pc-preview-counter'}, PokeballIconSvg(18), ' ' + I18N.t('waiting')),
                 !choices.noCancel && !battle.hardcoreMode
-                  ? h('button', {type: 'button', class: 'pc-preview-done-btn', 'data-cmd': '/cancel'}, 'Cancel')
-                  : h('button', {type: 'button', class: 'pc-preview-done-btn', disabled: true}, 'Locked')
+                  ? h('button', {type: 'button', class: 'pc-preview-done-btn', 'data-cmd': '/cancel'}, I18N.t('cancel'))
+                  : h('button', {type: 'button', class: 'pc-preview-done-btn', disabled: true}, I18N.t('locked'))
               )
             : h(
                 'div',
@@ -739,7 +751,7 @@
                     disabled: order.length < chosenSize,
                     onClick: submitTeam,
                   },
-                  order.length === chosenSize ? 'Done · 出战' : 'Pick ' + (chosenSize - order.length) + ' more'
+                  order.length === chosenSize ? I18N.t('doneReady') : I18N.t('pickMore', {n: chosenSize - order.length})
                 )
               )
         ),
@@ -747,7 +759,7 @@
         h(
           'div',
           {class: 'pc-preview-col pc-preview-col-opp'},
-          h('div', {class: 'pc-preview-nameplate'}, (battle.farSide && battle.farSide.name) || 'Opponent'),
+          h('div', {class: 'pc-preview-nameplate'}, (battle.farSide && battle.farSide.name) || I18N.t('opponentDefault')),
           oppMons.map((mon, idx) => {
             const types = getPokemonTypes(mon);
             const genderEl = mon.gender === 'M'
@@ -766,7 +778,7 @@
                 'div',
                 {class: 'pc-preview-opp-left'},
                 renderPortrait(mon, 'pc-preview-sprite'),
-                h('span', {class: 'pc-preview-opp-name'}, mon.name || mon.speciesForme)
+                h('span', {class: 'pc-preview-opp-name'}, I18N.speciesName(mon))
               ),
               h(
                 'div',
@@ -778,7 +790,7 @@
                   types.map(t =>
                     h(
                       'span',
-                      {key: t, class: 'pc-type-square pc-type-' + t.toLowerCase(), title: t},
+                      {key: t, class: 'pc-type-square pc-type-' + t.toLowerCase(), title: I18N.typeName(t)},
                       TypeIconSvg(t)
                     )
                   )
@@ -830,7 +842,7 @@
             onClick: () => toggle('mega'),
           },
           MegaIconSvg(),
-          choices.current.mega ? 'MEGA EVOLUTION ARMED' : 'Mega Evolution [M]'
+          choices.current.mega ? I18N.t('megaArmed') : I18N.t('megaPrompt')
         )
       );
     }
@@ -845,7 +857,7 @@
             onClick: () => toggle('megax'),
           },
           MegaIconSvg(),
-          choices.current.megax ? 'MEGA X ARMED' : 'Mega Evo X'
+          choices.current.megax ? I18N.t('megaXArmed') : I18N.t('megaXPrompt')
         )
       );
     }
@@ -860,7 +872,7 @@
             onClick: () => toggle('megay'),
           },
           MegaIconSvg(),
-          choices.current.megay ? 'MEGA Y ARMED' : 'Mega Evo Y'
+          choices.current.megay ? I18N.t('megaYArmed') : I18N.t('megaYPrompt')
         )
       );
     }
@@ -875,7 +887,9 @@
             onClick: () => toggle('tera'),
           },
           TypeIconSvg(canTera),
-          choices.current.tera ? 'TERA ' + canTera.toUpperCase() + ' ARMED' : 'Tera ' + canTera + ' [M]'
+          choices.current.tera
+            ? I18N.t('teraArmed', {type: I18N.typeName(canTera)})
+            : I18N.t('teraPrompt', {type: I18N.typeName(canTera)})
         )
       );
     }
@@ -889,7 +903,7 @@
             class: 'pc-omni-btn' + (choices.current.max ? ' pc-armed' : ''),
             onClick: () => toggle('max'),
           },
-          choices.current.max ? 'DYNAMAX ARMED' : moveRequest.gigantamax ? 'Gigantamax' : 'Dynamax'
+          choices.current.max ? I18N.t('dynamaxArmed') : moveRequest.gigantamax ? I18N.t('gigantamax') : I18N.t('dynamax')
         )
       );
     }
@@ -903,7 +917,7 @@
             class: 'pc-omni-btn' + (choices.current.z ? ' pc-armed' : ''),
             onClick: () => toggle('z'),
           },
-          choices.current.z ? 'Z-POWER ARMED' : 'Z-Power'
+          choices.current.z ? I18N.t('zPowerArmed') : I18N.t('zPower')
         )
       );
     }
@@ -917,7 +931,7 @@
             class: 'pc-omni-btn' + (choices.current.ultra ? ' pc-armed' : ''),
             onClick: () => toggle('ultra'),
           },
-          choices.current.ultra ? 'ULTRA BURST ARMED' : 'Ultra Burst'
+          choices.current.ultra ? I18N.t('ultraBurstArmed') : I18N.t('ultraBurst')
         )
       );
     }
@@ -1010,7 +1024,7 @@
           {class: 'pc-warn-banner'},
           panel.renderUIText('mightBeLocked'),
           ' ',
-          h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/choose testfight'}, 'Try Fight')
+          h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/choose testfight'}, I18N.t('tryFight'))
         ),
       renderOmniRingRow(panel, room, moveRequest, choices),
       h(
@@ -1021,13 +1035,14 @@
           const eff = computeEffectivenessMeta(battle, it.moveObj, it.type, valueTracker, activeIndex);
           const cat = (it.moveObj && it.moveObj.category) || 'Status';
           const catCls = cat === 'Physical' ? 'pc-cat-physical' : cat === 'Special' ? 'pc-cat-special' : 'pc-cat-status';
-          const catShort = cat === 'Physical' ? 'PHY' : cat === 'Special' ? 'SPC' : 'STA';
-          const bp = it.moveObj && it.moveObj.basePower ? 'BP ' + it.moveObj.basePower : '';
+          const catShort = cat === 'Physical' ? I18N.t('catPhy') : cat === 'Special' ? I18N.t('catSpc') : I18N.t('catSta');
+          const bp = it.moveObj && it.moveObj.basePower ? I18N.t('bpLabel', {v: it.moveObj.basePower}) : '';
           const acc = it.moveObj && it.moveObj.accuracy === true
-            ? 'Acc —'
+            ? I18N.t('accLabel', {v: '—'})
             : it.moveObj && it.moveObj.accuracy
-              ? 'Acc ' + it.moveObj.accuracy + '%'
+              ? I18N.t('accLabel', {v: it.moveObj.accuracy + '%'})
               : '';
+          const descText = it.moveObj ? I18N.moveShortDesc(it.moveObj) : '';
           return h(
             'button',
             {
@@ -1057,8 +1072,8 @@
                 state.showMoveInfo && bp && h('span', {style: 'margin-left:6px;opacity:0.9'}, bp),
                 state.showMoveInfo && acc && h('span', {style: 'margin-left:4px;opacity:0.85'}, acc)
               ),
-              state.showMoveInfo && it.moveObj && it.moveObj.shortDesc &&
-                h('div', {class: 'pc-move-extra-info'}, it.moveObj.shortDesc)
+              state.showMoveInfo && descText &&
+                h('div', {class: 'pc-move-extra-info'}, descText)
             ),
             h(
               'div',
@@ -1093,7 +1108,15 @@
         if (isReviving) cantSwitch = !mon.fainted || alreadyChosen;
         const pct = getHpPct(mon);
         const hpCls = getHpColorClass(mon);
-        const tag = mon.fainted ? 'FAINTED' : isActive ? 'ACTIVE' : alreadyChosen ? 'SELECTED' : mon.status ? mon.status.toUpperCase() : '';
+        const tag = mon.fainted
+          ? I18N.t('fainted')
+          : isActive
+            ? I18N.t('active')
+            : alreadyChosen
+              ? I18N.t('selected')
+              : mon.status
+                ? I18N.statusName(mon.status)
+                : '';
         return h(
           'button',
           {
@@ -1111,7 +1134,7 @@
             h(
               'div',
               {class: 'pc-switch-top'},
-              h('span', {class: 'pc-switch-name'}, mon.name || mon.speciesForme),
+              h('span', {class: 'pc-switch-name'}, I18N.speciesName(mon)),
               tag && h('span', {class: 'pc-switch-tag'}, tag)
             ),
             h('div', {class: 'pc-switch-hpbar ' + hpCls}, h('span', {style: {width: pct.toFixed(1) + '%'}}))
@@ -1143,8 +1166,8 @@
         h(
           'div',
           {style: 'display:flex;align-items:center;justify-content:space-between;gap:8px'},
-          h('strong', {style: 'font-size:12px;color:#ddff38'}, 'Select target for ' + ((moveObj && moveObj.name) || 'Move')),
-          h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/cancelone'}, '← Back')
+          h('strong', {style: 'font-size:12px;color:#ddff38'}, I18N.t('selectTarget', {move: (moveObj && I18N.moveName(moveObj)) || I18N.t('effMove')})),
+          h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/cancelone'}, I18N.t('back'))
         )
       ),
       battle.farSide.active
@@ -1166,7 +1189,7 @@
               'data-tooltip': 'activepokemon|1|' + i,
             },
             pokemon && renderPortrait(pokemon, 'pc-switch-sprite'),
-            h('div', {class: 'pc-switch-info'}, h('span', {class: 'pc-switch-name'}, pokemon ? 'Foe: ' + pokemon.name : '(Empty)'))
+            h('div', {class: 'pc-switch-info'}, h('span', {class: 'pc-switch-name'}, pokemon ? I18N.t('foePrefix', {name: I18N.speciesName(pokemon)}) : I18N.t('emptySlot')))
           );
         })
         .reverse(),
@@ -1189,7 +1212,7 @@
             'data-tooltip': 'activepokemon|0|' + i,
           },
           pokemon && renderPortrait(pokemon, 'pc-switch-sprite'),
-          h('div', {class: 'pc-switch-info'}, h('span', {class: 'pc-switch-name'}, pokemon ? 'Ally: ' + pokemon.name : '(Empty)'))
+          h('div', {class: 'pc-switch-info'}, h('span', {class: 'pc-switch-name'}, pokemon ? I18N.t('allyPrefix', {name: I18N.speciesName(pokemon)}) : I18N.t('emptySlot')))
         );
       })
     );
@@ -1239,7 +1262,7 @@
           },
         },
         h('span', {class: 'pc-keycap'}, 'X'),
-        h('span', null, 'Battle Info')
+        h('span', null, I18N.t('battleInfo'))
       ),
       h(
         'button',
@@ -1252,12 +1275,12 @@
           },
         },
         h('span', {class: 'pc-keycap'}, 'Y'),
-        h('span', null, 'Move Info')
+        h('span', null, I18N.t('moveInfo'))
       ),
       h(
         'div',
-        {class: 'pc-your-time pc-interactive', 'data-href': 'battletimer', title: 'Click to manage battle timer'},
-        h('span', {class: 'pc-your-time-label'}, battle.kickingInactive ? 'YOUR TIME' : 'TURN TIME'),
+        {class: 'pc-your-time pc-interactive', 'data-href': 'battletimer', title: I18N.t('battleTimer')},
+        h('span', {class: 'pc-your-time-label'}, battle.kickingInactive ? I18N.t('yourTime') : I18N.t('turnTime')),
         h('span', {class: timeValCls}, ClockSvg(13), ' ', formatClock(personalSec))
       )
     );
@@ -1276,11 +1299,11 @@
             'div',
             {style: 'display:flex;flex-wrap:wrap;gap:6px;justify-content:center'},
             battle.paused || battle.atQueueEnd
-              ? h('button', {type: 'button', class: 'pc-action-pill pc-primary', 'data-cmd': '/play'}, '▶ Play')
-              : h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/pause'}, '❚❚ Pause'),
-            !battle.hardcoreMode && h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/ffto -1'}, '⏮ Prev'),
-            !battle.hardcoreMode && h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/ffto +1'}, 'Next ⏭'),
-            h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/switchsides'}, '⇄ Flip')
+              ? h('button', {type: 'button', class: 'pc-action-pill pc-primary', 'data-cmd': '/play'}, I18N.t('play'))
+              : h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/pause'}, I18N.t('pause')),
+            !battle.hardcoreMode && h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/ffto -1'}, I18N.t('prev')),
+            !battle.hardcoreMode && h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/ffto +1'}, I18N.t('next')),
+            h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/switchsides'}, I18N.t('flip'))
           )
         )
       );
@@ -1293,7 +1316,7 @@
         {class: 'pc-right-command-zone'},
         infoStack,
         !battle.hardcoreMode &&
-          h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/ffto end'}, '⏭ Skip Animation')
+          h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/ffto end'}, I18N.t('skipAnim'))
       );
     }
 
@@ -1314,10 +1337,10 @@
         h(
           'div',
           {class: 'pc-waiting-card'},
-          h('div', {class: 'pc-waiting-title'}, h('span', {class: 'pc-spinner-dot'}), 'Waiting for opponent...'),
+          h('div', {class: 'pc-waiting-title'}, h('span', {class: 'pc-spinner-dot'}), I18N.t('waitingOpponent')),
           oldSummary && h('div', {class: 'pc-waiting-choice'}, oldSummary),
           !activeChoices.noCancel && !battle.hardcoreMode &&
-            h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/cancel'}, 'Cancel Choice')
+            h('button', {type: 'button', class: 'pc-action-pill pc-secondary', 'data-cmd': '/cancel'}, I18N.t('cancelChoice'))
         )
       );
     }
@@ -1341,8 +1364,10 @@
     if (request.requestType === 'switch') {
       const activeMon = request.side.pokemon[activeChoices.index()];
       const prompt = activeChoices.isReviving()
-        ? 'Revive a fainted Pokémon'
-        : 'Choose a Pokémon to send in' + (activeMon ? ' for ' + activeMon.name : '');
+        ? I18N.t('revivePrompt')
+        : activeMon
+          ? I18N.t('switchPromptFor', {name: I18N.speciesName(activeMon)})
+          : I18N.t('switchPrompt');
       return h(
         'div',
         {class: 'pc-right-command-zone'},
@@ -1375,7 +1400,7 @@
                 panel.forceUpdate();
               },
             },
-            '⚔ Fight · 招式'
+            I18N.t('fightTab')
           ),
           h(
             'button',
@@ -1387,7 +1412,7 @@
                 panel.forceUpdate();
               },
             },
-            '⇄ Pokémon · 替换'
+            I18N.t('switchTab')
           )
         ),
         state.cmdTab === 'move'
@@ -1395,11 +1420,11 @@
           : h(
               Fragment,
               null,
-              canShift && h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/shift'}, 'Move to Center'),
+              canShift && h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/shift'}, I18N.t('moveToCenter')),
               renderSwitchCards(panel, room, request, activeChoices, false)
             ),
         activeMon && activeChoices.index() > 0 &&
-          h('div', {style: 'font-size:11px;color:#ddff38;font-weight:800'}, 'Acting: ' + activeMon.name)
+          h('div', {style: 'font-size:11px;color:#ddff38;font-weight:800'}, I18N.t('actingMon', {name: I18N.speciesName(activeMon)}))
       );
     }
 
@@ -1422,13 +1447,13 @@
       const volatiles = Object.keys(mon.volatiles || {}).filter(k => !k.startsWith('move:'));
       const serverMon = !isOpp ? findMatchingServerPokemon(room, mon) : null;
       const rawAbility = (serverMon && (serverMon.ability || serverMon.baseAbility)) || mon.ability || mon.baseAbility || '';
-      const abilityName = rawAbility ? (Dex.abilities.get(rawAbility).name || rawAbility) : 'Unknown';
+      const abilityName = rawAbility ? I18N.abilityName(rawAbility) : I18N.t('unknown');
       const rawItem = (serverMon && serverMon.item) || mon.item || '';
       const itemName = rawItem
-        ? (Dex.items.get(rawItem).name || rawItem)
+        ? I18N.itemName(rawItem)
         : mon.prevItem
-          ? 'Used ' + (Dex.items.get(mon.prevItem).name || mon.prevItem)
-          : 'Unknown';
+          ? I18N.t('usedItem', {item: I18N.itemName(mon.prevItem)})
+          : I18N.t('unknown');
       return h(
         'div',
         {key: (isOpp ? 'bo-' : 'bm-') + mon.slot, class: 'pc-info-mon-row'},
@@ -1436,10 +1461,10 @@
         h(
           'div',
           {class: 'pc-info-kv'},
-          h('div', null, h('strong', null, mon.name || mon.speciesForme), ' · ', types.join(' / '), mon.status ? ' [' + mon.status.toUpperCase() + ']' : ''),
-          h('div', null, 'Ability: ', abilityName, ' · Item: ', itemName),
-          boosts.length > 0 && h('div', null, 'Boosts: ', boosts.map(b => b.text).join(', ')),
-          volatiles.length > 0 && h('div', null, 'Effects: ', volatiles.join(', '))
+          h('div', null, h('strong', null, I18N.speciesName(mon)), ' · ', types.map(tp => I18N.typeName(tp)).join(' / '), mon.status ? ' [' + I18N.statusName(mon.status) + ']' : ''),
+          h('div', null, I18N.t('abilityLabel'), abilityName, ' · ', I18N.t('itemLabel'), itemName),
+          boosts.length > 0 && h('div', null, I18N.t('boostsLabel'), boosts.map(b => b.text).join(', ')),
+          volatiles.length > 0 && h('div', null, I18N.t('effectsLabel'), volatiles.map(v => I18N.effectName(v)).join(', '))
         )
       );
     };
@@ -1461,7 +1486,7 @@
         h(
           'div',
           {class: 'pc-info-modal-head'},
-          h('span', {class: 'pc-info-modal-title'}, 'Battle Info · 对战局势 (Turn ' + Math.max(0, battle.turn) + ')'),
+          h('span', {class: 'pc-info-modal-title'}, I18N.t('battleInfoTitle') + ' (' + I18N.t('turnNum', {n: Math.max(0, battle.turn)}) + ')'),
           h(
             'div',
             {style: 'display:flex;gap:8px'},
@@ -1477,7 +1502,7 @@
                   setTimeout(() => panel.pcSyncScale(), 260);
                 },
               },
-              'View Log'
+              I18N.t('viewLog')
             ),
             h(
               'button',
@@ -1489,7 +1514,7 @@
                   panel.forceUpdate();
                 },
               },
-              'Close [X]'
+              TL(['[Close]']) + ' [X]'
             )
           )
         ),
@@ -1499,31 +1524,31 @@
           h(
             'div',
             {class: 'pc-info-section pc-info-section-full'},
-            h('h4', null, 'Field & Arena Conditions'),
+            h('h4', null, I18N.t('fieldLabel').replace(/[:：]\s*$/, '')),
             h(
               'div',
               {class: 'pc-field-chips', style: 'justify-content:flex-start'},
-              weather ? h('span', {class: 'pc-field-chip ' + weather.chipCls}, weather.label) : h('span', {class: 'pc-field-chip'}, 'Weather: Clear'),
+              weather ? h('span', {class: 'pc-field-chip ' + weather.chipCls}, weather.label) : h('span', {class: 'pc-field-chip'}, I18N.t('weatherLabel') + I18N.t('weatherClear')),
               pws.map(p => h('span', {key: p.id, class: 'pc-field-chip ' + p.chipCls}, p.label))
             )
           ),
           h(
             'div',
             {class: 'pc-info-section'},
-            h('h4', null, (battle.nearSide && battle.nearSide.name) || 'Your Side'),
+            h('h4', null, (battle.nearSide && battle.nearSide.name) || I18N.t('yourSide')),
             (battle.nearSide && battle.nearSide.active || []).map(m => renderMonRow(m, false)),
             nearConds.length
               ? h('div', {class: 'pc-side-conds'}, nearConds.map(c => h('span', {key: c.key, class: 'pc-side-cond-tag'}, c.label)))
-              : h('div', {class: 'pc-info-kv', style: 'opacity:0.7'}, 'No active hazards or screens')
+              : h('div', {class: 'pc-info-kv', style: 'opacity:0.7'}, I18N.t('noHazards'))
           ),
           h(
             'div',
             {class: 'pc-info-section'},
-            h('h4', null, (battle.farSide && battle.farSide.name) || 'Opponent Side'),
+            h('h4', null, (battle.farSide && battle.farSide.name) || I18N.t('oppSide')),
             (battle.farSide && battle.farSide.active || []).map(m => renderMonRow(m, true)),
             farConds.length
               ? h('div', {class: 'pc-side-conds'}, farConds.map(c => h('span', {key: c.key, class: 'pc-side-cond-tag'}, c.label)))
-              : h('div', {class: 'pc-info-kv', style: 'opacity:0.7'}, 'No active hazards or screens')
+              : h('div', {class: 'pc-info-kv', style: 'opacity:0.7'}, I18N.t('noHazards'))
           )
         )
       )
@@ -1537,25 +1562,25 @@
     if (state.hideEndBanner) return null;
 
     const winner = extractWinnerName(battle);
-    let headline = 'BATTLE ENDED';
+    let headline = I18N.t('battleEnded');
     let headlineCls = 'pc-neutral';
     let sub = '';
 
     if (winner === '__TIE__') {
-      headline = 'DRAW';
-      sub = 'The match ended in a tie.';
+      headline = I18N.t('draw');
+      sub = I18N.t('drawSub');
     } else if (winner) {
-      sub = winner + ' won the match!';
+      sub = I18N.t('wonSub', {winner});
       if (room.side && battle.mySide) {
         if (toID(winner) === toID(battle.mySide.name)) {
-          headline = 'VICTORY';
+          headline = I18N.t('victory');
           headlineCls = 'pc-win';
         } else {
-          headline = 'DEFEAT';
+          headline = I18N.t('defeat');
           headlineCls = 'pc-lose';
         }
       } else {
-        headline = 'MATCH COMPLETE';
+        headline = I18N.t('matchComplete');
       }
     }
 
@@ -1584,10 +1609,10 @@
                 class: 'pc-action-pill pc-primary',
                 'data-cmd': '/closeand /challenge ' + battle.farSide.id + ',' + battle.tier,
               },
-              '⚔ Rematch · 再战一局'
+              I18N.t('rematch')
             ),
           room.side &&
-            h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/close'}, 'Main Menu · 返回大厅'),
+            h('button', {type: 'button', class: 'pc-action-pill', 'data-cmd': '/close'}, I18N.t('mainMenu')),
           h(
             'button',
             {
@@ -1599,7 +1624,7 @@
                 panel.forceUpdate();
               },
             },
-            '↺ Replay'
+            I18N.t('replayBtn')
           ),
           h(
             'button',
@@ -1613,7 +1638,7 @@
                 setTimeout(() => panel.pcSyncScale(), 260);
               },
             },
-            '☰ View Log'
+            I18N.t('viewLog')
           )
         ),
         h(
@@ -1626,19 +1651,19 @@
               href: '//' + Config.routes.replays + '/download',
               class: 'pc-action-pill pc-secondary',
             },
-            '⬇ Replay .html'
+            I18N.t('downloadHtml')
           ),
           isLocalBattle &&
             h(
               'a',
               {href: '/export-pkai/' + rid + '.pkai.gz', download: room.id + '.pkai.gz', class: 'pc-action-pill pc-secondary'},
-              '⬇ Export .pkai.gz'
+              I18N.t('exportPkaiGz')
             ),
           isLocalBattle &&
             h(
               'a',
               {href: '/export-pkai/' + rid + '.pkai', download: room.id + '.pkai', class: 'pc-action-pill pc-secondary'},
-              '⬇ Export .pkai'
+              I18N.t('exportPkai')
             )
         )
       )
@@ -1732,7 +1757,7 @@
                     {
                       type: 'button',
                       class: 'pc-icon-btn pc-danger',
-                      title: room.isPlaying() ? 'Forfeit / Leave Battle' : 'Close Battle',
+                      title: room.isPlaying() ? I18N.t('forfeitLeave') : I18N.t('closeBattle'),
                       onClick: ev => {
                         if (room.isPlaying()) {
                           PS.join('forfeitbattle', {parentElem: ev.currentTarget, parentRoomid: room.id});
@@ -1749,7 +1774,7 @@
                     {
                       type: 'button',
                       class: 'pc-icon-btn',
-                      title: muted ? 'Unmute Sound' : 'Mute Sound',
+                      title: muted ? I18N.t('unmuteSound') : I18N.t('muteSound'),
                       onClick: () => {
                         if (typeof BattleSound !== 'undefined' && BattleSound.setMute) {
                           BattleSound.setMute(!muted);
@@ -1765,7 +1790,7 @@
                     {
                       type: 'button',
                       class: 'pc-icon-btn' + (state.showLogDrawer ? ' pc-active' : ''),
-                      title: 'Toggle Battle Log & Chat [L]',
+                      title: I18N.t('toggleLog'),
                       onClick: () => {
                         state.showLogDrawer = !state.showLogDrawer;
                         this.forceUpdate();
@@ -1773,7 +1798,7 @@
                       },
                     },
                     h('i', {class: 'fa fa-list-ul', 'aria-hidden': true}),
-                    ' Log'
+                    ' ' + I18N.t('logBtn')
                   ),
                   h('span', {class: 'pc-divider-v'}),
                   h(
@@ -1781,7 +1806,7 @@
                     {
                       type: 'button',
                       class: 'pc-icon-btn',
-                      title: 'Switch to Classic Showdown UI',
+                      title: I18N.t('switchToClassic'),
                       onClick: () => {
                         state.classicMode = true;
                         this.forceUpdate();
@@ -1800,7 +1825,7 @@
                   h(
                     'div',
                     {class: 'pc-turn-badge'},
-                    h('span', null, battle.turn > 0 ? 'TURN ' + battle.turn : 'READY'),
+                    h('span', null, battle.turn > 0 ? I18N.t('turnNum', {n: battle.turn}) : I18N.t('ready')),
                     battle.tier && h('span', {class: 'pc-turn-format'}, battle.tier)
                   ),
                   (weather || pws.length > 0) &&
@@ -1867,7 +1892,7 @@
           h(
             'div',
             {class: 'pc-log-drawer-head'},
-            h('strong', null, 'Battle Log & Chat'),
+            h('strong', null, I18N.t('logDrawerTitle')),
             h(
               'button',
               {
@@ -1916,7 +1941,7 @@
               this.forceUpdate();
             },
           },
-          '★ Switch to Pokémon Champions UI'
+          I18N.t('switchToChampions')
         )
       ),
       base

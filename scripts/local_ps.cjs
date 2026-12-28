@@ -19,7 +19,7 @@ const oldHtml = fs.readFileSync(path.join(web, 'testclient-old.html'), 'utf8')
     Config.server = {id: 'pokax', host: 'localhost', port: ${port}};
     Config.defaultserver = Config.server;
   `)
-  .replace(/<script>\s*window.onload =[\s\S]*?<\/script>/, '<script src="/pokax.js"></script>');
+  .replace(/<script>\s*window.onload =[\s\S]*?<\/script>/, '<script src="/pokax-i18n.js"></script>\n\t<script src="/pokax.js"></script>');
 const newHtml = fs.readFileSync(path.join(web, 'testclient-new.html'), 'utf8')
   .replace('</head>', '\t<link rel="stylesheet" href="/champions-battle.css" />\n</head>')
   .replace('https://play.pokemonshowdown.com/iconbeta.png', '/iconbeta.png')
@@ -40,10 +40,11 @@ const newHtml = fs.readFileSync(path.join(web, 'testclient-new.html'), 'utf8')
   .replace("<script> Net.defaultRoute = 'https://play.pokemonshowdown.com'; </script>", "<script>Net.defaultRoute = '';</script>")
   .replace(
     '<script src="js/client-endload.js?"></script>',
-    '<script src="/pokax-new.js"></script>\n\t<script src="/champions-battle.js"></script>\n\t<script src="js/client-endload.js?"></script>'
+    '<script src="/pokax-i18n.js"></script>\n\t<script src="/pokax-new.js"></script>\n\t<script src="/champions-battle.js"></script>\n\t<script src="js/client-endload.js?"></script>'
   );
 const oldInit = fs.readFileSync(path.join(__dirname, 'local_client.js'));
 const newInit = fs.readFileSync(path.join(__dirname, 'local_client_new.js'));
+const pokaxI18nJs = fs.readFileSync(path.join(__dirname, 'pokax_i18n.js'));
 const championsCss = fs.readFileSync(path.join(__dirname, 'champions_battle.css'));
 const championsJs = fs.readFileSync(path.join(__dirname, 'champions_battle.js'));
 const championsStadiumBg = fs.readFileSync(path.join(__dirname, 'assets/champions_stadium.jpg'));
@@ -174,6 +175,17 @@ Object.assign(global.Config, {
       res.writeHead(200, {'Content-Type': 'application/json'}).end(']null');
       return true;
     }
+    const textLangMatch = /\/data\/text\/([a-z0-9-]+)\.js$/.exec(url);
+    if (textLangMatch) {
+      const langFile = path.join(web, 'data/text', `${textLangMatch[1]}.js`);
+      if (fs.existsSync(langFile)) {
+        res.writeHead(200, {'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600'});
+        fs.createReadStream(langFile).pipe(res);
+      } else {
+        res.writeHead(404, {'Content-Type': 'text/plain; charset=utf-8'}).end('Language pack not found');
+      }
+      return true;
+    }
     const pkaiMatch = /^\/export-pkai\/(battle-[a-zA-Z0-9-]+)\.(pkai(?:\.gz|\.zst)?|pkai\.jsonl(?:\.gz|\.zst)?)$/.exec(url);
     if (pkaiMatch) {
       const [, roomId, ext] = pkaiMatch;
@@ -216,6 +228,7 @@ Object.assign(global.Config, {
     if (
       isAppRoute ||
       url === '/oldclient' ||
+      url === '/pokax-i18n.js' ||
       url === '/pokax.js' ||
       url === '/pokax-new.js' ||
       url === '/champions-battle.css' ||
@@ -232,6 +245,9 @@ Object.assign(global.Config, {
       } else if (url === '/oldclient') {
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         res.end(oldHtml);
+      } else if (url === '/pokax-i18n.js') {
+        res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+        res.end(pokaxI18nJs);
       } else if (url === '/pokax-new.js') {
         res.setHeader('Content-Type', 'application/javascript');
         res.end(newInit);

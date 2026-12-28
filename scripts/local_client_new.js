@@ -60,15 +60,41 @@ let replayFileInput = null;
 const REPLAY_ACCEPT = '.html,.htm,.json,.log,.txt,.pkai,.jsonl,.gz,.zst';
 const REPLAY_DROP_RE = /\.(html?|json|log|txt|pkai(\.jsonl)?(\.(gz|zst))?|jsonl(\.(gz|zst))?|gz|zst)$/i;
 
+const I18N = window.PokaxI18n || {
+  t: (k) => k,
+  speciesName: (m) => (m && (m.species || m.name)) || '',
+  itemName: (x) => x || '',
+  moveName: (x) => x || '',
+};
+
 const refreshMenu = () => PS.mainmenu && PS.mainmenu.update(null);
 PS.user.subscribe(refreshMenu);
 PS.teams.subscribe(refreshMenu);
+
+// Ensure every mounted room (Home, Battle/Champions UI, Teambuilder, Options, etc.) refreshes on language switch.
+if (typeof PS !== 'undefined' && typeof PS.updateTranslatedText === 'function') {
+  const origUpdateTranslatedText = PS.updateTranslatedText.bind(PS);
+  PS.updateTranslatedText = function () {
+    origUpdateTranslatedText();
+    for (const room of Object.values(PS.rooms || {})) {
+      if (room && typeof room.update === 'function') room.update(null);
+    }
+  };
+}
+
+function applyLanguageSelection(legacyId) {
+  PS.prefs.set('serversettings', Object.assign({}, PS.prefs.serversettings, {language: legacyId || undefined}));
+  void Dex.loadTextData().then(() => PS.updateTranslatedText());
+  const resolved = Dex.text.findLanguage(Dex.text.getLanguage());
+  PS.send('/language ' + ((resolved && resolved.legacyId) || 'english'));
+  refreshMenu();
+}
 
 function openImportedReplay(data) {
   let roomNum = 1;
   while (PS.rooms[`battle-imported-${roomNum}`]) roomNum += 1;
   const roomid = `battle-imported-${roomNum}`;
-  const title = data.title || 'Imported replay';
+  const title = data.title || I18N.t('importedReplay');
   PS.join(roomid, {title, connectMode: null});
   const room = PS.rooms[roomid];
   if (room) {
@@ -115,7 +141,7 @@ async function importReplayPayload(body, filename) {
   } catch (err) {
     importError = (err && err.message) || String(err);
     if (PS.room && PS.room.id !== '') {
-      PS.alert(`导入对战日志失败：${importError}`);
+      PS.alert(I18N.t('importFailed', {err: importError}));
     }
   } finally {
     importBusy = false;
@@ -148,6 +174,9 @@ MainMenuPanel.prototype.renderSearchButton = function () {
   const mons = selectedTeam ? Teams.unpack(selectedTeam) : [];
   const canChallenge = Boolean(PS.user.named && !PS.isOffline && selectedTeam);
   const h = preact.h;
+  const autoLangInfo = Dex.text.findLanguage(Dex.text.getBrowserLanguage());
+  const autoLangName = (autoLangInfo && autoLangInfo.name) || 'English';
+  const curLangSetting = (PS.prefs && PS.prefs.serversettings && PS.prefs.serversettings.language) || '';
 
   return h(
     preact.Fragment,
@@ -155,7 +184,25 @@ MainMenuPanel.prototype.renderSearchButton = function () {
     h(
       'div',
       {class: 'menugroup pokax-champions-menu'},
-      h('p', null, h('label', {class: 'label', for: 'pokax-team'}, 'Pokémon Champions · Reg M-D 选择队伍')),
+      h(
+        'p',
+        {style: 'display:flex;align-items:center;justify-content:space-between;gap:8px'},
+        h('label', {class: 'label', for: 'pokax-team', style: 'margin:0'}, I18N.t('teamLabel')),
+        h(
+          'select',
+          {
+            id: 'pokax-lang-select',
+            class: 'textbox',
+            title: I18N.t('languageLabel'),
+            'aria-label': I18N.t('languageLabel'),
+            style: 'width:auto;max-width:140px;padding:2px 6px;font-size:11px',
+            value: curLangSetting,
+            onChange: ev => applyLanguageSelection(ev.currentTarget.value),
+          },
+          h('option', {value: ''}, I18N.t('autoLang', {lang: autoLangName})),
+          Dex.text.languages().map(lang => h('option', {key: lang.code, value: lang.legacyId}, lang.name))
+        )
+      ),
       h(
         'p',
         null,
@@ -174,7 +221,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
           customTeams.length
             ? h(
                 'optgroup',
-                {label: '自定义队伍 (Teambuilder)'},
+                {label: I18N.t('customTeams')},
                 customTeams.map(team =>
                   h('option', {key: team.key, value: team.packedTeam}, team.name || 'Untitled')
                 )
@@ -183,10 +230,10 @@ MainMenuPanel.prototype.renderSearchButton = function () {
           presetTeams.length
             ? h(
                 'optgroup',
-                {label: '预设队伍 (Reg M-D)'},
+                {label: I18N.t('presetTeams')},
                 presetTeams.map(([name, packed]) => h('option', {key: name, value: packed}, name))
               )
-            : h('option', {value: ''}, 'Loading teams...')
+            : h('option', {value: ''}, I18N.t('loadingTeams'))
         )
       ),
       h(
@@ -198,9 +245,9 @@ MainMenuPanel.prototype.renderSearchButton = function () {
             class: 'picon',
             style: Dex.getPokemonIcon(mon),
             title:
-              (mon.species || mon.name || '') +
-              (mon.item ? ' @ ' + mon.item : '') +
-              (mon.moves && mon.moves.length ? '\n' + mon.moves.join(' / ') : ''),
+              I18N.speciesName(mon.species || mon.name || '') +
+              (mon.item ? ' @ ' + I18N.itemName(mon.item) : '') +
+              (mon.moves && mon.moves.length ? '\n' + mon.moves.map(mv => I18N.moveName(mv)).join(' / ') : ''),
           })
         )
       ),
@@ -219,14 +266,14 @@ MainMenuPanel.prototype.renderSearchButton = function () {
               PS.send('/challenge Pokax, gen9championsbssregmd');
             },
           },
-          h('strong', null, '⚔ 挑战 Pokax · Battle')
+          h('strong', null, '⚔ ' + I18N.t('challengePokax'))
         )
       )
     ),
     h(
       'div',
       {class: 'menugroup', id: 'pokax-replay-import'},
-      h('p', null, h('label', {class: 'label'}, '对战日志导入 · 回放')),
+      h('p', null, h('label', {class: 'label'}, I18N.t('importHeading'))),
       h('input', {
         type: 'file',
         id: 'pokax-replay-file',
@@ -257,7 +304,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
             },
           },
           h('i', {class: importBusy ? 'fa fa-spinner fa-spin' : 'fa fa-folder-open', 'aria-hidden': true}),
-          importBusy ? ' 解析中...' : ' 导入日志播放'
+          ' ' + (importBusy ? I18N.t('importBusy') : I18N.t('importBtn'))
         ),
         h(
           'button',
@@ -273,7 +320,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
             },
           },
           h('i', {class: 'fa fa-clipboard', 'aria-hidden': true}),
-          ' 粘贴'
+          ' ' + I18N.t('pasteBtn')
         )
       ),
       importPasteOpen
@@ -284,7 +331,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
               id: 'pokax-paste-input',
               class: 'textbox',
               rows: 5,
-              placeholder: '粘贴 PS 协议日志、HTML/JSON 回放或 PkAI JSONL...',
+              placeholder: I18N.t('pastePlaceholder'),
               style: 'width:100%;box-sizing:border-box;font-family:monospace;font-size:11px;resize:vertical',
               value: importPasteText,
               onInput: ev => {
@@ -305,7 +352,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
                   onClick: () => {
                     const text = (importPasteText || '').trim();
                     if (!text) {
-                      importError = '请先粘贴对战日志内容';
+                      importError = I18N.t('pasteEmptyError');
                       refreshMenu();
                       return;
                     }
@@ -313,7 +360,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
                   },
                 },
                 h('i', {class: 'fa fa-play', 'aria-hidden': true}),
-                ' 解析并播放'
+                ' ' + I18N.t('pastePlay')
               ),
               h(
                 'button',
@@ -327,7 +374,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
                     refreshMenu();
                   },
                 },
-                '取消'
+                I18N.t('cancel')
               )
             )
           )
@@ -346,7 +393,7 @@ MainMenuPanel.prototype.renderSearchButton = function () {
       h(
         'p',
         {style: 'margin:4px 0 0;font-size:11px;opacity:0.8;line-height:1.4'},
-        '支持 PS .html/.json/.log 与 .pkai/.pkai.gz/.pkai.zst/.pkai.jsonl[.gz|.zst]，可直接拖拽文件到窗口。'
+        I18N.t('importHint')
       )
     )
   );
@@ -426,7 +473,7 @@ if (typeof BattlePanel !== 'undefined' && BattlePanel.prototype.renderAfterBattl
             class: 'button',
           },
           h('i', {class: 'fa fa-download', 'aria-hidden': true}),
-          ' Export .pkai.gz'
+          ' ' + I18N.t('exportPkaiGz').replace(/^⬇\s*/, '')
         ),
         h(
           'a',
@@ -436,7 +483,7 @@ if (typeof BattlePanel !== 'undefined' && BattlePanel.prototype.renderAfterBattl
             class: 'button',
           },
           h('i', {class: 'fa fa-download', 'aria-hidden': true}),
-          ' Export .pkai'
+          ' ' + I18N.t('exportPkai').replace(/^⬇\s*/, '')
         )
       )
     );

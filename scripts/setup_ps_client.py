@@ -10,6 +10,7 @@ WEB = Path(__file__).resolve().parents[1] / "third_party/ps-web"
 REVISION = "ff6bfb926cc2b8a576300ce286fad4ef7f34aa8b"
 TEMPLATES = ("testclient-new.html", "testclient-old.html")
 CDN = "https://play.pokemonshowdown.com/"
+TEXT_LANGUAGES = ("en", "de", "es", "fr", "it", "pt", "ja", "zh-cn", "zh-tw", "ko")
 
 
 def fetch(name):
@@ -58,6 +59,7 @@ def setup_client():
         "js/client-connection-worker.js",
         "style/battle-log.css",
         "style/fonts/fontawesome-webfont.woff2",
+        *(f"data/text/{lang}.js" for lang in TEXT_LANGUAGES),
     }
     for name in TEMPLATES:
         fetch(name)

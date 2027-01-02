@@ -34,6 +34,7 @@ from pokax.rl import (
     EVAL_BASE_SEED,
     VALID_ARCHS,
     VALID_CRITIC_HISTORY_MODES,
+    VALID_FTT_EVENT_MODES,
     VALID_FTT_TOPOLOGIES,
     VALID_KV_DTYPES,
     BattleNetConfig,
@@ -79,6 +80,12 @@ def main() -> None:
         choices=VALID_FTT_TOPOLOGIES,
         default="v2",
         help="FTT token topology: v1 (M0 17-tok) | v2 (M1 20-tok linked)",
+    )
+    parser.add_argument(
+        "--ftt-event-mode",
+        choices=VALID_FTT_EVENT_MODES,
+        default="delta_route",
+        help="FTT Pre-FTT event injection: legacy_xattn | delta_route | delta_route+xattn",
     )
     parser.add_argument(
         "--critic-history-mode",
@@ -179,6 +186,7 @@ def main() -> None:
         ftt_attn_dim=args.ftt_attn_dim,
         ftt_kv_dtype=args.ftt_kv_dtype,
         ftt_topology=args.ftt_topology,
+        ftt_event_mode=args.ftt_event_mode,
     )
     rnad_cfg = RNaDConfig(
         eta=args.eta,
@@ -208,7 +216,7 @@ def main() -> None:
         state = init_rnad_state(k_bat, vocab, net_cfg, num_envs=args.num_envs)
 
     arch_desc = (
-        f"ftt[{net_cfg.ftt_topology}](W={net_cfg.ftt_window},kv={net_cfg.ftt_kv_dtype})"
+        f"ftt[{net_cfg.ftt_topology}/{net_cfg.ftt_event_mode}](W={net_cfg.ftt_window},kv={net_cfg.ftt_kv_dtype})"
         if net_cfg.arch == "ftt"
         else "gru"
     )

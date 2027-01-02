@@ -51,6 +51,7 @@ from pokax.rl.nn import (
     init_ftt_block,
     init_gru_cell,
     init_linear,
+    init_mha,
     init_rmsnorm,
     init_transformer_block,
     linear,
@@ -88,10 +89,13 @@ VALID_CRITIC_HISTORY_MODES = ("none", "gru", "actor_carry")
 VALID_ARCHS = ("gru", "ftt")
 VALID_KV_DTYPES = ("float32", "bfloat16")
 VALID_FTT_TOPOLOGIES = ("v1", "v2")
+VALID_FTT_EVENT_MODES = ("legacy_xattn", "delta_route", "delta_route+xattn")
 FTT_PERSIST_TOKENS = 13  # v1 legacy: 6 own + 6 opp + 1 global
 FTT_PERSIST_TOKENS_V2 = 15  # M1 v2: 6 own + 6 opp + own_side + opp_side + global_field
 _GLOBAL_FIELD_DIM = 20  # global[0..20]: turn, phase, weather, terrain, TR, gravity
 _SIDE_FIELD_DIM = 12  # global[20..32] (own) & global[32..44] (opp) symmetric side conditions
+_RECENT_XATTN_LEN = 16  # M2 delta_route+xattn lightweight recent event window
+_DELTA_TURN_AGE_MAX = 0.15  # event_feats[..., 1] = turn_age / 10 -> covers turn_age in {0, 1}
 
 
 class FTTCache(NamedTuple):
@@ -130,6 +134,7 @@ class BattleNetConfig:
     ftt_attn_dim: Optional[int] = None  # None -> d_model; paper uses ~2*d_model/3
     ftt_kv_dtype: str = "float32"  # "float32" | "bfloat16"
     ftt_topology: str = "v1"  # "v1" (M0 17-tok) | "v2" (M1 20-tok linked)
+    ftt_event_mode: str = "legacy_xattn"  # "legacy_xattn" | "delta_route" | "delta_route+xattn"
 
 
 def _ftt_kv_jnp_dtype(config: BattleNetConfig) -> Any:
@@ -163,6 +168,11 @@ def _validate_config(config: BattleNetConfig) -> None:
             raise ValueError(
                 f"ftt_topology must be one of {VALID_FTT_TOPOLOGIES}, got {config.ftt_topology!r}"
             )
+        if config.ftt_event_mode not in VALID_FTT_EVENT_MODES:
+            raise ValueError(
+                f"ftt_event_mode must be one of {VALID_FTT_EVENT_MODES}, "
+                f"got {config.ftt_event_mode!r}"
+            )
         if config.ftt_window < 1:
             raise ValueError(f"ftt_window must be >= 1, got {config.ftt_window!r}")
         _ftt_kv_jnp_dtype(config)
@@ -184,9 +194,10 @@ def _init_entity_frontend(
     d_id_embed: int,
     d_ff: int,
     include_legacy_global: bool = True,
+    event_mode: str = "legacy_xattn",
 ) -> Dict[str, Any]:
-    """Shared Level-1 entity encoder + structured event cross-attention parameters."""
-    keys = jax.random.split(key, 17)
+    """Shared Level-1 entity encoder + structured event frontend parameters."""
+    keys = jax.random.split(key, 21)
     ki = 0
 
     def next_k() -> jax.Array:
@@ -224,16 +235,24 @@ def _init_entity_frontend(
         # Active-4-Move token projections
         "active_mv_proj": init_linear(next_k(), active_mv_in, d_model),
         "active_mv_pos": jax.random.normal(next_k(), (4, d_model), dtype=jnp.float32) * 0.02,
-        # Structured Event Cross-Attention (entities attending 64 newest-first events)
+        # Shared categorical event embeddings
         "ev_type_emb": init_embedding(next_k(), EVENT_TYPE_VOCAB, d_id_embed, scale=0.02),
         "ev_side_emb": init_embedding(next_k(), 3, d_id_embed, scale=0.02),
-        "event_proj": init_linear(next_k(), event_in, d_model),
-        "event_mon_proj": init_linear(next_k(), d_model, d_model, scale=0.5, bias=False),
-        "event_pos": jax.random.normal(next_k(), (EVENT_HISTORY_LEN, d_model), dtype=jnp.float32)
-        * 0.02,
-        "event_xattn": init_cross_attn_block(next_k(), d_model, num_heads, d_ff),
         "out_norm": init_rmsnorm(d_model),
     }
+    if event_mode in ("legacy_xattn", "delta_route+xattn"):
+        ev_len = EVENT_HISTORY_LEN if event_mode == "legacy_xattn" else _RECENT_XATTN_LEN
+        p["event_proj"] = init_linear(next_k(), event_in, d_model)
+        p["event_mon_proj"] = init_linear(next_k(), d_model, d_model, scale=0.5, bias=False)
+        p["event_pos"] = jax.random.normal(next_k(), (ev_len, d_model), dtype=jnp.float32) * 0.02
+        p["event_xattn"] = init_cross_attn_block(next_k(), d_model, num_heads, d_ff)
+    if event_mode in ("delta_route", "delta_route+xattn"):
+        # Turn-delta per-field routing (extra 2 features: intra-turn recency & chrono rank)
+        p["delta_event_proj"] = init_linear(next_k(), event_in + 2, d_model)
+        p["delta_event_mon_proj"] = init_linear(next_k(), d_model, d_model, scale=0.5, bias=False)
+        p["delta_norm_q"] = init_rmsnorm(d_model)
+        p["delta_norm_kv"] = init_rmsnorm(d_model)
+        p["delta_attn"] = init_mha(next_k(), d_model, num_heads, qk_norm=True)
     if include_legacy_global:
         p["global_proj"] = init_linear(next_k(), GLOBAL_DIM, d_model)
     return p
@@ -280,8 +299,9 @@ def _init_ftt_trunk(
     mlp_ratio: float,
     d_attn: Optional[int],
     topology: str = "v1",
+    event_mode: str = "legacy_xattn",
 ) -> Dict[str, Any]:
-    """Initialize Field-Time Transformer trunk (v1: 17-tok, v2/M1: 20-tok with linked couplings)."""
+    """Initialize Field-Time Transformer trunk (v1: 17-tok, v2/M1: 20-tok, M2: delta event routing)."""
     d_ff = _round_ff(d_model, mlp_ratio)
     k_fe, k_v2, *k_blks = jax.random.split(key, 2 + num_layers)
     is_v2 = topology == "v2"
@@ -294,6 +314,7 @@ def _init_ftt_trunk(
         d_id_embed=d_id_embed,
         d_ff=d_ff,
         include_legacy_global=not is_v2,
+        event_mode=event_mode,
     )
     if is_v2:
         kv1, kv2, kv3, kv4, kv5 = jax.random.split(k_v2, 5)
@@ -575,17 +596,19 @@ def _apply_event_xattn(
     obs: Dict[str, jnp.ndarray],
     dex: DexStaticTables,
     num_heads: int,
+    *,
+    max_events: int = EVENT_HISTORY_LEN,
 ) -> jnp.ndarray:
-    """Permutation-equivariant structured Event Cross-Attention into the 17 entity tokens."""
-    ev_ids = obs["event_ids"]  # (..., 64, 4) [type, rel_side, mon_slot, move_id]
-    ev_feats = obs["event_feats"]  # (..., 64, 8)
+    """Permutation-equivariant structured Event Cross-Attention into entity tokens."""
+    ev_ids = obs["event_ids"][..., :max_events, :]  # (..., E, 4) [type, rel_side, mon_slot, move_id]
+    ev_feats = obs["event_feats"][..., :max_events, :]  # (..., E, 8)
     lead = tokens.shape[:-2]
 
     ev_type = ev_ids[..., 0]
     ev_side = ev_ids[..., 1]
     ev_mon_slot = ev_ids[..., 2]
     ev_mv = ev_ids[..., 3]
-    ev_mask = ev_type > 0  # (..., 64)
+    ev_mask = ev_type > 0  # (..., E)
 
     # Gather referenced Pokémon entity token directly from `tokens[..., 0:12, :]` (no raw slot index!)
     has_mon = (ev_side > 0) & (ev_mon_slot > 0)
@@ -609,9 +632,116 @@ def _apply_event_xattn(
     ev_tok = (
         linear(p["event_proj"], ev_in)
         + linear(p["event_mon_proj"], ev_mon_ctx)
-        + p["event_pos"].reshape((1,) * len(lead) + (EVENT_HISTORY_LEN, -1))
+        + p["event_pos"].reshape((1,) * len(lead) + (max_events, -1))
     )
     return cross_attn_block(p["event_xattn"], tokens, ev_tok, num_heads, kv_mask=ev_mask)
+
+
+def _apply_delta_event_routing(
+    p: Dict[str, Any],
+    tokens: jnp.ndarray,
+    obs: Dict[str, jnp.ndarray],
+    dex: DexStaticTables,
+    num_heads: int,
+    *,
+    is_v2: bool,
+) -> jnp.ndarray:
+    """M2 Turn-Delta Per-Field Event Routing (strictly permutation-equivariant, stationary across turns).
+
+    Selects only current/just-resolved turn events (`turn_age <= 1`), augments them with intra-turn
+    chronological order `(recency, chrono_rank)` for speed/action-order inference, and routes each
+    event via masked scatter-attention directly onto its target persistent field(s):
+      - `0..11` (Pokémon): delta events targeting that exact `(rel_side, mon_slot)`
+      - `12..13` (v2 own_side / opp_side): all delta events on that side
+      - `14` (v2 global) or `12` (v1 global): all delta events
+    Untouched fields receive strictly `0.0` residual (no noise, no NaN).
+    """
+    ev_ids = obs["event_ids"]  # (..., 64, 4) newest-first
+    ev_feats = obs["event_feats"]  # (..., 64, 8)
+    k_persist = FTT_PERSIST_TOKENS_V2 if is_v2 else FTT_PERSIST_TOKENS
+
+    ev_type = ev_ids[..., 0]
+    ev_side = ev_ids[..., 1]
+    ev_mon_slot = ev_ids[..., 2]
+    ev_mv = ev_ids[..., 3]
+    delta_mask = (ev_type > 0) & (ev_feats[..., 1] <= _DELTA_TURN_AGE_MAX)  # (..., 64)
+
+    # Stationary intra-turn order encoding (0 = oldest in delta turn, 1 = newest in delta turn)
+    delta_f = delta_mask.astype(jnp.float32)
+    delta_cnt = jnp.maximum(jnp.sum(delta_f, axis=-1, keepdims=True), 1.0)
+    delta_recency = jnp.where(delta_mask, (jnp.cumsum(delta_f, axis=-1) - 1.0) / delta_cnt, 0.0)
+    delta_chrono = jnp.where(delta_mask, 1.0 - delta_recency, 0.0)
+
+    has_mon = (ev_side > 0) & (ev_mon_slot > 0)
+    flat_mon_idx = jnp.clip((ev_side - 1) * 6 + (ev_mon_slot - 1), 0, 11)
+    safe_mon_idx = jnp.where(has_mon, flat_mon_idx, 0)
+    mon_pool = tokens[..., 0:12, :]  # (..., 12, D)
+    mon_idx_exp = jnp.broadcast_to(safe_mon_idx[..., None], (*ev_type.shape, mon_pool.shape[-1]))
+    ev_mon_ctx = jnp.take_along_axis(mon_pool, mon_idx_exp, axis=-2)
+    ev_mon_ctx = jnp.where(has_mon[..., None], ev_mon_ctx, 0.0)
+
+    ev_in = jnp.concatenate(
+        [
+            ev_feats,
+            delta_recency[..., None],
+            delta_chrono[..., None],
+            embed(p["ev_type_emb"], ev_type),
+            embed(p["ev_side_emb"], ev_side),
+            embed(dex.move_features, ev_mv),
+            embed(p["mv_emb"], ev_mv),
+        ],
+        axis=-1,
+    )
+    ev_tok = linear(p["delta_event_proj"], ev_in) + linear(p["delta_event_mon_proj"], ev_mon_ctx)
+    ev_tok = jnp.where(delta_mask[..., None], ev_tok, 0.0)
+
+    mon_k = jnp.arange(12, dtype=jnp.int32)
+    mon_route = (
+        delta_mask[..., None, :]
+        & has_mon[..., None, :]
+        & (flat_mon_idx[..., None, :] == mon_k[:, None])
+    )  # (..., 12, 64)
+    glb_route = delta_mask[..., None, :]  # (..., 1, 64)
+    if is_v2:
+        own_side_route = (delta_mask & (ev_side == 1))[..., None, :]
+        opp_side_route = (delta_mask & (ev_side == 2))[..., None, :]
+        route_mask = jnp.concatenate([mon_route, own_side_route, opp_side_route, glb_route], axis=-2)
+    else:
+        route_mask = jnp.concatenate([mon_route, glb_route], axis=-2)  # (..., 13, 64)
+
+    x_p = tokens[..., :k_persist, :]
+    x_local = tokens[..., k_persist:, :]
+    routed = mha(
+        p["delta_attn"],
+        rmsnorm(p["delta_norm_q"], x_p),
+        rmsnorm(p["delta_norm_kv"], ev_tok),
+        num_heads,
+        attn_mask=route_mask[..., None, :, :],
+    )
+    x_p = x_p + routed
+    return jnp.concatenate([x_p, x_local], axis=-2)
+
+
+def _apply_ftt_events(
+    p: Dict[str, Any],
+    tokens: jnp.ndarray,
+    obs: Dict[str, jnp.ndarray],
+    dex: DexStaticTables,
+    config: BattleNetConfig,
+) -> jnp.ndarray:
+    """Dispatch Pre-FTT event injection according to `config.ftt_event_mode`."""
+    mode = config.ftt_event_mode
+    is_v2 = config.ftt_topology == "v2"
+    if mode == "legacy_xattn":
+        return _apply_event_xattn(p, tokens, obs, dex, config.num_heads)
+    if mode == "delta_route":
+        return _apply_delta_event_routing(p, tokens, obs, dex, config.num_heads, is_v2=is_v2)
+    if mode == "delta_route+xattn":
+        tokens = _apply_delta_event_routing(p, tokens, obs, dex, config.num_heads, is_v2=is_v2)
+        return _apply_event_xattn(
+            p, tokens, obs, dex, config.num_heads, max_events=_RECENT_XATTN_LEN
+        )
+    raise ValueError(f"Unsupported ftt_event_mode={mode!r}")
 
 
 def _encode_entities(
@@ -698,6 +828,7 @@ def init_battle_params(
             mlp_ratio=config.mlp_ratio,
             d_attn=_ftt_attn_dim(config),
             topology=config.ftt_topology,
+            event_mode=config.ftt_event_mode,
         )
     else:
         actor_trunk = _init_entity_trunk(
@@ -830,8 +961,8 @@ def _ftt_actor_step(
         )
     else:
         tokens, token_mask = _encode_initial_tokens(trunk, obs, dex)
-    # Pre-FTT Event Cross-Attention injects intra-turn move order & damage deltas into x^0_t
-    tokens = _apply_event_xattn(trunk, tokens, obs, dex, num_heads)
+    # Pre-FTT Event Injection (legacy_xattn | delta_route | delta_route+xattn)
+    tokens = _apply_ftt_events(trunk, tokens, obs, dex, config)
     lead = tokens.shape[:-2]
 
     # Mask for past W slots + current step slot (always True for self)
@@ -1002,7 +1133,7 @@ def _ftt_actor_chunk(
         ohas_b2t = jnp.transpose(ohas_tb, (1, 2, 0))
     else:
         tokens_tb, token_mask_tb = _encode_initial_tokens(trunk, traj_obs, dex)
-    tokens_tb = _apply_event_xattn(trunk, tokens_tb, traj_obs, dex, num_heads)
+    tokens_tb = _apply_ftt_events(trunk, tokens_tb, traj_obs, dex, config)
 
     # Move T after (B, 2) once for clean (B, 2, T, N_tok, D) layout through all L FTT blocks
     tokens = jnp.transpose(tokens_tb, (1, 2, 0, 3, 4))
@@ -1339,6 +1470,7 @@ __all__ = [
     "FTT_PERSIST_TOKENS_V2",
     "VALID_ARCHS",
     "VALID_CRITIC_HISTORY_MODES",
+    "VALID_FTT_EVENT_MODES",
     "VALID_FTT_TOPOLOGIES",
     "VALID_KV_DTYPES",
     "actor_scan",

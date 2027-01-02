@@ -1239,16 +1239,18 @@ def _make_synthetic_ftt_traj(env: Any, T: int, B: int, seed: int = 123) -> Dict[
 
 
 @pytest.mark.parametrize(
-    ("topology", "window", "kv_dtype", "atol"),
+    ("topology", "event_mode", "window", "kv_dtype", "atol"),
     [
-        ("v1", 4, "float32", 1e-5),
-        ("v2", 4, "float32", 1e-5),
-        ("v2", 1, "float32", 1e-5),
-        ("v2", 4, "bfloat16", 5e-3),
+        ("v1", "legacy_xattn", 4, "float32", 1e-5),
+        ("v2", "legacy_xattn", 4, "float32", 1e-5),
+        ("v2", "delta_route", 4, "float32", 1e-5),
+        ("v2", "delta_route+xattn", 4, "float32", 1e-5),
+        ("v2", "delta_route", 1, "float32", 1e-5),
+        ("v2", "delta_route", 4, "bfloat16", 5e-3),
     ],
 )
 def test_ftt_step_vs_chunk_exact_equivalence(
-    topology: str, window: int, kv_dtype: str, atol: float
+    topology: str, event_mode: str, window: int, kv_dtype: str, atol: float
 ) -> None:
     """Verify time-parallel `actor_scan` matches step-by-step KV-cache `actor_step` exactly."""
     env = pokax.make("champions_singles_regmd")
@@ -1256,6 +1258,7 @@ def test_ftt_step_vs_chunk_exact_equivalence(
     cfg = BattleNetConfig(
         arch="ftt",
         ftt_topology=topology,
+        ftt_event_mode=event_mode,
         ordered_preview=True,
         d_model=48,
         num_heads=4,
@@ -1423,8 +1426,11 @@ def test_ftt_episode_boundary_isolation(topology: str) -> None:
     assert max_diff_env1 > 1e-4, f"Expected FTT temporal history sensitivity, got {max_diff_env1}"
 
 
-@pytest.mark.parametrize("topology", ["v1", "v2"])
-def test_ftt_multi_step_permutation_equivariance(topology: str) -> None:
+@pytest.mark.parametrize(
+    ("topology", "event_mode"),
+    [("v1", "legacy_xattn"), ("v2", "legacy_xattn"), ("v2", "delta_route"), ("v2", "delta_route+xattn")],
+)
+def test_ftt_multi_step_permutation_equivariance(topology: str, event_mode: str) -> None:
     """Verify FTT preserves strict Pokémon-slot permutation equivariance across multi-turn history."""
     env = pokax.make("champions_singles_regmd")
     tables, vocab = build_dex_tables(env.dex)
@@ -1453,6 +1459,7 @@ def test_ftt_multi_step_permutation_equivariance(topology: str) -> None:
     cfg = BattleNetConfig(
         arch="ftt",
         ftt_topology=topology,
+        ftt_event_mode=event_mode,
         ordered_preview=True,
         d_model=48,
         num_heads=4,
@@ -1648,3 +1655,97 @@ def test_ftt_v2_no_dead_params_and_side_matchup_sensitivity() -> None:
         actor_params, init_c, obs_side, traj_done, traj_phase, traj_needs, tables, cfg
     )
     assert float(jnp.max(jnp.abs(bat1 - bat0))) > 1e-4
+
+
+@pytest.mark.parametrize("event_mode", ["delta_route", "delta_route+xattn"])
+def test_ftt_m2_delta_event_invariance_order_and_grads(event_mode: str) -> None:
+    """Verify M2 stale-event invariance (`delta_route`), intra-turn move-order sensitivity, and zero dead params."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology="v2",
+        ftt_event_mode=event_mode,
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=4,
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="actor_carry",
+    )
+    actor_params = init_rnad_state(jax.random.PRNGKey(66), vocab, cfg, num_envs=1).params["actor"]
+    if event_mode == "delta_route":
+        assert "event_xattn" not in actor_params["trunk"]
+
+    # Build a single battle obs with explicit delta events (idx 0,1 at turn_age=0.1) and stale event (idx 18 at turn_age=0.3)
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=21)
+    env.step((0, 0))
+    env.step((0, 0))
+    raw_obs = env.observe(0)
+    cts_keys = (
+        "global",
+        "pokemon_entities",
+        "pokemon_ids",
+        "move_entities",
+        "move_ids",
+        "move_physics",
+        "event_ids",
+        "event_feats",
+        "battle_mask",
+    )
+    ev_ids = np.zeros((64, 4), dtype=np.int32)
+    ev_feats = np.zeros((64, 8), dtype=np.float32)
+    # idx 0 (newest delta): opp slot 1 used move 10 at turn_age=0.1
+    ev_ids[0] = [5, 2, 1, 10]
+    ev_feats[0] = [0.04, 0.10, 0.8, -0.2, 0.0, 0.5, 0.0, 0.0]
+    # idx 1 (earlier delta): own slot 1 used move 20 at turn_age=0.1
+    ev_ids[1] = [5, 1, 1, 20]
+    ev_feats[1] = [0.04, 0.10, 0.9, -0.1, 0.0, 1.0, 0.0, 0.0]
+    # idx 18 (stale event, turn_age=0.3 -> >= 2 turns old)
+    ev_ids[18] = [6, 2, 2, 15]
+    ev_feats[18] = [0.02, 0.30, 0.5, -0.5, 0.0, 0.5, 0.0, 0.0]
+
+    obs0 = {k: jnp.asarray(raw_obs[k]) for k in cts_keys}
+    obs0["global"] = obs0["global"].at[21].set(1.0)  # activate a side condition so side_field_proj/w is exercised
+    obs0["event_ids"] = jnp.asarray(ev_ids)
+    obs0["event_feats"] = jnp.asarray(ev_feats)
+    c0 = init_carry((), cfg)
+
+    bat0, _, prev0, _, bel0 = actor_step(actor_params, c0, obs0, tables, cfg)
+
+    # 1. Stale event (turn_age >= 0.2, idx 18) perturbation: STRICTLY 0.0 difference in delta_route (and delta_route+xattn since xattn caps at 16!)
+    ev_ids_stale = ev_ids.copy()
+    ev_feats_stale = ev_feats.copy()
+    ev_ids_stale[18] = [8, 1, 3, 40]
+    ev_feats_stale[18] = [0.02, 0.40, 0.0, -1.0, 0.5, 1.0, 1.0, 1.0]
+    obs_stale = dict(obs0, event_ids=jnp.asarray(ev_ids_stale), event_feats=jnp.asarray(ev_feats_stale))
+    bat_s, _, prev_s, _, bel_s = actor_step(actor_params, c0, obs_stale, tables, cfg)
+    np.testing.assert_array_equal(np.asarray(bat_s), np.asarray(bat0))
+    np.testing.assert_array_equal(np.asarray(prev_s), np.asarray(prev0))
+    np.testing.assert_array_equal(np.asarray(bel_s["speed"]), np.asarray(bel0["speed"]))
+
+    # 2. Swapping intra-turn move order (idx 0 <-> idx 1): MUST change logits & speed belief!
+    ev_ids_swap = ev_ids.copy()
+    ev_feats_swap = ev_feats.copy()
+    ev_ids_swap[0], ev_ids_swap[1] = ev_ids[1].copy(), ev_ids[0].copy()
+    ev_feats_swap[0], ev_feats_swap[1] = ev_feats[1].copy(), ev_feats[0].copy()
+    obs_swap = dict(obs0, event_ids=jnp.asarray(ev_ids_swap), event_feats=jnp.asarray(ev_feats_swap))
+    bat_w, _, _, _, bel_w = actor_step(actor_params, c0, obs_swap, tables, cfg)
+    assert float(jnp.max(jnp.abs(bat_w - bat0))) > 1e-4
+    assert float(jnp.max(jnp.abs(bel_w["speed"] - bel0["speed"]))) > 1e-4
+
+    # 3. Every actor parameter leaf receives non-zero gradient across 2 steps (populated KV cache)
+    def _loss(p: Dict[str, Any]) -> jnp.ndarray:
+        _, _, _, c1, _ = actor_step(p, c0, obs0, tables, cfg)
+        b, _, pr, _, bel = actor_step(p, c1, obs_swap, tables, cfg)
+        return jnp.mean(b * b) + jnp.mean(pr * pr) + sum(jnp.mean(v * v) for v in bel.values())
+
+    grads = jax.grad(_loss)(actor_params)
+    for path, g in jax.tree_util.tree_leaves_with_path(grads):
+        key_str = "/".join(str(p) for p in path)
+        assert float(jnp.max(jnp.abs(g))) > 0.0, f"Dead parameter in M2 ({event_mode}): {key_str}"

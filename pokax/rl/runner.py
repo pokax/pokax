@@ -17,9 +17,11 @@ import numpy as np
 
 from pokax.rl.dex_features import DexStaticTables
 from pokax.rl.model import (
+    ActorCarry,
     BattleNetConfig,
     actor_step,
     init_carry,
+    reset_carry,
 )
 from pokax.rl.rnad import RolloutBatch, sample_step
 from pokax.rl.staging import assemble_frames, pack_frame, unpack_frame
@@ -83,7 +85,7 @@ class _EnvSlot:
         self.vec.observe_both_into(self.cur_cts, self.cur_priv)
         self.carry = init_carry((self.size, 2), net_cfg)
         self.frames: list[tuple[jax.Array, jax.Array, jax.Array]] = []
-        self.pending_carry: Optional[jnp.ndarray] = None
+        self.pending_carry: Optional[ActorCarry] = None
 
     def step_and_observe(self, actions_i64: np.ndarray) -> None:
         """GIL-released fused Rust Rayon step + dual CTS/privileged zero-copy observation."""
@@ -185,7 +187,7 @@ class DoubleBufferedVecRunner:
     def _sample_frame(self, params, carry, frame, key, eps, preview_eps):
         obs, phase, needs, reset = unpack_frame(frame)
         # Defer reset to the next actor call, including across rollout boundaries.
-        carry = jnp.where(reset[:, None, None], 0.0, carry)
+        carry = reset_carry(carry, reset)
         key, draw = jax.random.split(key)
         env, policy, lp, carry = sample_step(
             params, carry, obs, phase, needs, draw, self.dex_tables, self.net_cfg,
@@ -208,7 +210,7 @@ class DoubleBufferedVecRunner:
         if self.rollout_staging == "device":
             slot.carry = slot.pending_carry
         else:
-            slot.carry = jnp.where(jnp.array(done)[:, None, None], 0.0, slot.pending_carry)
+            slot.carry = reset_carry(slot.pending_carry, jnp.array(done))
         slot.pending_carry = None
         if np.any(done):
             self.episodes_completed += int(np.sum(done))
@@ -386,11 +388,11 @@ class RNaDActor:
         self._last_turn = -1
         self._last_ev_count = 0
 
-    def snapshot_state(self) -> Tuple[jnp.ndarray, int, int]:
+    def snapshot_state(self) -> Tuple[ActorCarry, int, int]:
         """Snapshot recurrent state so a rejected Showdown choice can roll back cleanly."""
         return (self.carry, self._last_turn, self._last_ev_count)
 
-    def restore_state(self, state: Tuple[jnp.ndarray, int, int]) -> None:
+    def restore_state(self, state: Tuple[ActorCarry, int, int]) -> None:
         carry, last_turn, last_ev_count = state
         self.carry = carry
         self._last_turn = last_turn

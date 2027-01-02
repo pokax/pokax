@@ -25,8 +25,10 @@ from pokax.common.ps_bridge import (
 from pokax.pkai import read_pkai_jsonl
 from pokax.rl import (
     CHECKPOINT_VERSION,
+    INFERENCE_CHECKPOINT_FORMAT,
     BattleNetConfig,
     DoubleBufferedVecRunner,
+    FTTCache,
     RNaDActor,
     RNaDConfig,
     RNaDState,
@@ -38,11 +40,15 @@ from pokax.rl import (
     count_params,
     evaluate_agent,
     evaluate_checkpoint_league,
+    export_actor_checkpoint,
     init_carry,
     init_critic_carry,
     init_rnad_state,
+    load_actor_checkpoint,
     load_rnad_checkpoint,
     load_team_dir,
+    make_actor_from_checkpoint,
+    reset_carry,
     rnad_update,
     save_rnad_checkpoint,
 )
@@ -452,7 +458,7 @@ def test_dex_static_feature_tables_and_zero_shot_oob() -> None:
 def test_obs_schema_v2_semantics() -> None:
     import pokax._core as core
 
-    assert OBS_SCHEMA_VERSION == core.OBS_SCHEMA_VERSION == 2
+    assert OBS_SCHEMA_VERSION == core.OBS_SCHEMA_VERSION == 3
     env = pokax.make("champions_singles_regmd")
     env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=7)
     env.step((0, 0))  # Lead switch-in, Turn 1
@@ -766,6 +772,52 @@ def test_full_checkpoint_resume_and_schema_validation(tmp_path: Path) -> None:
             jax.tree_util.tree_leaves(getattr(st_loaded, field_name)),
         ):
             np.testing.assert_allclose(np.asarray(a), np.asarray(b), atol=1e-6, rtol=1e-6)
+
+
+def test_actor_only_export_and_loading(tmp_path: Path) -> None:
+    env = pokax.make("champions_singles_regmd")
+    _, vocab = build_dex_tables(env.dex)
+    net_cfg_dict = {
+        "d_model": 32,
+        "num_heads": 4,
+        "num_layers": 1,
+        "d_move": 16,
+        "d_id_embed": 8,
+        "critic_d_model": 32,
+        "critic_num_heads": 4,
+        "critic_num_layers": 1,
+        "critic_history_mode": "gru",
+    }
+    cfg = BattleNetConfig(**net_cfg_dict)
+    st = init_rnad_state(jax.random.PRNGKey(13), vocab, cfg, num_envs=1)
+    full_ckpt = tmp_path / "full.npz"
+    slim_ckpt = tmp_path / "slim.actor.npz"
+    save_rnad_checkpoint(full_ckpt, st, metadata={"net_cfg": net_cfg_dict})
+
+    export_actor_checkpoint(full_ckpt, slim_ckpt, use_target=True)
+    assert slim_ckpt.stat().st_size < full_ckpt.stat().st_size
+
+    with np.load(slim_ckpt, allow_pickle=False) as z:
+        keys = set(z.files)
+        assert all(k == "__meta_json__" or k.startswith("actor/") for k in keys)
+
+    actor_params, meta = load_actor_checkpoint(slim_ckpt)
+    assert meta["checkpoint_format"] == INFERENCE_CHECKPOINT_FORMAT
+    assert meta["obs_schema_version"] == OBS_SCHEMA_VERSION
+    for a, b in zip(
+        jax.tree_util.tree_leaves(st.params_target["actor"]),
+        jax.tree_util.tree_leaves(actor_params),
+    ):
+        np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+    with pytest.raises(ValueError, match="obs_schema_version"):
+        load_actor_checkpoint(slim_ckpt, require_schema_version=OBS_SCHEMA_VERSION + 99)
+
+    actor_full = make_actor_from_checkpoint(full_ckpt, env, greedy=True)
+    actor_slim = make_actor_from_checkpoint(slim_ckpt, env, greedy=True)
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=5)
+    obs = env.observe(0)
+    assert actor_slim(obs, np.random.default_rng(0)) == actor_full(obs, np.random.default_rng(0))
 
 
 @pytest.mark.parametrize("ordered", [False, True])
@@ -1136,3 +1188,463 @@ def test_ordered_preview_illusion_pool(tmp_path, species):
         seen.append(next(ev["species"] for ev in env.drain_pkai_events(1)
                          if ev["type"] == "switch" and ev["side"] == 0))
     assert seen == ["incineroar", "garchomp"]
+
+
+# ---------------------------------------------------------------------------
+# Field-Time Transformer (FTT) Architecture Tests
+# ---------------------------------------------------------------------------
+
+
+def _make_synthetic_ftt_traj(env: Any, T: int, B: int, seed: int = 123) -> Dict[str, jnp.ndarray]:
+    """Collect a real multi-step `(T, B, 2, ...)` observation trajectory with varied observations."""
+    rng = np.random.default_rng(seed)
+    cts_keys = (
+        "global",
+        "pokemon_entities",
+        "pokemon_ids",
+        "move_entities",
+        "move_ids",
+        "move_physics",
+        "event_ids",
+        "event_feats",
+        "battle_mask",
+        "preview_mask",
+    )
+    steps = []
+    for _ in range(T):
+        b_obs = []
+        for b in range(B):
+            env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=int(rng.integers(1, 100_000)))
+            env.step((0, 0))
+            for _ in range(int(rng.integers(1, 4))):
+                o0, o1 = env.observe(0), env.observe(1)
+                m0 = np.flatnonzero(o0["battle_mask"])
+                m1 = np.flatnonzero(o1["battle_mask"])
+                a0 = int(rng.choice(m0)) if len(m0) else 15
+                a1 = int(rng.choice(m1)) if len(m1) else 15
+                res = env.step((a0, a1))
+                if res.terminated:
+                    break
+            b_obs.append((env.observe(0), env.observe(1)))
+        steps.append(b_obs)
+
+    out: Dict[str, jnp.ndarray] = {}
+    for k in cts_keys:
+        arr = np.stack(
+            [np.stack([np.stack([steps[t][b][0][k], steps[t][b][1][k]], axis=0) for b in range(B)], axis=0) for t in range(T)],
+            axis=0,
+        )
+        out[k] = jnp.asarray(arr)
+    return out
+
+
+@pytest.mark.parametrize(
+    ("topology", "window", "kv_dtype", "atol"),
+    [
+        ("v1", 4, "float32", 1e-5),
+        ("v2", 4, "float32", 1e-5),
+        ("v2", 1, "float32", 1e-5),
+        ("v2", 4, "bfloat16", 5e-3),
+    ],
+)
+def test_ftt_step_vs_chunk_exact_equivalence(
+    topology: str, window: int, kv_dtype: str, atol: float
+) -> None:
+    """Verify time-parallel `actor_scan` matches step-by-step KV-cache `actor_step` exactly."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology=topology,
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=window,
+        ftt_attn_dim=32,  # 2*d/3 style projection width
+        ftt_kv_dtype=kv_dtype,
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="actor_carry",
+    )
+    params = init_rnad_state(jax.random.PRNGKey(11), vocab, cfg, num_envs=2).params["actor"]
+
+    # Warm up cache with 3 steps so `init_cache` is non-empty before the chunk!
+    warm_obs = _make_synthetic_ftt_traj(env, T=3, B=2, seed=101)
+    init_cache = init_carry((2, 2), cfg)
+    assert isinstance(init_cache, FTTCache)
+    assert init_cache.k.shape[3] == (15 if topology == "v2" else 13)
+    for t in range(3):
+        ob_t = {k: v[t] for k, v in warm_obs.items()}
+        upd_t = jnp.asarray([[True, t != 1], [True, True]], dtype=jnp.bool_)
+        _, _, _, init_cache, _ = actor_step(params, init_cache, ob_t, tables, cfg, update_carry_mask=upd_t)
+
+    # Chunk of length T=9 (> window) with preview, asymmetric force-switch, mid-chunk & end done
+    T = 9
+    traj_obs = _make_synthetic_ftt_traj(env, T=T, B=2, seed=202)
+    traj_phase = jnp.asarray(
+        [
+            [1, 1],
+            [2, 1],
+            [1, 1],  # env 0 done here
+            [0, 1],  # env 0 preview after reset
+            [1, 2],
+            [1, 1],
+            [2, 1],
+            [1, 1],  # env 1 done here
+            [1, 0],  # env 0 done at final step T-1
+        ],
+        dtype=jnp.int32,
+    )
+    traj_needs = jnp.asarray(
+        [
+            [[True, True], [True, True]],
+            [[True, False], [True, True]],
+            [[True, True], [True, True]],
+            [[True, True], [True, True]],
+            [[True, True], [False, True]],
+            [[True, True], [True, True]],
+            [[False, True], [True, True]],
+            [[True, True], [True, True]],
+            [[True, True], [True, True]],
+        ],
+        dtype=jnp.bool_,
+    )
+    traj_done = jnp.asarray(
+        [
+            [False, False],
+            [False, False],
+            [True, False],
+            [False, False],
+            [False, False],
+            [False, False],
+            [False, False],
+            [False, True],
+            [True, False],
+        ],
+        dtype=jnp.bool_,
+    )
+
+    bat_chunk, prev_chunk, bel_chunk, sum_chunk, cache_chunk = actor_scan(
+        params, init_cache, traj_obs, traj_done, traj_phase, traj_needs, tables, cfg
+    )
+    assert isinstance(cache_chunk, FTTCache)
+    assert sum_chunk.shape == (T, 2, 2, cfg.d_model)
+
+    # Reference: sequential step-by-step `actor_step` + `reset_carry`
+    cur_cache = init_cache
+    step_bats, step_prevs, step_bels = [], [], []
+    for t in range(T):
+        ob_t = {k: v[t] for k, v in traj_obs.items()}
+        upd_t = (traj_phase[t] != 0)[:, None] & traj_needs[t]
+        b_t, _, p_t, post_cache, bel_t = actor_step(
+            params, cur_cache, ob_t, tables, cfg, update_carry_mask=upd_t
+        )
+        step_bats.append(b_t)
+        step_prevs.append(p_t)
+        step_bels.append(bel_t)
+        cur_cache = reset_carry(post_cache, traj_done[t])
+
+    bat_step = jnp.stack(step_bats, axis=0)
+    prev_step = jnp.stack(step_prevs, axis=0)
+    np.testing.assert_allclose(np.asarray(bat_chunk), np.asarray(bat_step), atol=atol)
+    np.testing.assert_allclose(np.asarray(prev_chunk), np.asarray(prev_step), atol=atol)
+    for bk in bel_chunk:
+        bel_step_k = jnp.stack([b[bk] for b in step_bels], axis=0)
+        np.testing.assert_allclose(np.asarray(bel_chunk[bk]), np.asarray(bel_step_k), atol=atol)
+
+    np.testing.assert_array_equal(np.asarray(cache_chunk.valid), np.asarray(cur_cache.valid))
+    np.testing.assert_array_equal(np.asarray(cache_chunk.pos), np.asarray(cur_cache.pos))
+    np.testing.assert_array_equal(np.asarray(cache_chunk.step_pos), np.asarray(cur_cache.step_pos))
+    np.testing.assert_allclose(
+        np.asarray(cache_chunk.k, dtype=np.float32),
+        np.asarray(cur_cache.k, dtype=np.float32),
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        np.asarray(cache_chunk.v, dtype=np.float32),
+        np.asarray(cur_cache.v, dtype=np.float32),
+        atol=atol,
+    )
+
+
+@pytest.mark.parametrize("topology", ["v1", "v2"])
+def test_ftt_episode_boundary_isolation(topology: str) -> None:
+    """Verify FTT temporal attention never leaks information across `done=True` boundaries."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology=topology,
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=8,
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="none",
+    )
+    params = init_rnad_state(jax.random.PRNGKey(22), vocab, cfg, num_envs=2).params["actor"]
+    init_cache = init_carry((2, 2), cfg)
+
+    T = 6
+    traj_obs = _make_synthetic_ftt_traj(env, T=T, B=2, seed=303)
+    traj_phase = jnp.ones((T, 2), dtype=jnp.int32)
+    traj_needs = jnp.ones((T, 2, 2), dtype=jnp.bool_)
+    # Env 0 resets after t=2; Env 1 never resets
+    traj_done = jnp.zeros((T, 2), dtype=jnp.bool_).at[2, 0].set(True)
+
+    bat0, _, bel0, _, _ = actor_scan(
+        params, init_cache, traj_obs, traj_done, traj_phase, traj_needs, tables, cfg
+    )
+
+    # Perturb observations on t <= 2 for both envs
+    traj_obs_pert = dict(traj_obs)
+    traj_obs_pert["global"] = traj_obs["global"].at[:3].add(5.0)
+    traj_obs_pert["pokemon_entities"] = traj_obs["pokemon_entities"].at[:3, ..., 6].set(0.123)
+
+    bat1, _, bel1, _, _ = actor_scan(
+        params, init_cache, traj_obs_pert, traj_done, traj_phase, traj_needs, tables, cfg
+    )
+
+    # Env 0 after reset (t >= 3): STRICTLY zero difference (zero cross-episode leakage)
+    np.testing.assert_array_equal(np.asarray(bat1[3:, 0]), np.asarray(bat0[3:, 0]))
+    np.testing.assert_array_equal(np.asarray(bel1["speed"][3:, 0]), np.asarray(bel0["speed"][3:, 0]))
+
+    # Env 1 without reset (t >= 3): MUST change (proving temporal attention uses history)
+    max_diff_env1 = float(np.max(np.abs(np.asarray(bat1[3:, 1]) - np.asarray(bat0[3:, 1]))))
+    assert max_diff_env1 > 1e-4, f"Expected FTT temporal history sensitivity, got {max_diff_env1}"
+
+
+@pytest.mark.parametrize("topology", ["v1", "v2"])
+def test_ftt_multi_step_permutation_equivariance(topology: str) -> None:
+    """Verify FTT preserves strict Pokémon-slot permutation equivariance across multi-turn history."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=19)
+    env.step((0, 0))
+
+    cts_keys = (
+        "global",
+        "pokemon_entities",
+        "pokemon_ids",
+        "move_entities",
+        "move_ids",
+        "move_physics",
+        "event_ids",
+        "event_feats",
+        "battle_mask",
+    )
+    obs_seq = []
+    for _ in range(3):
+        o0, o1 = env.observe(0), env.observe(1)
+        m0 = np.flatnonzero(o0["battle_mask"])
+        m1 = np.flatnonzero(o1["battle_mask"])
+        env.step((int(m0[0]), int(m1[0])))
+        obs_seq.append(env.observe(0))
+
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology=topology,
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=8,
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="actor_carry",
+    )
+    params = init_rnad_state(jax.random.PRNGKey(33), vocab, cfg, num_envs=1).params["actor"]
+
+    perm_own = np.array([4, 1, 5, 0, 3, 2], dtype=np.int32)
+    perm_opp = np.array([2, 0, 5, 3, 1, 4], dtype=np.int32)
+    inv_own = np.argsort(perm_own)
+    inv_opp = np.argsort(perm_opp)
+
+    def _permute_obs(ob: Dict[str, Any]) -> Dict[str, jnp.ndarray]:
+        jo = {k: jnp.asarray(ob[k]) for k in cts_keys}
+        ev_p = np.asarray(ob["event_ids"]).copy()
+        for k in range(ev_p.shape[0]):
+            side, slot = int(ev_p[k, 1]), int(ev_p[k, 2])
+            if side == 1 and slot > 0:
+                ev_p[k, 2] = int(inv_own[slot - 1]) + 1
+            elif side == 2 and slot > 0:
+                ev_p[k, 2] = int(inv_opp[slot - 1]) + 1
+        out = dict(jo)
+        out["pokemon_entities"] = jnp.stack(
+            [jo["pokemon_entities"][0][perm_own], jo["pokemon_entities"][1][perm_opp]], axis=0
+        )
+        out["pokemon_ids"] = jnp.stack(
+            [jo["pokemon_ids"][0][perm_own], jo["pokemon_ids"][1][perm_opp]], axis=0
+        )
+        out["move_entities"] = jnp.stack(
+            [jo["move_entities"][0][perm_own], jo["move_entities"][1][perm_opp]], axis=0
+        )
+        out["move_ids"] = jnp.stack(
+            [jo["move_ids"][0][perm_own], jo["move_ids"][1][perm_opp]], axis=0
+        )
+        out["event_ids"] = jnp.asarray(ev_p)
+        out["battle_mask"] = jo["battle_mask"].at[8:14].set(jo["battle_mask"][8:14][perm_own])
+        return out
+
+    c_orig = init_carry((), cfg)
+    c_perm = init_carry((), cfg)
+    for ob in obs_seq:
+        jo = {k: jnp.asarray(ob[k]) for k in cts_keys}
+        jp = _permute_obs(ob)
+        raw0, _, prev0, c_orig, bel0 = actor_step(params, c_orig, jo, tables, cfg)
+        raw_p, _, prev_p, c_perm, bel_p = actor_step(params, c_perm, jp, tables, cfg)
+
+    np.testing.assert_allclose(np.asarray(raw_p[:8]), np.asarray(raw0[:8]), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(raw_p[14:]), np.asarray(raw0[14:]), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(raw_p[8:14]), np.asarray(raw0[8:14][perm_own]), atol=1e-5)
+    np.testing.assert_allclose(np.asarray(bel_p["speed"]), np.asarray(bel0["speed"][perm_opp]), atol=1e-5)
+
+    ordered_lookup = {PREVIEW_ORDERS[i]: i for i in range(len(PREVIEW_ORDERS))}
+    perm_prev_idx = [
+        ordered_lookup[(int(inv_own[a]), int(inv_own[b]), int(inv_own[c]))]
+        for (a, b, c) in PREVIEW_ORDERS
+    ]
+    np.testing.assert_allclose(np.asarray(prev_p)[perm_prev_idx], np.asarray(prev0), atol=1e-5)
+
+
+@pytest.mark.parametrize("staging", ["host", "device"])
+def test_ftt_rnad_runner_checkpoint_and_snapshot(tmp_path: Path, staging: str) -> None:
+    """End-to-end FTT v2 R-NaD rollout + update + anchor rotation + checkpoint export + rollback."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology="v2",
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=8,
+        ftt_kv_dtype="bfloat16" if staging == "device" else "float32",
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="actor_carry",
+    )
+    rnad_cfg = RNaDConfig(m_period=2, lr=3e-4)
+    state = init_rnad_state(jax.random.PRNGKey(44), vocab, cfg, num_envs=4)
+    assert isinstance(state.carry_online, FTTCache)
+
+    runner = DoubleBufferedVecRunner(
+        [TEAM_PARITY_1, TEAM_PARITY_2],
+        num_envs=4,
+        horizon=6,
+        net_cfg=cfg,
+        dex_tables=tables,
+        seed=5,
+        num_buffers=2,
+        dex=env.dex,
+        rollout_staging=staging,
+    )
+    try:
+        key = jax.random.PRNGKey(6)
+        for _ in range(2):  # crosses m_period=2 anchor rotation
+            batch, key = runner.collect_rollout(state.params["actor"], key)
+            state, metrics = rnad_update(state, batch, tables, cfg, rnad_cfg)
+            for mk, mv in metrics.items():
+                assert np.isfinite(float(mv)), f"Non-finite metric {mk}={mv}"
+        assert int(state.m_step) == 1
+    finally:
+        runner.close()
+
+    # Full checkpoint save/load + slim actor_only export/load
+    full_path = save_rnad_checkpoint(
+        tmp_path / f"ftt_{staging}.npz",
+        state,
+        metadata={"net_cfg": cfg.__dict__},
+    )
+    restored, meta = load_rnad_checkpoint(full_path, num_envs=4)
+    assert isinstance(restored.carry_online, FTTCache)
+    assert meta["net_cfg"]["arch"] == "ftt"
+
+    slim_path = export_actor_checkpoint(full_path, tmp_path / f"ftt_{staging}_actor.npz")
+    actor = make_actor_from_checkpoint(slim_path, env, greedy=True)
+    assert isinstance(actor.carry, FTTCache)
+
+    # Test RNaDActor snapshot/restore rollback parity
+    env.reset(TEAM_PARITY_1, TEAM_PARITY_2, seed=77)
+    rng = np.random.default_rng(0)
+    a_prev = actor(env.observe(0), rng)
+    env.step((a_prev, 0))
+    obs_turn = env.observe(0)
+    snap = actor.snapshot_state()
+    a1 = actor(obs_turn, rng)
+    actor.restore_state(snap)
+    a2 = actor(obs_turn, rng)
+    assert a1 == a2
+
+
+def test_ftt_v2_no_dead_params_and_side_matchup_sensitivity() -> None:
+    """Verify every M1 v2 actor parameter receives gradient and side/matchup fields affect logits."""
+    env = pokax.make("champions_singles_regmd")
+    tables, vocab = build_dex_tables(env.dex)
+    cfg = BattleNetConfig(
+        arch="ftt",
+        ftt_topology="v2",
+        ordered_preview=True,
+        d_model=48,
+        num_heads=4,
+        num_layers=2,
+        d_move=24,
+        d_id_embed=8,
+        ftt_window=4,
+        critic_d_model=48,
+        critic_num_heads=4,
+        critic_num_layers=1,
+        critic_history_mode="actor_carry",
+    )
+    actor_params = init_rnad_state(jax.random.PRNGKey(55), vocab, cfg, num_envs=1).params["actor"]
+    assert "global_proj" not in actor_params["trunk"]
+
+    traj_obs = _make_synthetic_ftt_traj(env, T=3, B=1, seed=505)
+    traj_phase = jnp.ones((3, 1), dtype=jnp.int32)
+    traj_needs = jnp.ones((3, 1, 2), dtype=jnp.bool_)
+    traj_done = jnp.zeros((3, 1), dtype=jnp.bool_)
+    init_c = init_carry((1, 2), cfg)
+
+    def _loss(p: Dict[str, Any]) -> jnp.ndarray:
+        bat, prev, bel, summaries, _ = actor_scan(
+            p, init_c, traj_obs, traj_done, traj_phase, traj_needs, tables, cfg
+        )
+        return (
+            jnp.mean(bat * bat)
+            + jnp.mean(prev * prev)
+            + jnp.mean(summaries * summaries)
+            + sum(jnp.mean(v * v) for v in bel.values())
+        )
+
+    grads = jax.grad(_loss)(actor_params)
+    # Every non-embedding-pad weight matrix and coupling layer must receive non-zero gradient.
+    for path, g in jax.tree_util.tree_leaves_with_path(grads):
+        key_str = "/".join(str(p) for p in path)
+        assert float(jnp.max(jnp.abs(g))) > 0.0, f"Dead parameter in FTT v2: {key_str}"
+
+    # Perturbing own_side [20:32] and opp_side [32:44] must affect battle logits
+    bat0, _, _, _, _ = actor_scan(
+        actor_params, init_c, traj_obs, traj_done, traj_phase, traj_needs, tables, cfg
+    )
+    obs_side = dict(traj_obs)
+    obs_side["global"] = traj_obs["global"].at[..., 21].set(1.0).at[..., 33].set(1.0)
+    bat1, _, _, _, _ = actor_scan(
+        actor_params, init_c, obs_side, traj_done, traj_phase, traj_needs, tables, cfg
+    )
+    assert float(jnp.max(jnp.abs(bat1 - bat0))) > 1e-4

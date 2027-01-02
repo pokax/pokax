@@ -99,22 +99,49 @@ def swiglu(p: Dict[str, Any], x: jnp.ndarray) -> jnp.ndarray:
     return linear(p["down"], jax.nn.silu(linear(p["gate"], x)) * linear(p["up"], x))
 
 
+def apply_rope(
+    x: jnp.ndarray,
+    pos: jnp.ndarray,
+    *,
+    base: float = 10000.0,
+) -> jnp.ndarray:
+    """Apply Rotary Position Embedding along the last dim of `x` (`(..., H, D_h)`).
+
+    `pos` must be broadcastable to `x.shape[:-2]` (integer or float timestep indices).
+    """
+    head_dim = x.shape[-1]
+    if head_dim % 2 != 0:
+        raise ValueError(f"RoPE requires even head_dim, got {head_dim}")
+    half = head_dim // 2
+    inv_freq = 1.0 / (base ** (jnp.arange(0, half, dtype=jnp.float32) / float(half)))
+    angles = pos.astype(jnp.float32)[..., None, None] * inv_freq
+    cos = jnp.cos(angles)
+    sin = jnp.sin(angles)
+    x_f32 = x.astype(jnp.float32)
+    x1 = x_f32[..., :half]
+    x2 = x_f32[..., half:]
+    out = jnp.concatenate([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+    return out.astype(x.dtype)
+
+
 def init_mha(
     key: jax.Array,
     d_model: int,
     num_heads: int,
     *,
+    d_attn: Optional[int] = None,
     qk_norm: bool = True,
 ) -> Dict[str, Any]:
-    if d_model % num_heads != 0:
-        raise ValueError(f"d_model ({d_model}) must be divisible by num_heads ({num_heads})")
-    head_dim = d_model // num_heads
+    attn_dim = d_model if d_attn is None else int(d_attn)
+    if attn_dim % num_heads != 0:
+        raise ValueError(f"d_attn ({attn_dim}) must be divisible by num_heads ({num_heads})")
+    head_dim = attn_dim // num_heads
     k1, k2, k3, k4 = jax.random.split(key, 4)
     p: Dict[str, Any] = {
-        "q": init_linear(k1, d_model, d_model, bias=False),
-        "k": init_linear(k2, d_model, d_model, bias=False),
-        "v": init_linear(k3, d_model, d_model, bias=False),
-        "o": init_linear(k4, d_model, d_model, scale=0.7, bias=False),
+        "q": init_linear(k1, d_model, attn_dim, bias=False),
+        "k": init_linear(k2, d_model, attn_dim, bias=False),
+        "v": init_linear(k3, d_model, attn_dim, bias=False),
+        "o": init_linear(k4, attn_dim, d_model, scale=0.7, bias=False),
     }
     if qk_norm:
         p["q_norm"] = init_rmsnorm(head_dim)
@@ -129,6 +156,7 @@ def mha(
     num_heads: int,
     *,
     kv_mask: Optional[jnp.ndarray] = None,
+    attn_mask: Optional[jnp.ndarray] = None,
 ) -> jnp.ndarray:
     """Multi-Head Attention with QK-Norm supporting arbitrary leading batch dimensions.
 
@@ -136,10 +164,12 @@ def mha(
         q_in: `(..., L_q, D)`
         kv_in: `(..., L_kv, D)`
         kv_mask: optional bool `(..., L_kv)` where `True` = valid key/value token.
+        attn_mask: optional bool broadcastable to `(..., H, L_q, L_kv)` where `True` = attend.
     """
-    *lead, l_q, d_model = q_in.shape
+    *lead, l_q, _ = q_in.shape
     l_kv = kv_in.shape[-2]
-    head_dim = d_model // num_heads
+    attn_dim = p["q"]["w"].shape[-1]
+    head_dim = attn_dim // num_heads
 
     q = linear(p["q"], q_in).reshape(*lead, l_q, num_heads, head_dim)
     k = linear(p["k"], kv_in).reshape(*lead, l_kv, num_heads, head_dim)
@@ -150,19 +180,27 @@ def mha(
         k = rmsnorm(p["k_norm"], k)
 
     scale = 1.0 / np.sqrt(head_dim)
-    scores = jnp.einsum("...qhd,...khd->...hqk", q, k) * scale  # (..., H, L_q, L_kv)
+    scores = (
+        jnp.einsum("...qhd,...khd->...hqk", q.astype(jnp.float32), k.astype(jnp.float32)) * scale
+    )  # (..., H, L_q, L_kv)
 
+    mask: Optional[jnp.ndarray] = None
     if kv_mask is not None:
-        # kv_mask: (..., L_kv) -> (..., 1, 1, L_kv)
-        m = kv_mask[..., None, None, :]
-        has_any = jnp.any(m, axis=-1, keepdims=True)  # (..., 1, 1, 1)
-        safe_scores = jnp.where(m, scores, -1e9)
+        mask = kv_mask[..., None, None, :]
+    if attn_mask is not None:
+        mask = attn_mask if mask is None else (mask & attn_mask)
+
+    if mask is not None:
+        has_any = jnp.any(mask, axis=-1, keepdims=True)
+        safe_scores = jnp.where(mask, scores, -1e9)
         attn = jax.nn.softmax(safe_scores, axis=-1)
-        attn = jnp.where(has_any & m, attn, 0.0)
+        attn = jnp.where(has_any & mask, attn, 0.0)
     else:
         attn = jax.nn.softmax(scores, axis=-1)
 
-    ctx = jnp.einsum("...hqk,...khd->...qhd", attn, v).reshape(*lead, l_q, d_model)
+    ctx = jnp.einsum("...hqk,...khd->...qhd", attn, v.astype(jnp.float32)).reshape(
+        *lead, l_q, attn_dim
+    )
     return linear(p["o"], ctx)
 
 
@@ -192,6 +230,42 @@ def transformer_block(
     x = x + mha(p["attn"], h, h, num_heads, kv_mask=token_mask)
     x = x + swiglu(p["ffn"], rmsnorm(p["norm2"], x))
     return x
+
+
+def init_ftt_block(
+    key: jax.Array,
+    d_model: int,
+    num_heads: int,
+    d_ff: int,
+    *,
+    d_attn: Optional[int] = None,
+    with_v2_coupling: bool = False,
+) -> Dict[str, Any]:
+    """Initialize one Field-Time Transformer block (Temporal Attn -> [Coupling] -> Field Attn -> SwiGLU)."""
+    attn_dim = d_model if d_attn is None else int(d_attn)
+    if attn_dim % num_heads != 0 or (attn_dim // num_heads) % 2 != 0:
+        raise ValueError(
+            f"FTT requires d_attn ({attn_dim}) divisible by num_heads ({num_heads}) "
+            f"with even head_dim for RoPE"
+        )
+    k1, k2, k3, k4, k5, k6, k7, k8 = jax.random.split(key, 8)
+    blk: Dict[str, Any] = {
+        "temp_norm": init_rmsnorm(d_model),
+        "temp_attn": init_mha(k1, d_model, num_heads, d_attn=attn_dim, qk_norm=True),
+        "field_norm": init_rmsnorm(d_model),
+        "field_attn": init_mha(k2, d_model, num_heads, d_attn=attn_dim, qk_norm=True),
+        "ffn_norm": init_rmsnorm(d_model),
+        "ffn": init_swiglu(k3, d_model, d_ff),
+    }
+    if with_v2_coupling:
+        d_bot = max(32, d_model // 2)
+        blk["couple_norm"] = init_rmsnorm(d_model)
+        blk["matchup_in"] = init_linear(k4, 5 * d_model, d_bot)
+        blk["matchup_out"] = init_linear(k5, d_bot, d_model, scale=0.5, bias=False)
+        blk["mv_couple_in"] = init_linear(k6, 3 * d_model, d_bot)
+        blk["mv_couple_out"] = init_linear(k7, d_bot, d_model, scale=0.5, bias=False)
+        blk["mv_couple_gate"] = init_linear(k8, d_model, d_model, scale=0.5, bias=True)
+    return blk
 
 
 def init_cross_attn_block(
@@ -382,6 +456,7 @@ __all__ = [
     "AdamWState",
     "adamw_init",
     "adamw_update",
+    "apply_rope",
     "count_params",
     "cross_attn_block",
     "embed",
@@ -389,6 +464,7 @@ __all__ = [
     "gru_cell",
     "init_cross_attn_block",
     "init_embedding",
+    "init_ftt_block",
     "init_gru_cell",
     "init_linear",
     "init_mha",

@@ -32,7 +32,10 @@ import pokax
 from pokax.common.constants import OBS_SCHEMA_VERSION, default_teams_dir
 from pokax.rl import (
     EVAL_BASE_SEED,
+    VALID_ARCHS,
     VALID_CRITIC_HISTORY_MODES,
+    VALID_FTT_TOPOLOGIES,
+    VALID_KV_DTYPES,
     BattleNetConfig,
     DoubleBufferedVecRunner,
     RNaDActor,
@@ -57,11 +60,31 @@ def main() -> None:
     parser.add_argument("--d-model", type=int, default=128, help="Entity Transformer hidden dim")
     parser.add_argument("--num-layers", type=int, default=3, help="Entity Transformer depth")
     parser.add_argument("--num-heads", type=int, default=4, help="Attention heads")
+    parser.add_argument("--arch", choices=VALID_ARCHS, default="gru", help="Actor temporal backbone: gru | ftt")
+    parser.add_argument("--ftt-window", type=int, default=32, help="FTT temporal sliding window W")
+    parser.add_argument(
+        "--ftt-attn-dim",
+        type=int,
+        default=None,
+        help="FTT attention projection dim (default: d_model)",
+    )
+    parser.add_argument(
+        "--ftt-kv-dtype",
+        choices=VALID_KV_DTYPES,
+        default="float32",
+        help="FTT KV cache storage dtype: float32 | bfloat16",
+    )
+    parser.add_argument(
+        "--ftt-topology",
+        choices=VALID_FTT_TOPOLOGIES,
+        default="v2",
+        help="FTT token topology: v1 (M0 17-tok) | v2 (M1 20-tok linked)",
+    )
     parser.add_argument(
         "--critic-history-mode",
         choices=VALID_CRITIC_HISTORY_MODES,
-        default="gru",
-        help="Critic history conditioning: none | gru | actor_carry",
+        default=None,
+        help="Critic history conditioning: none | gru | actor_carry (default: actor_carry for ftt, gru for gru)",
     )
     parser.add_argument("--lr", type=float, default=3e-4, help="Actor AdamW learning rate")
     parser.add_argument("--critic-lr", type=float, default=None, help="Critic AdamW learning rate")
@@ -137,6 +160,11 @@ def main() -> None:
     team_pool: List[str] = load_team_dir(train_dir)
     print(f"[Teams] loaded {len(team_pool)} train teams from {train_dir} | vocab={vocab}")
 
+    critic_history_mode = (
+        args.critic_history_mode
+        if args.critic_history_mode is not None
+        else ("actor_carry" if args.arch == "ftt" else "gru")
+    )
     net_cfg = BattleNetConfig(
         ordered_preview=True,
         d_model=args.d_model,
@@ -145,7 +173,12 @@ def main() -> None:
         critic_d_model=args.d_model,
         critic_num_heads=args.num_heads,
         critic_num_layers=args.num_layers,
-        critic_history_mode=args.critic_history_mode,
+        critic_history_mode=critic_history_mode,
+        arch=args.arch,
+        ftt_window=args.ftt_window,
+        ftt_attn_dim=args.ftt_attn_dim,
+        ftt_kv_dtype=args.ftt_kv_dtype,
+        ftt_topology=args.ftt_topology,
     )
     rnad_cfg = RNaDConfig(
         eta=args.eta,
@@ -174,8 +207,13 @@ def main() -> None:
     else:
         state = init_rnad_state(k_bat, vocab, net_cfg, num_envs=args.num_envs)
 
+    arch_desc = (
+        f"ftt[{net_cfg.ftt_topology}](W={net_cfg.ftt_window},kv={net_cfg.ftt_kv_dtype})"
+        if net_cfg.arch == "ftt"
+        else "gru"
+    )
     print(
-        f"[Models] UnifiedActor={count_params(state.params['actor']):,} params | "
+        f"[Models] UnifiedActor[{arch_desc}]={count_params(state.params['actor']):,} params | "
         f"PrivCritic({net_cfg.critic_history_mode})={count_params(state.params['critic']):,} params"
     )
 

@@ -36,6 +36,7 @@ import jax.numpy as jnp
 from pokax.common.constants import OBS_SCHEMA_VERSION
 from pokax.rl.dex_features import DexStaticTables, DexVocabSizes
 from pokax.rl.model import (
+    ActorCarry,
     BattleNetConfig,
     actor_scan,
     actor_step,
@@ -55,6 +56,7 @@ from pokax.rl.nn import (
 from pokax.singles_63.constants import CANONICAL_60_INDICES
 
 CHECKPOINT_VERSION = 3
+INFERENCE_CHECKPOINT_FORMAT = "actor_only"
 CANONICAL_60_TO_FULL_120_JNP = jnp.asarray(CANONICAL_60_INDICES, dtype=jnp.int32)
 
 
@@ -88,9 +90,9 @@ class RNaDState(NamedTuple):
     params_prev_: Dict[str, Any]
     opt_actor: AdamWState
     opt_critic: AdamWState
-    carry_online: jnp.ndarray  # (B, 2, d_model)
-    carry_prev: jnp.ndarray  # (B, 2, d_model)
-    carry_prev_: jnp.ndarray  # (B, 2, d_model)
+    carry_online: ActorCarry  # (B, 2, d_model) or FTTCache
+    carry_prev: ActorCarry  # (B, 2, d_model) or FTTCache
+    carry_prev_: ActorCarry  # (B, 2, d_model) or FTTCache
     carry_critic: jnp.ndarray  # (B, 2, critic_d_model)
     carry_critic_target: jnp.ndarray  # (B, 2, critic_d_model)
     step: jnp.ndarray  # int32 scalar
@@ -138,9 +140,9 @@ def init_rnad_state(
         params_prev_=copy_fn(params),
         opt_actor=adamw_init(params["actor"]),
         opt_critic=adamw_init(params["critic"]),
-        carry_online=jnp.array(h0),
-        carry_prev=jnp.array(h0),
-        carry_prev_=jnp.array(h0),
+        carry_online=copy_fn(h0),
+        carry_prev=copy_fn(h0),
+        carry_prev_=copy_fn(h0),
         carry_critic=jnp.array(hc0),
         carry_critic_target=jnp.array(hc0),
         step=jnp.asarray(0, dtype=jnp.int32),
@@ -196,7 +198,7 @@ def _preview_mask(obs, config):
 
 def sample_step(
     actor_params: Dict[str, Any],
-    carry: jnp.ndarray,
+    carry: ActorCarry,
     obs: Dict[str, jnp.ndarray],
     phase: jnp.ndarray,
     needs_action: jnp.ndarray,
@@ -206,7 +208,7 @@ def sample_step(
     *,
     explore_eps: float = 0.05,
     preview_explore_eps: float = 0.10,
-) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+) -> Tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, ActorCarry]:
     """Unified Team Preview + Battle sampler for `(B, 2)` environments.
 
     Returns:
@@ -425,6 +427,7 @@ def rnad_update(
         )
         carries_sg = jax.lax.stop_gradient(on_carries)
         final_carry_sg = jax.lax.stop_gradient(final_carry_online)
+        boot_actor_summary = jnp.where(batch.done[-1, :, None, None], 0.0, carries_sg[-1])
 
         # Target critic values (no grad into actor OR target critic)
         v_tgt, final_carry_critic_target = critic_scan_fn(
@@ -443,7 +446,7 @@ def rnad_update(
             batch.last_priv_obs,
             dex,
             net_cfg,
-            actor_carry=final_carry_sg,
+            actor_carry=boot_actor_summary,
         )
         v_tgt = jax.lax.stop_gradient(v_tgt)
         v_boot = jax.lax.stop_gradient(v_boot)
@@ -632,8 +635,12 @@ def rnad_update(
         lambda cur, prev: jnp.where(should_rotate, prev, cur), state.params_prev_, state.params_prev
     )
     new_carry_online = final_carry_online
-    new_carry_prev = jnp.where(should_rotate, final_carry_online, final_carry_prev)
-    new_carry_prev_ = jnp.where(should_rotate, final_carry_prev, final_carry_prev2)
+    new_carry_prev = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(should_rotate, a, b), final_carry_online, final_carry_prev
+    )
+    new_carry_prev_ = jax.tree_util.tree_map(
+        lambda a, b: jnp.where(should_rotate, a, b), final_carry_prev, final_carry_prev2
+    )
     new_m_step = state.m_step + should_rotate.astype(jnp.int32)
 
     new_state = RNaDState(
@@ -720,6 +727,10 @@ def load_rnad_checkpoint(
 
     h0 = init_carry((int(num_envs), 2), cfg)
     hc0 = init_critic_carry((int(num_envs), 2), cfg)
+
+    def copy_fn(tree: Any) -> Any:
+        return jax.tree_util.tree_map(jnp.array, tree)
+
     state = RNaDState(
         params=data["params"],
         params_target=data["params_target"],
@@ -727,9 +738,9 @@ def load_rnad_checkpoint(
         params_prev_=data["params_prev_"],
         opt_actor=_dict_to_opt(data["opt_actor"]),
         opt_critic=_dict_to_opt(data["opt_critic"]),
-        carry_online=jnp.array(h0),
-        carry_prev=jnp.array(h0),
-        carry_prev_=jnp.array(h0),
+        carry_online=copy_fn(h0),
+        carry_prev=copy_fn(h0),
+        carry_prev_=copy_fn(h0),
         carry_critic=jnp.array(hc0),
         carry_critic_target=jnp.array(hc0),
         step=jnp.asarray(data["step"], dtype=jnp.int32),
@@ -738,15 +749,79 @@ def load_rnad_checkpoint(
     return state, meta
 
 
+def save_actor_checkpoint(
+    path: str | Path,
+    actor_params: Dict[str, Any],
+    *,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> Path:
+    """Save an inference-only checkpoint containing only `actor` weights and metadata."""
+    meta = dict(metadata or {})
+    meta.setdefault("checkpoint_version", CHECKPOINT_VERSION)
+    meta.setdefault("obs_schema_version", OBS_SCHEMA_VERSION)
+    meta["checkpoint_format"] = INFERENCE_CHECKPOINT_FORMAT
+    return save_checkpoint(path, {"actor": actor_params}, metadata=meta)
+
+
+def load_actor_checkpoint(
+    path: str | Path,
+    *,
+    use_target: bool = True,
+    require_schema_version: Optional[int] = OBS_SCHEMA_VERSION,
+) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """Load `actor` weights from either an `actor_only` or full R-NaD checkpoint."""
+    data, meta = load_checkpoint(path)
+    if require_schema_version is not None:
+        got_schema = meta.get("obs_schema_version")
+        if got_schema != require_schema_version:
+            raise ValueError(
+                f"Checkpoint {path} has obs_schema_version={got_schema!r}, "
+                f"expected {require_schema_version!r}"
+            )
+    if meta.get("checkpoint_format") == INFERENCE_CHECKPOINT_FORMAT or (
+        "actor" in data and "params" not in data and "params_target" not in data
+    ):
+        if "actor" not in data:
+            raise ValueError(f"Inference checkpoint {path} is missing top-level 'actor' params")
+        return data["actor"], meta
+    key = "params_target" if use_target else "params"
+    if key not in data or "actor" not in data[key]:
+        raise ValueError(f"Checkpoint {path} is missing '{key}/actor' params")
+    return data[key]["actor"], meta
+
+
+def export_actor_checkpoint(
+    src: str | Path,
+    dst: str | Path,
+    *,
+    use_target: bool = True,
+    require_schema_version: Optional[int] = OBS_SCHEMA_VERSION,
+) -> Path:
+    """Extract only inference `actor` weights from a full R-NaD checkpoint into a slim `.npz`."""
+    actor_params, meta = load_actor_checkpoint(
+        src,
+        use_target=use_target,
+        require_schema_version=require_schema_version,
+    )
+    export_meta = dict(meta)
+    export_meta["checkpoint_format"] = INFERENCE_CHECKPOINT_FORMAT
+    export_meta["exported_from_use_target"] = bool(use_target)
+    return save_checkpoint(dst, {"actor": actor_params}, metadata=export_meta)
+
+
 __all__ = [
     "CANONICAL_60_TO_FULL_120_JNP",
     "CHECKPOINT_VERSION",
+    "INFERENCE_CHECKPOINT_FORMAT",
     "RNaDConfig",
     "RNaDState",
     "RolloutBatch",
+    "export_actor_checkpoint",
     "init_rnad_state",
+    "load_actor_checkpoint",
     "load_rnad_checkpoint",
     "rnad_update",
     "sample_step",
+    "save_actor_checkpoint",
     "save_rnad_checkpoint",
 ]

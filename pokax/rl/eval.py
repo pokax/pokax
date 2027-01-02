@@ -9,7 +9,7 @@ from pokax.arena import Actor, Arena, SplitActor
 from pokax.common.constants import OBS_SCHEMA_VERSION
 from pokax.rl.dex_features import build_dex_tables
 from pokax.rl.model import BattleNetConfig
-from pokax.rl.rnad import load_rnad_checkpoint
+from pokax.rl.rnad import load_actor_checkpoint
 from pokax.rl.runner import RNaDActor
 from pokax.singles_63.players import MaxDamageBattleActor, RandomBattleActor, RandomPreviewActor
 
@@ -48,17 +48,18 @@ def make_actor_from_checkpoint(
     temperature: float = 1.0,
     require_schema_version: Optional[int] = OBS_SCHEMA_VERSION,
 ) -> RNaDActor:
-    """Load a unified R-NaD checkpoint into a playable `RNaDActor` (validating `obs_schema_version`)."""
+    """Load an `actor_only` or full R-NaD checkpoint into a playable `RNaDActor`."""
     dex_tables, _ = build_dex_tables(env.dex)
-    state, meta = load_rnad_checkpoint(
+    actor_params, meta = load_actor_checkpoint(
         path,
-        num_envs=1,
+        use_target=use_target,
         require_schema_version=require_schema_version,
     )
+    if "net_cfg" not in meta:
+        raise ValueError(f"Checkpoint {path} metadata lacks 'net_cfg'")
     net_cfg = BattleNetConfig(**meta["net_cfg"])
-    battle_params = state.params_target if use_target else state.params
     return RNaDActor(
-        battle_params["actor"], dex_tables, net_cfg, greedy=greedy, temperature=temperature
+        actor_params, dex_tables, net_cfg, greedy=greedy, temperature=temperature
     )
 
 

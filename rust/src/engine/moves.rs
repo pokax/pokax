@@ -398,7 +398,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             || (self.state.sides[side].pokemon[mon_id as usize].uproar_turns > 0
                 && mv.rule == MoveRule::Uproar)
             || self.state.sides[side].pokemon[mon_id as usize].two_turn_move_idx == Some(move_idx);
-        self.pending_pp_refund = 0;
+        self.pending_move_free_pp = false;
         if let Some(slot) = move_slot {
             // Mid-turn PP depletion (`Spite` / `Eerie Spell`): if PP dropped to 0 before this move runs, `cant|nopp`!
             if !is_continuing_lock
@@ -447,7 +447,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                 mon.move_used_mask |= 1u8 << slot;
             }
             if is_continuing_lock {
-                self.pending_pp_refund = if opp_pressure { 2 } else { 1 };
+                self.pending_move_free_pp = true;
             }
         } else if is_struggle {
             let mon = &mut self.state.sides[side].pokemon[mon_id as usize];
@@ -464,7 +464,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             opp_pending_move,
             None,
         );
-        self.pending_pp_refund = 0;
+        self.pending_move_free_pp = false;
         self.check_leppa_berry(side);
         // Exact Showdown `runEvent('AfterMove')`: `charge` and `lockedmove` share `(ord=false, pri=0, sub=2)`!
         if !self.state.sides[side].pokemon[mon_id as usize].fainted
@@ -1178,11 +1178,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             };
             if let Some(called_idx) = called_opt {
                 self.emit_move(side, mon_id, move_idx, Some(side), false, false);
-                let called_opp_pressure = self.state.sides[opp]
-                    .active_mon(0)
-                    .is_some_and(|p| !p.fainted && p.ability_id(&self.dex) == "pressure")
-                    && dex.moves[called_idx].triggers_pressure;
-                self.pending_pp_refund = if called_opp_pressure { 2 } else { 1 };
+                self.pending_move_free_pp = true;
                 let sub_flags = self.execute_move_inner(
                     dex,
                     side,
@@ -1193,7 +1189,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                     opp_pending_move,
                     Some((caller_slot, caller_prio, caller_prankster)),
                 );
-                self.pending_pp_refund = 0;
+                self.pending_move_free_pp = false;
                 // Exact Showdown: outer `Sleep Talk` / `Copycat` completes `hitStepMoveHitLoop` (2x `eachEvent('Update')`,
                 // both post-faint since the inner called move already resolved faints!).
                 self.each_event_update();

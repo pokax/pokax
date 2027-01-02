@@ -1,4 +1,4 @@
-"""Structured entity-centric observation decoder for 6-choose-3 Singles (`OBS_SCHEMA_VERSION = 2`).
+"""Structured entity-centric observation decoder for 6-choose-3 Singles (`OBS_SCHEMA_VERSION = 3`).
 
 Mirrors Mahjax's `Dict[str, Array]` observation discipline with zero-copy NumPy buffer views
 and optional direct conversion to `jax.Array`.

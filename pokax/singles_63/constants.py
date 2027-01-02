@@ -23,6 +23,7 @@ from pokax.common.constants import (
     MOVE_PHYSICS_DIM,
     NUM_PLAYERS,
     OBS_SCHEMA_VERSION,
+    ObsFeatureMask,
 )
 
 ACTIVE_SLOTS: Final[int] = 1
@@ -81,6 +82,7 @@ __all__ = [
     "MOVE_PHYSICS_DIM",
     "NUM_PLAYERS",
     "OBS_SCHEMA_VERSION",
+    "ObsFeatureMask",
     "PREVIEW_ACTION_DIM",
     "PREVIEW_ORDERS",
     "TEAM_SIZE",

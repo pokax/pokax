@@ -16,9 +16,10 @@ use crate::dex::{
     Dex, ABILITY_STATIC_DIM, ITEM_STATIC_DIM, MOVE_STATIC_DIM, NUM_TYPES, SPECIES_STATIC_DIM,
 };
 use crate::encode::{
-    encode_privileged, encode_tracker, EncodedObs, EVENT_FEATS_FLAT, EVENT_IDS_FLAT, GLOBAL_DIM,
-    MON_ENTITIES_FLAT, MON_FEAT_DIM, MON_IDS_FLAT, MON_ID_DIM, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM,
-    MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT, OBS_SCHEMA_VERSION,
+    build_upper_layer_snapshot_json, encode_privileged, encode_tracker_masked, obs_mask,
+    EncodedObs, EVENT_FEATS_FLAT, EVENT_IDS_FLAT, GLOBAL_DIM, MON_ENTITIES_FLAT, MON_FEAT_DIM,
+    MON_IDS_FLAT, MON_ID_DIM, MOVE_ENTITIES_FLAT, MOVE_FEAT_DIM, MOVE_IDS_FLAT, MOVE_PHYSICS_FLAT,
+    OBS_SCHEMA_VERSION,
 };
 use crate::engine::BattleEngine;
 use crate::physics::MOVE_PHYSICS_DIM;
@@ -31,7 +32,10 @@ use crate::pkai::{
 };
 use crate::rng::Rng;
 use crate::ruleset::{RulesetConfig, RulesetSpec};
-use crate::tracker::{Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM, EVENT_TYPE_VOCAB};
+use crate::tracker::{
+    PpKnowledge, PpTrackingPolicy, Tracker, EVENT_FEAT_DIM, EVENT_HISTORY_LEN, EVENT_ID_DIM,
+    EVENT_TYPE_VOCAB,
+};
 
 fn f32_to_bytearray<'py>(py: Python<'py>, data: &[f32]) -> PyResult<Bound<'py, PyByteArray>> {
     let nbytes = std::mem::size_of_val(data);
@@ -492,12 +496,30 @@ impl PyBattleEngine {
             .map_err(|e| PyValueError::new_err(e.to_string()))
     }
 
-    fn observe_raw<'py>(&self, py: Python<'py>, side: usize) -> PyResult<Bound<'py, PyDict>> {
+    #[pyo3(signature = (side, mask = obs_mask::ALL))]
+    fn observe_raw<'py>(
+        &self,
+        py: Python<'py>,
+        side: usize,
+        mask: u32,
+    ) -> PyResult<Bound<'py, PyDict>> {
         if side >= 2 {
             return Err(PyValueError::new_err("side must be 0 or 1"));
         }
-        let obs = encode_tracker(&self.inner.trackers[side], &self.inner.dex);
+        let obs = encode_tracker_masked(&self.inner.trackers[side], &self.inner.dex, mask);
         encoded_obs_to_pydict(py, &obs)
+    }
+
+    #[pyo3(signature = (side, mask = obs_mask::ALL))]
+    fn upper_layer_snapshot_json(&self, side: usize, mask: u32) -> PyResult<String> {
+        if side >= 2 {
+            return Err(PyValueError::new_err("side must be 0 or 1"));
+        }
+        Ok(build_upper_layer_snapshot_json(
+            &self.inner.trackers[side],
+            &self.inner.dex,
+            mask,
+        ))
     }
 
     fn observe_privileged_raw<'py>(
@@ -659,14 +681,63 @@ pub struct PyTracker {
 #[pymethods]
 impl PyTracker {
     #[new]
-    fn new(dex: &PyDex, viewer_side: usize) -> PyResult<Self> {
+    #[pyo3(signature = (dex, viewer_side, pp_policy = "ruleset_aware"))]
+    fn new(dex: &PyDex, viewer_side: usize, pp_policy: &str) -> PyResult<Self> {
         if viewer_side >= 2 {
             return Err(PyValueError::new_err("viewer_side must be 0 or 1"));
         }
+        let policy = match pp_policy {
+            "ruleset_aware" => PpTrackingPolicy::RulesetAware,
+            "protocol_only" => PpTrackingPolicy::ProtocolOnly,
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "pp_policy must be 'ruleset_aware' or 'protocol_only', got '{other}'"
+                )));
+            }
+        };
         Ok(Self {
             dex: Arc::clone(&dex.inner),
-            inner: Tracker::new(viewer_side),
+            inner: Tracker::with_policy(viewer_side, policy),
         })
+    }
+
+    #[getter]
+    fn pp_policy(&self) -> &'static str {
+        match self.inner.pp_policy {
+            PpTrackingPolicy::RulesetAware => "ruleset_aware",
+            PpTrackingPolicy::ProtocolOnly => "protocol_only",
+        }
+    }
+
+    /// Inspect the canonical `Mon -> MoveSlot -> PpKnowledge` projection maintained by `Tracker`.
+    fn move_pp_states<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyList>> {
+        let out = PyList::empty(py);
+        for (rel_side, side) in self.inner.sides.iter().enumerate() {
+            for mon in side.mons.iter().take(side.team_len.min(6)) {
+                for (slot, mv) in mon.moves.iter().enumerate() {
+                    let Some(midx) = mv.move_idx else {
+                        continue;
+                    };
+                    let d = PyDict::new(py);
+                    d.set_item("rel_side", rel_side)?;
+                    d.set_item("mon_id", mon.mon_id)?;
+                    d.set_item("slot", slot)?;
+                    d.set_item("move_id", self.dex.moves[midx].id.as_str())?;
+                    let (kind, cur, max) = match mv.pp_state {
+                        PpKnowledge::Unknown => ("unknown", None, None),
+                        PpKnowledge::Exact { cur, max } => ("exact", Some(cur), Some(max)),
+                        PpKnowledge::UpperBound { max_remaining, max } => {
+                            ("upper_bound", Some(max_remaining), Some(max))
+                        }
+                    };
+                    d.set_item("kind", kind)?;
+                    d.set_item("cur", cur)?;
+                    d.set_item("max", max)?;
+                    out.append(d)?;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Mortal-style single-line update: parses JSON with strict bound checks in Rust
@@ -704,9 +775,15 @@ impl PyTracker {
             .map_err(PyValueError::new_err)
     }
 
-    fn observe_raw<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-        let obs = encode_tracker(&self.inner, &self.dex);
+    #[pyo3(signature = (mask = obs_mask::ALL))]
+    fn observe_raw<'py>(&self, py: Python<'py>, mask: u32) -> PyResult<Bound<'py, PyDict>> {
+        let obs = encode_tracker_masked(&self.inner, &self.dex, mask);
         encoded_obs_to_pydict(py, &obs)
+    }
+
+    #[pyo3(signature = (mask = obs_mask::ALL))]
+    fn upper_layer_snapshot_json(&self, mask: u32) -> String {
+        build_upper_layer_snapshot_json(&self.inner, &self.dex, mask)
     }
 }
 
@@ -1599,6 +1676,21 @@ fn core_module(py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("MOVE_STATIC_DIM", MOVE_STATIC_DIM)?;
     m.add("ITEM_STATIC_DIM", ITEM_STATIC_DIM)?;
     m.add("ABILITY_STATIC_DIM", ABILITY_STATIC_DIM)?;
+    m.add("OBS_MASK_GLOBAL_FIELD", obs_mask::GLOBAL_FIELD)?;
+    m.add("OBS_MASK_OWN_EXACT_STATS", obs_mask::OWN_EXACT_STATS)?;
+    m.add("OBS_MASK_ENTITY_IDENTITY", obs_mask::ENTITY_IDENTITY)?;
+    m.add("OBS_MASK_TACTICAL_VOLATILES", obs_mask::TACTICAL_VOLATILES)?;
+    m.add("OBS_MASK_MOVE_CATALOG", obs_mask::MOVE_CATALOG)?;
+    m.add("OBS_MASK_OWN_PP", obs_mask::OWN_PP)?;
+    m.add("OBS_MASK_OPP_PP", obs_mask::OPP_PP)?;
+    m.add("OBS_MASK_SPEED_BOUNDS", obs_mask::SPEED_BOUNDS)?;
+    m.add("OBS_MASK_DAMAGE_PHYSICS", obs_mask::DAMAGE_PHYSICS)?;
+    m.add("OBS_MASK_EVENT_HISTORY", obs_mask::EVENT_HISTORY)?;
+    m.add("OBS_MASK_ALL", obs_mask::ALL)?;
+    m.add("OBS_MASK_PROTOCOL_ONLY", obs_mask::PROTOCOL_ONLY)?;
+    m.add("OBS_MASK_NO_DAMAGE_PRED", obs_mask::NO_DAMAGE_PRED)?;
+    m.add("OBS_MASK_NO_SPEED_PRED", obs_mask::NO_SPEED_PRED)?;
+    m.add("OBS_MASK_NO_PHYSICS", obs_mask::NO_PHYSICS)?;
     register_pkai_submodule(py, m)?;
     Ok(())
 }

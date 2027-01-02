@@ -10,7 +10,7 @@ import numpy as np
 
 from pokax._core import BattleEngine, Dex, VecEngine
 from pokax.common.config import RulesetConfig
-from pokax.common.constants import NUM_PLAYERS, Phase, format_json_path
+from pokax.common.constants import NUM_PLAYERS, ObsFeatureMask, Phase, format_json_path
 from pokax.core import Env, EnvId, StepResult, VecEnv
 
 _DEX_CACHE: Dict[str, Dex] = {}
@@ -133,9 +133,24 @@ class PokeEnv(Env):
             winner=eng.winner,
         )
 
-    def observe(self, side: int, *, as_jax: bool = False) -> Dict[str, Any]:
-        raw = self.engine.observe_raw(side)
+    def observe(
+        self,
+        side: int,
+        *,
+        as_jax: bool = False,
+        mask: int = ObsFeatureMask.ALL,
+    ) -> Dict[str, Any]:
+        raw = self.engine.observe_raw(side, int(mask))
         return self.observation.decode_single_obs(raw, as_jax=as_jax)
+
+    def upper_layer_snapshot(
+        self,
+        side: int,
+        *,
+        mask: int = ObsFeatureMask.ALL,
+    ) -> Dict[str, Any]:
+        """Structured, mask-gated semantic view of all legally available upper-layer channels."""
+        return json.loads(self.engine.upper_layer_snapshot_json(side, int(mask)))
 
     def observe_privileged(self, side: int, *, as_jax: bool = False) -> Dict[str, Any]:
         """Full omniscient view for centralized critics / BeliefNet supervision ONLY."""

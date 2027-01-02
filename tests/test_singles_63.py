@@ -14,7 +14,7 @@ from pokax._core import Tracker
 
 import pokax
 from pokax.arena import Arena, SplitActor
-from pokax.common.constants import Phase, ViewerIdx
+from pokax.common.constants import ObsFeatureMask, Phase, ViewerIdx
 from pokax.common.ps_bridge import ShowdownRefClient, run_pkai_match_on_showdown
 from pokax.pkai import (
     PKAI_VERSION,
@@ -1054,6 +1054,171 @@ def test_m5_three_way_tracker_obs_parity() -> None:
 
                 client.call({"cmd": "close", "id": bid})
     assert total_decision_checks >= 200
+
+
+def test_three_layer_pp_pipeline_policies_and_orthogonal_encoding():
+    """Verify Layer 1 (pure factual adapter) -> Layer 2 (Tracker PpKnowledge/policy) -> Layer 3 (v3 encoder)."""
+    dex = pokax.make("champions_singles_regmd").dex
+    adapter = ShowdownAdapter(0, "gen9championsbssregmd", False)
+    logs = [
+        "|poke|p1|Corviknight, L50, M",
+        "|poke|p2|Clefable, L50, F",
+        "|teampreview|1",
+        "|switch|p1a: Corviknight|Corviknight, L50, M|205/205",
+        "|-ability|p1a: Corviknight|Pressure",
+        "|switch|p2a: Clefable|Clefable, L50, F|100/100",
+        "|turn|1",
+        "|move|p2a: Clefable|Moonblast|p1a: Corviknight",
+        "|move|p2a: Clefable|Moonblast|p1a: Corviknight|[from] lockedmove",
+        "|-activate|p2a: Clefable|move: Grudge|Moonblast",
+    ]
+    req_json = json.dumps(
+        {
+            "active": [
+                {
+                    "moves": [
+                        {
+                            "move": "Roost",
+                            "id": "roost",
+                            "pp": 8,
+                            "maxpp": 8,
+                            "target": "self",
+                            "disabled": False,
+                        }
+                    ]
+                }
+            ],
+            "side": {
+                "name": "P1",
+                "id": "p1",
+                "pokemon": [
+                    {
+                        "ident": "p1: Corviknight",
+                        "details": "Corviknight, L50, M",
+                        "condition": "205/205",
+                        "active": True,
+                        "stats": {"atk": 107, "def": 125, "spa": 73, "spd": 105, "spe": 87},
+                        "moves": ["roost"],
+                        "baseAbility": "pressure",
+                        "item": "",
+                    }
+                ],
+            },
+        }
+    )
+
+    events_json = adapter.parse_protocol_json(logs, req_json)
+    events = [json.loads(line) for line in events_json]
+    # Layer 1: pure factual free_pp on lockedmove continuation, no fake positive PpChange refund.
+    moonblast_moves = [e for e in events if e["type"] == "move" and e["move"] == "moonblast"]
+    assert len(moonblast_moves) == 2
+    assert moonblast_moves[0].get("free_pp", False) is False
+    assert moonblast_moves[1].get("free_pp", False) is True
+    assert not any(
+        e["type"] == "pp_change" and e["move"] == "moonblast" and e["delta"] > 0 for e in events
+    )
+
+    # Layer 2 & 3: RulesetAware tracks exact ChampionsCap20 PP & orthogonally encodes 0 PP vs Unknown.
+    t_aware = Tracker(dex, 0, pp_policy="ruleset_aware")
+    assert t_aware.pp_policy == "ruleset_aware"
+    for line in events_json[:-1]:
+        t_aware.update(line)
+    # Feed all events including Request & Grudge
+    t_aware.update(events_json[-1])
+
+    states_aware = {(s["rel_side"], s["move_id"]): s for s in t_aware.move_pp_states()}
+    assert states_aware[(0, "roost")]["kind"] == "exact"
+    assert states_aware[(0, "roost")]["cur"] == 8
+    assert states_aware[(1, "moonblast")]["kind"] == "exact"
+    assert states_aware[(1, "moonblast")]["cur"] == 0
+    assert states_aware[(1, "moonblast")]["max"] == 16
+
+    obs_aware = decode_single_obs(t_aware.observe_raw())
+    assert obs_aware["move_entities"].shape == (2, 6, 4, 15)
+    depleted = obs_aware["move_entities"][1, 0, 0]
+    unrevealed = obs_aware["move_entities"][1, 0, 1]
+    assert depleted[0] == 1.0 and depleted[1] == 0.0
+    assert depleted[12] == 1.0 and depleted[13] == 0.0 and depleted[14] == 1.0
+    assert unrevealed[0] == 0.0 and unrevealed[12] == 0.0 and unrevealed[14] == 0.0
+
+    # Layer 2 & 3: ProtocolOnly keeps opponent PP Unknown while keeping own Request PP Exact.
+    t_proto = Tracker(dex, 0, pp_policy="protocol_only")
+    assert t_proto.pp_policy == "protocol_only"
+    for line in events_json:
+        t_proto.update(line)
+    states_proto = {(s["rel_side"], s["move_id"]): s for s in t_proto.move_pp_states()}
+    assert states_proto[(0, "roost")]["kind"] == "exact"
+    assert states_proto[(1, "moonblast")]["kind"] == "unknown"
+    assert states_proto[(1, "moonblast")]["cur"] is None
+    obs_proto = decode_single_obs(t_proto.observe_raw())
+    opp_proto = obs_proto["move_entities"][1, 0, 0]
+    assert opp_proto[0] == 1.0 and opp_proto[1] == 0.0
+    assert opp_proto[12] == 0.0 and opp_proto[13] == 0.0 and opp_proto[14] == 0.0
+
+
+def test_obs_feature_mask_controls_tensors_and_upper_layer_snapshot():
+    """Verify ObsFeatureMask gates both fixed-shape tensors and structured upper-layer snapshots."""
+    import pokax._core as core
+
+    assert int(ObsFeatureMask.ALL) == core.OBS_MASK_ALL
+    assert int(ObsFeatureMask.PROTOCOL_ONLY) == core.OBS_MASK_PROTOCOL_ONLY
+    assert int(ObsFeatureMask.NO_DAMAGE_PRED) == core.OBS_MASK_NO_DAMAGE_PRED
+    assert int(ObsFeatureMask.NO_SPEED_PRED) == core.OBS_MASK_NO_SPEED_PRED
+
+    team_dir = Path(__file__).resolve().parent.parent / "pokax" / "data" / "teams" / "regmd_eval"
+    t1 = (team_dir / "01_eval_mega_gengar_core.txt").read_text(encoding="utf-8")
+    t2 = (team_dir / "02_eval_mega_tyranitar_balance.txt").read_text(encoding="utf-8")
+
+    env = pokax.make("champions_singles_regmd")
+    env.reset(t1, t2, seed=42)
+    # Advance past Team Preview into Turn 1 so both active mons and damage/speed physics exist.
+    env.step((0, 0))
+
+    obs_all = env.observe(0, mask=ObsFeatureMask.ALL)
+    obs_no_dmg = env.observe(0, mask=ObsFeatureMask.NO_DAMAGE_PRED)
+    obs_no_spe = env.observe(0, mask=ObsFeatureMask.NO_SPEED_PRED)
+    obs_proto = env.observe(0, mask=ObsFeatureMask.PROTOCOL_ONLY)
+    obs_none = env.observe(0, mask=ObsFeatureMask.NONE)
+
+    # Damage physics masked off while speed columns [10..12] stay intact
+    assert np.all(obs_no_dmg["move_physics"][:, :10] == 0.0)
+    np.testing.assert_array_equal(obs_no_dmg["move_physics"][:, 10:], obs_all["move_physics"][:, 10:])
+
+    # Speed bounds masked off while damage columns [0..10] stay intact
+    assert np.all(obs_no_spe["pokemon_entities"][:, :, 34:36] == 0.0)
+    assert np.all(obs_no_spe["move_physics"][:, 10:] == 0.0)
+    np.testing.assert_array_equal(obs_no_spe["move_physics"][:, :10], obs_all["move_physics"][:, :10])
+
+    # PROTOCOL_ONLY clears physics + opponent PP while preserving own PP and legal action masks
+    assert np.all(obs_proto["move_physics"] == 0.0)
+    assert np.all(obs_proto["move_entities"][1, :, :, 1] == 0.0)
+    np.testing.assert_array_equal(obs_proto["move_entities"][0], obs_all["move_entities"][0])
+    np.testing.assert_array_equal(obs_proto["battle_mask"], obs_all["battle_mask"])
+
+    # NONE still preserves legal action masks & phase
+    assert obs_none["phase"] == obs_all["phase"]
+    np.testing.assert_array_equal(obs_none["battle_mask"], obs_all["battle_mask"])
+    assert np.all(obs_none["global"][8:] == 0.0)
+    assert np.all(obs_none["event_ids"] == 0)
+
+    # Structured upper-layer snapshot respects the exact same mask bits
+    snap_all = env.upper_layer_snapshot(0, mask=ObsFeatureMask.ALL)
+    assert snap_all["global_field"] is not None
+    assert snap_all["speed_matchup"] is not None
+    assert snap_all["damage_physics"] is not None and len(snap_all["damage_physics"]) > 0
+    assert snap_all["teams"]["opp_unrevealed_bring_slots"] == 2
+    assert snap_all["teams"]["own"][0]["exact_stats"] is not None
+
+    snap_proto = env.upper_layer_snapshot(0, mask=ObsFeatureMask.PROTOCOL_ONLY)
+    assert snap_proto["damage_physics"] is None
+    assert snap_proto["speed_matchup"] is None
+    assert snap_proto["global_field"] is not None
+    assert snap_proto["teams"]["own"][0]["moves"][0]["pp"]["kind"] == "exact"
+
+    snap_no_stats = env.upper_layer_snapshot(0, mask=ObsFeatureMask.ALL & ~ObsFeatureMask.OWN_EXACT_STATS)
+    assert snap_no_stats["teams"]["own"][0]["exact_stats"] is None
+
+
 
 
 

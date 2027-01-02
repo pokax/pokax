@@ -196,7 +196,7 @@ pub struct BattleCore<const TRACKERS: usize> {
     pub(super) queue_has_more: bool,
     pub(super) pending_instruct_side: Option<usize>,
     /// Restore the next Move event's automatic PP deduction for a called or locked move.
-    pub(super) pending_pp_refund: i8,
+    pub(super) pending_move_free_pp: bool,
     /// A grounding hit can cancel an airborne opponent's scheduled attack.
     pub(super) cancel_queued_move: Option<(u8, u8)>,
     pub(super) round_used_this_turn: bool,
@@ -411,7 +411,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             mid_turn_pivot: false,
             queue_has_more: false,
             pending_instruct_side: None,
-            pending_pp_refund: 0,
+            pending_move_free_pp: false,
             cancel_queued_move: None,
             round_used_this_turn: false,
             cached_speed: [0, 0],
@@ -483,7 +483,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         self.mid_turn_pivot = false;
         self.queue_has_more = false;
         self.pending_instruct_side = None;
-        self.pending_pp_refund = 0;
+        self.pending_move_free_pp = false;
         self.cancel_queued_move = None;
         self.round_used_this_turn = false;
         self.cached_speed = [0, 0];
@@ -548,7 +548,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
             mid_turn_pivot: false,
             queue_has_more: false,
             pending_instruct_side: None,
-            pending_pp_refund: 0,
+            pending_move_free_pp: false,
             cancel_queued_move: None,
             round_used_this_turn: false,
             cached_speed: [0, 0],
@@ -833,12 +833,15 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
         if TRACKERS == 0 || self.emit_mode == EmitMode::OutcomeOnly {
             return;
         }
+        let free_pp = std::mem::take(&mut self.pending_move_free_pp);
         if self.emit_mode == EmitMode::Headless {
             let opp = 1 - side;
             let opp_mid = self.remap_mon_for_opp(side, mon_id);
             let dex = &self.dex;
-            self.trackers[side].feed_move_fast(side, mon_id, move_idx, spread, failed, dex);
-            self.trackers[opp].feed_move_fast(side, opp_mid, move_idx, spread, failed, dex);
+            self.trackers[side]
+                .feed_move_fast(side, mon_id, move_idx, spread, failed, free_pp, dex);
+            self.trackers[opp]
+                .feed_move_fast(side, opp_mid, move_idx, spread, failed, free_pp, dex);
         } else {
             let targets = match target_side {
                 Some(ts) => vec![crate::pkai::TargetRef {
@@ -855,17 +858,7 @@ impl<const TRACKERS: usize> BattleCore<TRACKERS> {
                 targets,
                 spread,
                 failed,
-            });
-        }
-        // Apply before any hit can break Illusion or change the active slot.
-        let delta = std::mem::take(&mut self.pending_pp_refund);
-        if delta != 0 {
-            self.emit_public(|engine| PkAIEvent::PpChange {
-                side: pk_side(side),
-                slot: Slot::A,
-                mon_id: pk_mon(mon_id),
-                move_id: engine.dex.moves[move_idx].id.clone(),
-                delta,
+                free_pp,
             });
         }
     }
